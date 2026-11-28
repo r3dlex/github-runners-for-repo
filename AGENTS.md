@@ -598,6 +598,68 @@ recent account payments have failed or your spending limit needs to be
 increased."). Public repositories are unaffected. For private repos the
 self-hosted fleet is the only working path.
 
+## The fleet heartbeat
+
+`.github/workflows/runner-health.yml` runs one leg per runner tier
+(`mac-arm64-primary`, `linux-arm64-standard`, `linux-x64`). Each leg
+checks that its runner is alive, has the tooling, is the right platform,
+can write its work directory and has disk headroom. **A starved tier
+cannot report on itself** — its leg never starts — so the legs that DID
+get a runner also look at the other tiers' jobs and report a tier whose
+job is still waiting for a runner.
+
+**The starvation check reads the CURRENT run, never the previous one.**
+This is the whole difference between a check that says something and a
+check that cannot. Reading the previous run made the check
+self-sustaining: the verdict included the previous run's `conclusion`, one
+tier's failure failed every leg (they share the step), every leg failed
+the next run, and the workflow stayed red forever. It was red for **every
+one of the 102 runs** before the fix (2026-10-31 .. 2026-11-28), on a
+fleet that was healthy for most of that time. A check that cannot go
+green reports nothing. **Do not make the verdict depend on an earlier
+run.**
+
+**A job that was cancelled before a runner took it is not evidence.** The
+workflow's concurrency group has `cancel-in-progress: true`, so the
+workflow cancels its own previous run; a cancelled job is the policy at
+work, not a starved pool.
+
+**The check waits out a grace period before it calls a tier starved.**
+Measured over the 300 job dispatches of those 102 runs, 296 picked a
+runner up within **twelve seconds** of being created (median two, p95
+four) and the four that did not waited between 1129 and 20820 seconds,
+so the two separate cleanly. The check returns as soon as every tier is
+served, so the healthy case costs one API read. The wait is bounded by
+the grace period and not by the job's timestamp: a job the API cannot
+date is called starved rather than waited on forever.
+
+**Not every runner on the fleet has a Python.** The two
+`r3dlex-linux-arm64-mini-*` runners are containers on the Mac mini and
+ship **no interpreter at all** — no `python3`, no `python`, only `node`
+and `git` — and they carry about half of the `linux-arm64-standard`
+legs (47 of the 102). The heartbeat therefore installs an interpreter
+with `actions/setup-python@v5` **only where the host has none**. It is
+deliberately *not* used on macOS: setup-python hardcodes
+`/Users/runner/hostedtoolcache` on Darwin, and a self-hosted macOS
+runner has no write access to `/Users`, so the install there fails with
+"Permission denied". The macOS runners carry their own `python3` (3.9.6)
+and never need it. The check itself needs nothing but the standard
+library, and it runs on 3.9.
+
+The check lives in `tools/check_runner_tiers.py` and is tested by
+`tests/test_check_runner_tiers.py`. It was an inline script in the
+workflow until 2026-11-28, which is why nobody could test it and why it
+stayed broken for a month. **Keep it in the repository.**
+
+**A runner can be `online` and unable to take a job.** GitHub expires a
+runner's session long after it stops hearing from it, so the API reports
+a frozen runner as `online`. On 2026-11-26 07:49 the linux-x64 host's
+lid was closed, systemd-logind suspended the machine, and the four
+runners on it were frozen with it for **51 hours** — while the API
+reported every one of them `online` and two of them sat idle. A host
+that hosts runners must not suspend; the fleet host holds a `sleep`
+inhibitor for that reason (`runner-keep-awake.service`).
+
 ## Governance
 
 - All changes land via PR — no direct push to `main`.

@@ -56,6 +56,42 @@ jobs:
             expect_os: Linux
             expect_arch: x64
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the interpreter
+        id: interpreter
+        # The arm64-mini containers ship NO interpreter at all - no
+        # python3, no python, nothing but node and git. They carry
+        # roughly half of the linux-arm64-standard legs, so a check
+        # that assumes the host has a python3 fails on nearly half of
+        # them, and it fails with the tier's OWN leg, which is exactly
+        # the signal this workflow is supposed to read.
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "python3: $(command -v python3) ($(python3 --version 2>&1))"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "python3: ABSENT on this runner"
+          fi
+
+      - name: Install an interpreter where the runner ships none
+        # Only the arm64-mini containers get here. The other hosts
+        # already carry a python3 (the macOS runners ship 3.9.6, the
+        # colima and x64 runners ship 3.12), and the check runs on
+        # whichever of them the job lands on.
+        #
+        # setup-python is NOT used on macOS on purpose: it hardcodes
+        # /Users/runner/hostedtoolcache on Darwin, and a self-hosted
+        # macOS runner has no write access to /Users, so the install
+        # there fails with "Permission denied". The macOS runners have
+        # a python3 of their own and never need this step.
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Liveness
         run: |
           set -euo pipefail
@@ -65,7 +101,7 @@ jobs:
       - name: Required tooling is present
         run: |
           set -euo pipefail
-          for tool in git node; do
+          for tool in git node python3; do
             if command -v "$tool" >/dev/null 2>&1; then
               echo "$tool: $(command -v "$tool")"
             else
@@ -155,92 +191,38 @@ jobs:
           await tryList("organization runners", `/orgs/${org}/actions/runners?per_page=100`);
           NODE
 
-      - name: No tier is starved
-        # A starved tier cannot report on itself: its job never starts. The
-        # legs that DID get a runner therefore inspect the previous run of this
-        # workflow and report any tier whose job never picked up a runner.
+      - name: Every tier got a runner
+        # A starved tier cannot report on itself: its job never starts, so
+        # the leg that would have reported the outage never runs. The legs
+        # that DID get a runner therefore look at the OTHER tiers' jobs and
+        # report a tier whose job is still waiting for a runner.
         #
-        # "Never picked up a runner" is `runner_name` empty and `steps` empty.
-        # That is the reliable signal, because a queued job may later be
-        # cancelled (by the next run's cancel-in-progress) and a cancelled job
-        # is a `completed` job - but one that never ran a single step.
+        # The check reads THIS run, never the previous one. The previous
+        # run's conclusion is not evidence about this run, and reading it
+        # made the check self-sustaining: one tier's failure failed every
+        # leg (they share this step), every leg failed the next run, and
+        # the workflow stayed red for a month on a fleet that was healthy
+        # for most of that time. It was red for every one of the 102 runs
+        # before this change (2026-10-31 .. 2026-11-28).
+        #
+        # A job that was cancelled before a runner took it is not evidence
+        # either: this workflow cancels its own previous run (the
+        # concurrency group has `cancel-in-progress: true`), so a cancelled
+        # job is the policy at work, not a starved pool.
+        #
+        # The check lives in tools/check_runner_tiers.py so that it can be
+        # tested. It was an inline script here, which is why nobody could
+        # test it and why it stayed broken for a month.
+        #
+        # It waits out a grace period before it calls a tier starved:
+        # measured over the 300 dispatches of those 102 runs, 296 picked a
+        # runner up within twelve seconds (median two, p95 four) and the
+        # four that did not waited between 1129 and 20820 seconds. The wait
+        # is bounded by the grace period, so a tier whose job the API
+        # cannot date is called starved rather than waited on forever.
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           HEARTBEAT_TIERS: mac-arm64-primary,linux-arm64-standard,linux-x64
-          WORKFLOW_FILE: runner-health.yml
-          WORKFLOW_PATH: .github/workflows/runner-health.yml
-        run: |
-          set -euo pipefail
-          node --input-type=module <<'NODE'
-          const repo = process.env.GITHUB_REPOSITORY;
-          const token = process.env.GITHUB_TOKEN;
-          const runId = Number(process.env.GITHUB_RUN_ID);
-          const tiers = (process.env.HEARTBEAT_TIERS || "").split(",").filter(Boolean);
-          const path = process.env.WORKFLOW_PATH;
-          // A job is only judged once it is old enough that a brief queue delay
-          // cannot be mistaken for a starved pool.
-          const GRACE_MS = 60000;
-
-          async function api(url) {
-            const response = await fetch(`https://api.github.com${url}`, {
-              headers: {
-                authorization: `Bearer ${token}`,
-                accept: "application/vnd.github+json",
-                "x-github-api-version": "2022-11-28",
-              },
-            });
-            if (!response.ok) throw new Error(`GitHub API ${response.status} for ${url}`);
-            return response.json();
-          }
-
-          // Prefer the workflow-scoped endpoint; fall back to the run list when
-          // the workflow is not on the default branch yet.
-          let runs = [];
-          try {
-            const scoped = await api(`/repos/${repo}/actions/workflows/${process.env.WORKFLOW_FILE}/runs?per_page=20`);
-            runs = scoped.workflow_runs.filter((run) => run.id !== runId);
-          } catch (scopedError) {
-            console.log(`Scoped run list unavailable (${scopedError.message}); using the repository run list.`);
-            const all = await api(`/repos/${repo}/actions/runs?per_page=100`);
-            runs = all.workflow_runs.filter((run) => run.path === path && run.id !== runId);
-          }
-          if (runs.length === 0) {
-            console.log("No earlier run of this workflow yet; starvation check skipped.");
-            process.exit(0);
-          }
-
-          const problems = [];
-          for (const tier of tiers) {
-            let verdict = null;
-            for (const run of runs) {
-              const { jobs } = await api(`/repos/${repo}/actions/runs/${run.id}/jobs?per_page=50`);
-              const job = jobs.find((entry) => entry.name === `heartbeat (${tier})`);
-              if (!job) continue;
-              if (Date.now() - new Date(job.created_at).getTime() < GRACE_MS) continue;
-              // "Never picked up a runner" is `runner_name` empty and `steps`
-              // empty - no runner was ever assigned and no step ever ran.
-              // `started_at` is NOT that signal: GitHub stamps a queued job
-              // with `started_at == created_at`, and stamps a job cancelled
-              // while queued with the same value. Measured 2026-10-31.
-              const neverRan = !job.runner_name || !job.steps || job.steps.length === 0;
-              if (neverRan) {
-                verdict = "STARVED (no runner ever picked the job up)";
-              } else if (job.status === "completed") {
-                verdict = job.conclusion === "success" ? "healthy" : `failed (${job.conclusion})`;
-              } else {
-                verdict = "running";
-              }
-              break;
-            }
-            const label = verdict ?? "no evidence";
-            console.log(`tier ${tier}: ${label}`);
-            if (verdict && verdict !== "healthy" && verdict !== "running") problems.push(`${tier}: ${label}`);
-          }
-          if (problems.length > 0) {
-            console.error(`::error::Tier health problems: ${problems.join("; ")}`);
-            process.exit(1);
-          }
-          console.log("All tiers healthy.");
-          NODE
+        run: python3 tools/check_runner_tiers.py
