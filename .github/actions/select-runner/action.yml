@@ -1,0 +1,72 @@
+name: Select runner (self-hosted first, GitHub-hosted on surge)
+description: >-
+  Reads the org's self-hosted runner inventory and returns a `runs-on` value:
+  the self-hosted labels while a matching runner is idle, the GitHub-hosted
+  fallback when every matching runner is busy (surge) or none is online
+  (outage). Use the output as `runs-on: ${{ fromJSON(...) }}`.
+author: r3dlex
+
+inputs:
+  labels:
+    description: Self-hosted labels the job needs (comma list or JSON array).
+    required: false
+    default: self-hosted,ubuntu-latest
+  fallback:
+    description: GitHub-hosted runs-on used on a surge or outage (comma list or JSON).
+    required: false
+    default: ubuntu-latest
+  min-idle:
+    description: Idle matching runners required to choose the fleet (set to the job fan-out).
+    required: false
+    default: "1"
+  mode:
+    description: auto | self-hosted | hosted. Empty means auto.
+    required: false
+    default: ""
+  on-error:
+    description: Pool used when the inventory cannot be read (self-hosted | hosted).
+    required: false
+    default: self-hosted
+  org:
+    description: Org that owns the runners. Defaults to the repository owner.
+    required: false
+    default: ""
+  token:
+    description: >-
+      Token that can read the org's self-hosted runners (fine-grained PAT with
+      org permission "Self-hosted runners: Read-only"). Usually
+      secrets.RUNNER_SELECTOR_TOKEN.
+    required: false
+    default: ""
+
+outputs:
+  runs-on:
+    description: JSON value for runs-on.
+    value: ${{ steps.select.outputs.runs-on }}
+  pool:
+    description: self-hosted | hosted
+    value: ${{ steps.select.outputs.pool }}
+  reason:
+    description: Why this pool was chosen.
+    value: ${{ steps.select.outputs.reason }}
+  idle:
+    description: Idle matching runners (-1 when unknown).
+    value: ${{ steps.select.outputs.idle }}
+  online:
+    description: Online matching runners (-1 when unknown).
+    value: ${{ steps.select.outputs.online }}
+
+runs:
+  using: composite
+  steps:
+    - id: select
+      shell: bash
+      env:
+        SELECTOR_TOKEN: ${{ inputs.token }}
+        SELECTOR_LABELS: ${{ inputs.labels }}
+        SELECTOR_FALLBACK: ${{ inputs.fallback }}
+        SELECTOR_MIN_IDLE: ${{ inputs.min-idle }}
+        SELECTOR_MODE: ${{ inputs.mode }}
+        SELECTOR_ON_ERROR: ${{ inputs.on-error }}
+        SELECTOR_ORG: ${{ inputs.org }}
+      run: python3 "$GITHUB_ACTION_PATH/../../../tools/select_runner.py"

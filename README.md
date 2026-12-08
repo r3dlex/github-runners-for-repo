@@ -483,17 +483,69 @@ one hung job can occupy a runner for six hours. Every job in
 minutes for test/build/lint work, 5 minutes for the health heartbeat and
 the verdict gate.
 
-### GitHub-hosted runners cannot start for private repos
+### GitHub-hosted runners as surge overflow
 
-The org's Actions spending limit is exhausted, so GitHub-hosted runners
-refuse to start for **private** repositories:
+GitHub Actions has no native fallback for `runs-on`: a job that asks for
+self-hosted labels waits in the queue — for up to 24 hours — while every
+matching runner is busy, and `timeout-minutes` does not help because its
+clock starts when the job starts *running*. Meanwhile the org's
+GitHub-hosted minutes go unused: the Team plan includes **3000 minutes a
+month** for private repositories (public repositories are free), and the
+org's Actions budget is `$0` with "stop usage" on, so the included minutes
+are free to use and nothing beyond them is ever billed.
 
-> The job was not started because recent account payments have failed or
-> your spending limit needs to be increased.
+The **runner selector** closes that gap: a tiny job on a GitHub-hosted
+runner reads the org's runner inventory before the real work and returns
+the `runs-on` to use:
 
-Public repositories (including this one) are unaffected. For private repos
-the self-hosted fleet is the only working path — which is why the runners
-have to stay online, and why the disk routine and the job timeouts matter.
+| Fleet state for the job's labels | Job goes to |
+|---|---|
+| at least `min-idle` matching runners online and idle | the self-hosted fleet |
+| every matching runner busy (surge) | the GitHub-hosted fallback |
+| no matching runner online (outage) | the GitHub-hosted fallback |
+| inventory cannot be read (no token, API error) | the `on-error` pool (default: self-hosted) |
+
+Use it from any r3dlex repository with the reusable workflow:
+
+```yaml
+jobs:
+  runner:
+    uses: r3dlex/github-runners-for-repo/.github/workflows/select-runner.yml@main
+    secrets: inherit
+    with:
+      labels: self-hosted,ubuntu-latest   # what the job needs from the fleet
+      fallback: ubuntu-latest             # the GitHub-hosted equivalent
+      min-idle: 1                         # raise to the job's matrix fan-out
+  build:
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
+```
+
+or the composite action `r3dlex/github-runners-for-repo/.github/actions/select-runner@main`
+inside an existing hosted job. The logic lives in
+[`tools/select_runner.py`](tools/select_runner.py) (stdlib only, tested in
+`tests/test_select_runner.py`).
+
+Setup and knobs:
+
+- **`RUNNER_SELECTOR_TOKEN`** (org secret, visibility *all*) — a
+  fine-grained PAT owned by the org with the organisation permission
+  **Self-hosted runners: Read-only**. The workflow's own `GITHUB_TOKEN`
+  cannot list org runners (HTTP 403). Without the secret the selector
+  keeps every job on the fleet, exactly as before, and prints a warning.
+- **`RUNNER_MODE`** (org or repo variable) — `auto` (default),
+  `self-hosted` (never overflow, e.g. when the hosted minutes are spent)
+  or `hosted` (drain the fleet for maintenance).
+- macOS fallbacks (`macos-latest`) consume private-repo minutes at **10×**
+  the Linux rate; keep them for jobs that genuinely need macOS.
+- The selector job itself costs one billed minute per workflow run in a
+  private repository (GitHub rounds each job up to the minute).
+
+Trade-off: the inventory is a snapshot, so two workflows that select at
+the same instant can both claim the same idle runner; one of them then
+waits for it. If the included minutes are ever exhausted, hosted jobs in
+private repositories fail to start ("spending limit needs to be
+increased") — set `RUNNER_MODE=self-hosted` until the month rolls over.
 
 ## Quick Start
 
