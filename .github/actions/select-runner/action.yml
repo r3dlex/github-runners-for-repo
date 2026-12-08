@@ -3,7 +3,7 @@ description: >-
   Reads the org's self-hosted runner inventory and returns a `runs-on` value:
   the self-hosted labels while a matching runner is idle, the GitHub-hosted
   fallback when every matching runner is busy (surge) or none is online
-  (outage). Use the output as `runs-on: ${{ fromJSON(...) }}`.
+  (outage). Feed the runs-on output to fromJSON in the job's runs-on.
 author: r3dlex
 
 inputs:

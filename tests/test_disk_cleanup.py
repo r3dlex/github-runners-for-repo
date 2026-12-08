@@ -1913,7 +1913,11 @@ class TestExecutableLiveness:
         # sweep on its mtime alone and the test would prove nothing.
         _age(tree, 60)
 
-        holder = subprocess.Popen([str(target), "30"], cwd=tmp_path)
+        # argv[0] stays "sleep": on hosts whose coreutils is a multicall
+        # binary (uutils on newer Ubuntu images) the binary dispatches on
+        # argv[0] and exits 1 for "python3". /proc/<pid>/exe still names
+        # the copied file, which is all the test needs.
+        holder = subprocess.Popen(["sleep", "30"], executable=str(target), cwd=tmp_path)
         try:
             time.sleep(0.5)
             assert holder.poll() is None, (
