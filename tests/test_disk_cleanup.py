@@ -1906,28 +1906,41 @@ class TestExecutableLiveness:
         # content is copied and the mode set explicitly: copy2 also
         # copies the extended attributes, which a copy onto another
         # volume refuses.
-        shutil.copyfile("/bin/sleep", target)
+        shutil.copyfile("/bin/bash", target)
         target.chmod(0o755)
         _make_runnable(target)
         # The tree is aged AFTER the copy: a fresh file would survive the
         # sweep on its mtime alone and the test would prove nothing.
         _age(tree, 60)
 
-        # argv[0] stays "sleep": on hosts whose coreutils is a multicall
-        # binary (uutils on newer Ubuntu images) the binary dispatches on
-        # argv[0] and exits 1 for "python3". /proc/<pid>/exe still names
-        # the copied file, which is all the test needs.
-        holder = subprocess.Popen(["sleep", "30"], executable=str(target), cwd=tmp_path)
+        # bash, not sleep: newer Ubuntu images (the GitHub-hosted runners)
+        # ship coreutils as a multicall binary that refuses to run from a
+        # copied location, so a copied /bin/sleep exits 1 at once. bash is
+        # a plain binary everywhere. `read -t` blocks on the open stdin
+        # pipe without spawning a child, so the process image stays the
+        # copied file for the whole sweep.
+        holder = subprocess.Popen(
+            ["bash", "-c", "read -t 30"],
+            executable=str(target),
+            cwd=tmp_path,
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         try:
             time.sleep(0.5)
-            assert holder.poll() is None, (
-                "the fixture binary did not start, so the test would prove "
-                f"nothing (exit {holder.poll()})"
-            )
+            if holder.poll() is not None:
+                stderr = holder.stderr.read() if holder.stderr else b""
+                raise AssertionError(
+                    "the fixture binary did not start, so the test would prove "
+                    f"nothing (exit {holder.returncode}): {stderr!r}"
+                )
             output = _sweep_caches(runner_home, tmp_path, tier=3)
         finally:
             holder.terminate()
             holder.wait()
+            for stream in (holder.stdin, holder.stderr):
+                if stream:
+                    stream.close()
 
         assert tree.exists(), (
             f"the interpreter a live process is running must never be swept: {output}"
