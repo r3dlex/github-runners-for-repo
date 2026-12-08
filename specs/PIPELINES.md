@@ -6,6 +6,16 @@ Seven GitHub Actions workflows run on every push to `main` and on every pull req
 
 The same `uv run` commands run locally via pre-commit (see `.pre-commit-config.yaml` and `AGENTS.md`) and in CI. Local and CI parity is enforced: if a check is green on a maintainer's machine, it will be green in CI.
 
+### Runner routing (self-hosted first, GitHub-hosted on surge)
+
+Every gated workflow has three jobs:
+
+1. **`runner`** (GitHub-hosted) — the runner selector (`.github/actions/select-runner`, logic in `tools/select_runner.py`) reads the org's self-hosted runner inventory and returns the `runs-on` for the preferred leg: `[self-hosted, ubuntu-latest]` while a matching runner is idle, `ubuntu-latest` when every matching runner is busy or none is online.
+2. **`_<check>-self-hosted`** (the preferred leg) — runs the check on the selected runner, with `continue-on-error` so an infrastructure failure does not fail the run.
+3. **`<check>`** (GitHub-hosted, the required status check) — repeats the check on `ubuntu-latest` only when the preferred leg did not pass.
+
+A surge therefore never leaves a check waiting in the self-hosted queue. Other r3dlex repositories use the same selector through the reusable workflow `.github/workflows/select-runner.yml` (see README, "GitHub-hosted runners as surge overflow").
+
 ## Workflows
 
 ### Lint (`lint.yml`)

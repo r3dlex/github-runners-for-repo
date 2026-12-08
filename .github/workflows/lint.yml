@@ -7,9 +7,38 @@ on:
     branches: [main]
 
 jobs:
+  # Self-hosted first, GitHub-hosted on a surge. The selector reads the org's
+  # runner inventory and sends the preferred leg below to a GitHub-hosted
+  # runner when every matching self-hosted runner is busy (or none is
+  # online), instead of letting it wait in the queue. It runs on a hosted
+  # runner itself so it never waits in that queue. See tools/select_runner.py.
+  runner:
+    name: "select runner"
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      runs-on: ${{ steps.select.outputs.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/actions
+            tools/select_runner.py
+          sparse-checkout-cone-mode: false
+
+      - id: select
+        uses: ./.github/actions/select-runner
+        with:
+          labels: self-hosted,ubuntu-latest
+          fallback: ubuntu-latest
+          min-idle: 1
+          mode: ${{ vars.RUNNER_MODE }}
+          token: ${{ secrets.RUNNER_SELECTOR_TOKEN }}
+
   _lint-self-hosted:
     name: "Lint (self-hosted)"
-    runs-on: [self-hosted, ubuntu-latest]
+    needs: runner
+    runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
     timeout-minutes: 30
     continue-on-error: true
     outputs:

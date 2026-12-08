@@ -1,0 +1,69 @@
+name: select-runner
+
+# Reusable workflow: pick self-hosted while the fleet has an idle runner,
+# GitHub-hosted on a surge or outage. Call it from any r3dlex repo:
+#
+#   jobs:
+#     runner:
+#       uses: r3dlex/github-runners-for-repo/.github/workflows/select-runner.yml@main
+#       secrets: inherit
+#       with:
+#         labels: self-hosted,ubuntu-latest   # what the job needs from the fleet
+#         fallback: ubuntu-latest             # GitHub-hosted equivalent
+#     build:
+#       needs: runner
+#       runs-on: ${{ fromJSON(needs.runner.outputs.runs-on) }}
+#
+# The selector job itself runs on a GitHub-hosted runner: it must not
+# wait in the queue it is trying to avoid. See tools/select_runner.py.
+
+on:
+  workflow_call:
+    inputs:
+      labels:
+        type: string
+        default: self-hosted,ubuntu-latest
+      fallback:
+        type: string
+        default: ubuntu-latest
+      min-idle:
+        type: number
+        default: 1
+      mode:
+        description: auto | self-hosted | hosted (empty = repo/org variable RUNNER_MODE, else auto)
+        type: string
+        default: ""
+      on-error:
+        type: string
+        default: self-hosted
+    secrets:
+      RUNNER_SELECTOR_TOKEN:
+        required: false
+    outputs:
+      runs-on:
+        description: JSON value for runs-on
+        value: ${{ jobs.select.outputs.runs-on }}
+      pool:
+        description: self-hosted | hosted
+        value: ${{ jobs.select.outputs.pool }}
+
+permissions: {}
+
+jobs:
+  select:
+    name: select runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      runs-on: ${{ steps.select.outputs.runs-on }}
+      pool: ${{ steps.select.outputs.pool }}
+    steps:
+      - id: select
+        uses: r3dlex/github-runners-for-repo/.github/actions/select-runner@main
+        with:
+          labels: ${{ inputs.labels }}
+          fallback: ${{ inputs.fallback }}
+          min-idle: ${{ inputs.min-idle }}
+          mode: ${{ inputs.mode || vars.RUNNER_MODE }}
+          on-error: ${{ inputs.on-error }}
+          token: ${{ secrets.RUNNER_SELECTOR_TOKEN }}
