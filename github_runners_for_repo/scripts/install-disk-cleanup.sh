@@ -273,7 +273,28 @@ path_has_symlink() {
 # create. ".." in a tail that does not exist yet is collapsed only after
 # that, so /sandbox/missing/../../victim is still /victim. `readlink -f`
 # is GNU-only. On macOS /tmp is a symlink to /private/tmp.
+#
+# One pass of the walk is not the fixed point: a missing tail is
+# collapsed LEXICALLY, so a symlink that enters the path only through
+# that collapse is left unexpanded — /etc is /private/etc on macOS, and
+# a UNIT_DIR whose ".."s climb back to /etc/systemd/system then never
+# matches the candidate that resolves the link. Feeding the result
+# through the walk again resolves every component that now exists; the
+# existing prefix only grows more physical with each pass, so the
+# result settles after at most one extra pass. The cap turns an
+# unforeseen cycle into a silent stop instead of a hang.
 resolve_path() {
+  local input="$1" prev="" resolved="" pass
+  resolved="$input"
+  for pass in 1 2 3 4; do
+    prev="$resolved"
+    resolved="$(resolve_path_once "$resolved")"
+    [ "$resolved" = "$prev" ] && break
+  done
+  printf '%s' "$resolved"
+}
+
+resolve_path_once() {
   local input="$1" rest part head="/" next
   case "$input" in
     /*) ;;

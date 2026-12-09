@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import time
@@ -489,6 +490,70 @@ def _installer(overrides: dict[str, str], command: str) -> subprocess.CompletedP
         text=True,
         check=False,
     )
+
+
+class TestResolvePath:
+    """resolve_path is the canonicalizer every live-path guard compares against.
+
+    A missing tail is collapsed lexically, so a symlink that enters the
+    path only through that collapse — /etc is /private/etc on macOS, and
+    a UNIT_DIR whose ".."s climb back into /etc/systemd/system — has to
+    be resolved by a further pass, or the guard accepts a run that
+    rewrites a live unit directory.
+    """
+
+    def _resolve(self, cwd: Path, path: str) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["INSTALLER"] = str(INSTALLER)
+        # The installer parses "$@" at the top level even when sourced, so
+        # the path goes into the command string instead of a positional.
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "$INSTALLER"; resolve_path {shlex.quote(path)}',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd=cwd,
+        )
+
+    def test_a_symlink_entering_through_the_missing_tail_is_resolved(self, tmp_path: Path) -> None:
+        real = tmp_path / "real"
+        real.mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(real)
+        path = tmp_path / "missing" / ".." / "link" / "sub"
+
+        result = self._resolve(tmp_path, str(path))
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == str(real / "sub")
+
+    def test_a_dotdot_that_climbs_back_into_a_symlink_is_resolved(self, tmp_path: Path) -> None:
+        real = tmp_path / "realetc"
+        real.mkdir()
+        link = tmp_path / "linketc"
+        link.symlink_to(real)
+        path = link / "missing" / ".." / "systemd" / "system"
+
+        result = self._resolve(tmp_path, str(path))
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == str(real / "systemd" / "system")
+
+    def test_a_fully_existing_symlink_still_resolves_in_one_pass(self, tmp_path: Path) -> None:
+        real = tmp_path / "real"
+        real.mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(real)
+
+        result = self._resolve(tmp_path, str(link / "sub"))
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == str(real / "sub")
 
 
 class TestInstallerSandbox:
