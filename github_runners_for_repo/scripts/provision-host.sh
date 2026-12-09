@@ -452,6 +452,12 @@ ensure_user_path_in_runner() {
 
   for runner_dir in "${runner_dirs[@]}"; do
     [ -d "$runner_dir" ] || continue
+    # The .path file is rewritten through as_user, which starts the
+    # command in the owner's home: a relative path would land there.
+    case "$runner_dir" in
+      /*) ;;
+      *) runner_dir="$PWD/$runner_dir" ;;
+    esac
     path_file="$runner_dir/.path"
     [ -f "$path_file" ] || continue
     # The owner home is resolved PHYSICALLY. On the Linux fleet
@@ -1226,6 +1232,10 @@ quote_for_shell() {
 # runner user cannot execute. That case is refused with exit code 2
 # instead of quietly running the command as the wrong user.
 #
+# Without sudo, the command runs under a CLEAN environment that
+# presents the target user's identity, the way sudo's env_reset does:
+# see the comment in the root branch below.
+#
 # Exit codes: 0 the command ran, 1 it ran and failed, 2 the user could
 # not be switched to at all.
 as_user() {
@@ -1266,9 +1276,53 @@ as_user() {
     # The probe that tells the two apart runs `env` and not `true`:
     # `true` is a shell builtin, and a switch helper EXECs the command
     # it was given, so a builtin is not something it can run.
+    #
+    # None of these helpers gives the command the environment sudo
+    # does. setpriv changes the uid and keeps the WHOLE invoking
+    # environment, HOME included — root's, when provisioning runs as
+    # root — and `gh` then dies on /root/.config with Permission denied.
+    # runuser -u and su (without -) do set HOME and SHELL (plus USER and
+    # LOGNAME for a non-root target), but they keep everything else, and
+    # `gh` resolves its config dir from GH_CONFIG_DIR and
+    # XDG_CONFIG_HOME BEFORE it looks at HOME: an invoker that has
+    # either pointing under /root breaks the check the same way.
+    #
+    # The command is therefore run, under all three helpers alike, by
+    # `env -i` with an allowlist — what sudo's env_reset keeps: PATH (the
+    # callers rely on it, and pass their own `env PATH=...` when they
+    # need a different one; an inner env wins), USER and LOGNAME, HOME
+    # and SHELL from the passwd entry, and the locale and terminal
+    # variables that are set. When the passwd entry has no home, HOME is
+    # left out.
+    #
+    # The command also starts in a directory the target user can reach:
+    # its home, else /. setpriv keeps the invoker's working directory
+    # (/root, typically), and an unset or unusable HOME does NOT make
+    # programs fall back to passwd — Go's os.UserHomeDir() reads $HOME
+    # and nothing else, and go-gh then uses a RELATIVE .config/gh under
+    # the working directory. The callers pass absolute paths, so the
+    # change of directory is invisible to them.
+    local home="" shell="" dir="/" name
+    local -a clean=(env -i "PATH=${PATH:-/usr/bin:/bin}" "USER=$user" "LOGNAME=$user")
+    if home="$(user_home "$user")"; then
+      clean+=("HOME=$home")
+      case "$home" in
+        /*) dir="$home" ;;
+      esac
+    fi
+    if shell="$(user_shell "$user")"; then
+      clean+=("SHELL=$shell")
+    fi
+    for name in LANG TERM "${!LC_@}"; do
+      if [ -n "${!name+x}" ]; then
+        clean+=("$name=${!name}")
+      fi
+    done
+    # shellcheck disable=SC2016
+    local -a run=("${clean[@]}" /bin/sh -c 'cd "$1" 2>/dev/null || cd /; shift; exec "$@"' sh "$dir" "$@")
     local status=0
     if command -v setpriv >/dev/null 2>&1; then
-      setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups -- "$@" || status=$?
+      setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups -- "${run[@]}" || status=$?
       if [ "$status" != "0" ] &&
         ! setpriv --reuid="$user" --regid="$(id -g "$user")" --init-groups -- env >/dev/null 2>&1; then
         log "ERROR: could not switch to $user"
@@ -1277,7 +1331,7 @@ as_user() {
       return "$status"
     fi
     if command -v runuser >/dev/null 2>&1; then
-      runuser -u "$user" -- "$@" || status=$?
+      runuser -u "$user" -- "${run[@]}" || status=$?
       if [ "$status" != "0" ] && ! runuser -u "$user" -- env >/dev/null 2>&1; then
         log "ERROR: could not switch to $user"
         return 2
@@ -1288,7 +1342,7 @@ as_user() {
       # su takes the command as ONE string, so the arguments are quoted
       # into it.
       local quoted="" arg
-      for arg in "$@"; do
+      for arg in "${run[@]}"; do
         quoted="$quoted $(quote_for_shell "$arg")"
       done
       su -s /bin/sh -c "exec$quoted" "$user" || status=$?
@@ -1429,13 +1483,52 @@ runner_user() {
   return 1
 }
 
+# The passwd entry of a user, from getent, one line.
+#
+# The name is handed to getent as an argument, never to a shell, so any
+# name the database holds is accepted — `user@domain` from SSSD
+# included. getent resolves a numeric key as a uid, so the entry has to
+# NAME the user that was asked for. Fails when there is no getent
+# (macOS) or no entry.
+passwd_entry() {
+  local user="$1" entry=""
+  case "$user" in
+    "" | - | +) return 1 ;;
+  esac
+  command -v getent >/dev/null 2>&1 || return 1
+  entry="$(getent passwd -- "$user" 2>/dev/null)" || return 1
+  entry="${entry%%$'\n'*}"
+  [ "${entry%%:*}" = "$user" ] || return 1
+  printf '%s' "$entry"
+}
+
+# The login shell of a user, from the passwd database. Only getent can
+# tell; without it the shell is unknown and the caller leaves it out.
+user_shell() {
+  local entry home shell
+  entry="$(passwd_entry "$1")" || return 1
+  IFS=: read -r _ _ _ _ _ home shell <<<"$entry"
+  [ -n "$shell" ] || return 1
+  printf '%s' "$shell"
+}
+
 # The home directory of a user, from the passwd database.
 #
-# The shell expands ~user through the same database, so this works on
-# Linux and on macOS — macOS has no getent. An unknown user leaves the
-# tilde unexpanded, which is how the failure is detected.
+# getent is asked first: it takes any name the database holds. An entry
+# it finds with an empty home field genuinely has no home, and that is
+# a failure. Without getent (macOS) or without an entry, the shell
+# expands ~user through the same database — that path evaluates the
+# name, so only the characters a portable passwd name holds are let
+# through it. An unknown user leaves the tilde unexpanded, which is how
+# the failure is detected.
 user_home() {
-  local user="$1" home=""
+  local user="$1" home="" entry shell
+  if entry="$(passwd_entry "$user")"; then
+    IFS=: read -r _ _ _ _ _ home shell <<<"$entry"
+    [ -n "$home" ] || return 1
+    printf '%s' "$home"
+    return 0
+  fi
   # A user name is a passwd entry, not a shell fragment: only the
   # characters a passwd name can hold are accepted.
   case "$user" in

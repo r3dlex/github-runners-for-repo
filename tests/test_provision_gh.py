@@ -24,6 +24,8 @@ import subprocess
 import tarfile
 from pathlib import Path
 
+import pytest
+
 SCRIPT = (
     Path(__file__).resolve().parents[1]
     / "github_runners_for_repo"
@@ -179,7 +181,7 @@ REQUIRED_BINARIES = (
 SHA256_BINARIES = ("sha256sum", "shasum")
 
 # Not every test needs them, but they are cheap when the host has them.
-OPTIONAL_BINARIES = ("cp", "sudo", "tail")
+OPTIONAL_BINARIES = ("cp", "getent", "sudo", "tail")
 
 
 def _curated_bin(tmp_path: Path) -> Path:
@@ -506,6 +508,17 @@ def _privilege_stub(env: dict[str, str], name: str, body: str, log_name: str) ->
     env[f"STUB_{name.upper()}_LOG"] = str(stub_dir.parent / log_name)
 
 
+# The ways root becomes another account without sudo, in the order the
+# script tries them.
+SWITCH_HELPERS = ("setpriv", "runuser", "su")
+
+
+def _switch_helper(env: dict[str, str], name: str) -> None:
+    """Put ONE of the no-sudo switch helpers into the sandbox."""
+    body = {"setpriv": SETPRIV_STUB, "runuser": RUNUSER_STUB, "su": SU_STUB}[name]
+    _privilege_stub(env, name, body, f"{name}-calls.log")
+
+
 def _mv_stub(env: dict[str, str]) -> None:
     """Put an `mv` stub into the sandbox.
 
@@ -630,8 +643,43 @@ exec "{real_stat}" "$@"
 # and then runs the command it was handed, as the user it was told to
 # become. The sandbox cannot change the user itself, so the identity the
 # command runs as has to be passed to it instead.
-SETPRIV_STUB = """#!/usr/bin/env bash
-printf 'setpriv %s\\n' "$*" >> "$STUB_SETPRIV_LOG"
+# The sandbox cannot really change the user, so the stubs that stand in
+# for the switch helpers pass the emulation knobs on: every STUB_*
+# variable survives the clean `env -i` environment the script asks for.
+# Nothing else does, so a variable the invoker leaked is still stripped.
+KEEP_STUB_ENV = r"""
+if [ "${args[0]:-}" = "--" ]; then
+  args=("${args[@]:1}")
+fi
+stub_env=()
+for name in "${!STUB_@}"; do
+  stub_env+=("$name=${!name}")
+done
+if [ "${args[0]:-}" = "env" ] && [ "${args[1]:-}" = "-i" ]; then
+  args=(env -i "${stub_env[@]}" "${args[@]:2}")
+fi
+"""
+
+# What util-linux `runuser -u` and `su` (without -) do to the
+# environment: HOME and SHELL are the target's, and so are USER and
+# LOGNAME for a target that is not root. Everything else is kept.
+TARGET_IDENTITY_ENV = r"""
+target_home=""
+case "$user" in
+  "" | *[!A-Za-z0-9._-]*) ;;
+  *) target_home="$(eval "printf '%s' ~$user")" ;;
+esac
+case "$target_home" in "~"*) target_home="" ;; esac
+export HOME="$target_home" SHELL=/bin/sh
+if [ "$user" != "root" ]; then
+  export USER="$user" LOGNAME="$user"
+fi
+"""
+
+
+SETPRIV_STUB = (
+    r"""#!/usr/bin/env bash
+printf 'setpriv %s\n' "$*" >> "$STUB_SETPRIV_LOG"
 user=""
 args=()
 after=0
@@ -646,8 +694,12 @@ for arg in "$@"; do
   esac
 done
 export STUB_SUDO_USER="$user"
+"""
+    + KEEP_STUB_ENV
+    + r"""
 exec "${args[@]}"
 """
+)
 
 
 # A `setpriv` stub for a host where the switch itself does not work: the
@@ -678,9 +730,11 @@ exit 0
 
 
 # A `runuser` stub, the second way root drops to another account
-# without sudo.
-RUNUSER_STUB = """#!/usr/bin/env bash
-printf 'runuser %s\\n' "$*" >> "$STUB_RUNUSER_LOG"
+# without sudo. It models what `runuser -u` really does to the
+# environment: see TARGET_IDENTITY_ENV.
+RUNUSER_STUB = (
+    r"""#!/usr/bin/env bash
+printf 'runuser %s\n' "$*" >> "$STUB_RUNUSER_LOG"
 user=""
 args=()
 after=0
@@ -701,8 +755,49 @@ for arg in "$@"; do
   esac
 done
 export STUB_SUDO_USER="$user"
+"""
+    + TARGET_IDENTITY_ENV
+    + KEEP_STUB_ENV
+    + r"""
 exec "${args[@]}"
 """
+)
+
+
+# A `su` stub, the last way root drops to another account without sudo.
+# `su -s <shell> -c <command> <user>` takes the command as ONE string;
+# the stub models the environment `su` (without -) really presents (see
+# TARGET_IDENTITY_ENV) and passes the STUB_* knobs into the clean
+# environment the command string asks for.
+SU_STUB = (
+    r"""#!/usr/bin/env bash
+printf 'su %s\n' "$*" >> "$STUB_SU_LOG"
+shell=/bin/sh
+cmd=""
+user=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -s) shell="$2"; shift 2 ;;
+    -c) cmd="$2"; shift 2 ;;
+    *) user="$1"; shift ;;
+  esac
+done
+export STUB_SUDO_USER="$user"
+"""
+    + TARGET_IDENTITY_ENV
+    + r"""
+prefix="exec 'env' '-i' "
+if [ "${cmd#"$prefix"}" != "$cmd" ]; then
+  quoted=""
+  for name in "${!STUB_@}"; do
+    kv="$name=${!name}"
+    quoted="$quoted'${kv//\'/\'\\\'\'}' "
+  done
+  cmd="$prefix$quoted${cmd#"$prefix"}"
+fi
+exec "$shell" -c "$cmd"
+"""
+)
 
 
 # A `curl` stub for the piped remote install: the NodeSource script is
@@ -837,6 +932,17 @@ GH_STUB = """#!{bash}
 who="${{STUB_SUDO_USER:-$(id -un)}}"
 if [ -n "${{STUB_GH_IDENTITY_FILE:-}}" ]; then
   printf '%s\\n' "$who" > "$STUB_GH_IDENTITY_FILE"
+fi
+if [ -n "${{STUB_GH_HOME_FILE:-}}" ]; then
+  printf '%s\\n' "${{HOME:-}}" > "$STUB_GH_HOME_FILE"
+fi
+if [ -n "${{STUB_GH_ENV_FILE:-}}" ]; then
+  for name in HOME USER LOGNAME XDG_CONFIG_HOME GH_CONFIG_DIR; do
+    if [ -n "${{!name+x}}" ]; then
+      printf '%s=%s\\n' "$name" "${{!name}}"
+    fi
+  done > "$STUB_GH_ENV_FILE"
+  printf 'PWD=%s\\n' "$PWD" >> "$STUB_GH_ENV_FILE"
 fi
 if [ "$who" != "root" ]; then
   mode="$(stat -c '%a' "$0" 2>/dev/null || stat -f '%Lp' "$0" 2>/dev/null || echo 755)"
@@ -2281,6 +2387,126 @@ class TestEscalation:
         assert "redlexgilgamesh.guest" in log.read_text()
         assert identity.read_text().strip() == "redlexgilgamesh.guest"
 
+    @pytest.mark.parametrize("helper", SWITCH_HELPERS)
+    def test_a_root_host_runs_the_check_with_the_runner_users_home(
+        self, tmp_path: Path, helper: str
+    ) -> None:
+        """The check presents the runner user's HOME, whichever helper switches.
+
+        setpriv keeps the invoker's HOME; runuser and su set it
+        themselves. The passwd database the sandbox can reach only knows
+        the REAL users of the host, so the test uses the current user as
+        the runner user: the one name `user_home` can resolve.
+        """
+        env = _sandbox(tmp_path)
+        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _switch_helper(env, helper)
+        home_file = tmp_path / "gh-home"
+        env["STUB_GH_HOME_FILE"] = str(home_file)
+        _gh_stub(env)
+        script = _verify_script(env)
+
+        result = _run(script, env)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert Path(env[f"STUB_{helper.upper()}_LOG"]).exists(), f"{helper} was not used"
+        expected_home = pwd.getpwuid(os.getuid()).pw_dir
+        assert home_file.read_text().strip() == expected_home, (
+            "gh must run with the runner user's HOME, not the invoker's"
+        )
+
+    @pytest.mark.parametrize("helper", SWITCH_HELPERS)
+    def test_the_invokers_environment_does_not_reach_the_runner_user(
+        self, tmp_path: Path, helper: str
+    ) -> None:
+        """A root invoker's config dirs must not leak into the check.
+
+        gh resolves its config dir from GH_CONFIG_DIR, then
+        XDG_CONFIG_HOME, BEFORE it looks at HOME: with either pointing
+        under /root the check dies on Permission denied exactly as it
+        did with HOME=/root. sudo's env_reset strips them; the helpers
+        that switch without sudo have to be given a clean environment.
+        """
+        env = _sandbox(tmp_path)
+        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _switch_helper(env, helper)
+        env.update(
+            {
+                "XDG_CONFIG_HOME": "/root/.config",
+                "GH_CONFIG_DIR": "/root/.config/gh",
+                "USER": "root",
+                "LOGNAME": "root",
+            }
+        )
+        env_file = tmp_path / "gh-env"
+        env["STUB_GH_ENV_FILE"] = str(env_file)
+        _gh_stub(env)
+        script = _verify_script(env)
+
+        result = _run(script, env)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        seen = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+        assert "XDG_CONFIG_HOME" not in seen, "the invoker's XDG_CONFIG_HOME leaked"
+        assert "GH_CONFIG_DIR" not in seen, "the invoker's GH_CONFIG_DIR leaked"
+        assert seen.get("USER") == _current_user()
+        assert seen.get("LOGNAME") == _current_user()
+
+    @pytest.mark.parametrize("helper", SWITCH_HELPERS)
+    def test_the_check_runs_from_the_runner_users_home(self, tmp_path: Path, helper: str) -> None:
+        """The command must not start in the invoker's working directory.
+
+        setpriv keeps it — /root, typically — and go-gh falls back to a
+        RELATIVE .config/gh under the working directory when it has no
+        usable HOME.
+        """
+        env = _sandbox(tmp_path)
+        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _switch_helper(env, helper)
+        env_file = tmp_path / "gh-env"
+        env["STUB_GH_ENV_FILE"] = str(env_file)
+        _gh_stub(env)
+        invoker_cwd = tmp_path / "root-cwd"
+        invoker_cwd.mkdir()
+        script = f'cd "{invoker_cwd}"; ' + _verify_script(env)
+
+        result = _run(script, env)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        seen = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+        assert seen.get("PWD") == pwd.getpwuid(os.getuid()).pw_dir
+
+    def test_an_unknown_runner_user_gets_no_home_at_all(self, tmp_path: Path) -> None:
+        """A user passwd cannot resolve must not inherit the invoker's HOME.
+
+        An unset HOME does NOT make every program fall back to passwd —
+        Go's os.UserHomeDir() reads $HOME only — so the command also has
+        to start somewhere neutral: /, not the invoker's directory.
+        """
+        user = "nosuch-runner-user-x7q9"
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            pass
+        else:
+            pytest.skip(f"{user} exists on this host")
+        env = _sandbox(tmp_path)
+        _root_host_with_runner_home(tmp_path, env, user)
+        _privilege_stub(env, "setpriv", SETPRIV_STUB, "setpriv-calls.log")
+        env_file = tmp_path / "gh-env"
+        env["STUB_GH_ENV_FILE"] = str(env_file)
+        _gh_stub(env)
+        invoker_cwd = tmp_path / "root-cwd"
+        invoker_cwd.mkdir()
+        script = f'cd "{invoker_cwd}"; ' + _verify_script(env)
+
+        result = _run(script, env)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        seen = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+        assert "HOME" not in seen, "an unresolvable user must get no HOME, not the invoker's"
+        assert seen.get("PWD") == "/"
+
     def test_a_root_host_without_any_way_to_switch_users_says_so(self, tmp_path: Path) -> None:
         """The diagnostic must not claim the jobs would break.
 
@@ -2301,6 +2527,60 @@ class TestEscalation:
         assert "gh: command not found" not in result.stdout, (
             "the jobs would not break — the check could not run"
         )
+
+
+class TestUserHome:
+    """HOME comes from the passwd entry, for every name passwd holds.
+
+    The `~user` fallback evaluates the name, so it only lets portable
+    names through; a real name from SSSD (`user@domain`) must not lose
+    the home its entry has. getent takes any name as an argument.
+    """
+
+    GETENT_STUB = r"""#!/usr/bin/env bash
+[ "$1" = "passwd" ] || exit 2
+[ "$2" = "--" ] || exit 2
+case "$3" in
+  alice@corp.example) printf 'alice@corp.example:*:1500:1500::/home/alice@corp.example:/bin/bash\n' ;;
+  homeless) printf 'homeless:*:1501:1501:::/bin/sh\n' ;;
+  1502) printf 'bob:*:1502:1502::/home/bob:/bin/sh\n' ;;
+  *) exit 2 ;;
+esac
+"""
+
+    def _env(self, tmp_path: Path) -> dict[str, str]:
+        env = _sandbox(tmp_path)
+        stub = Path(env["STUB_DIR"]) / "getent"
+        stub.write_text(self.GETENT_STUB)
+        stub.chmod(0o755)
+        return env
+
+    def _home(self, env: dict[str, str], user: str) -> subprocess.CompletedProcess[str]:
+        return _run(f"source \"{SCRIPT}\"; user_home '{user}'", env)
+
+    def test_a_name_the_tilde_filter_rejects_keeps_its_home(self, tmp_path: Path) -> None:
+        result = self._home(self._env(tmp_path), "alice@corp.example")
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "/home/alice@corp.example"
+
+    def test_an_entry_without_a_home_has_no_home(self, tmp_path: Path) -> None:
+        result = self._home(self._env(tmp_path), "homeless")
+
+        assert result.returncode != 0
+        assert result.stdout == ""
+
+    def test_a_numeric_name_is_not_resolved_as_a_uid(self, tmp_path: Path) -> None:
+        """getent resolves a numeric key as a uid: that entry is someone else's."""
+        result = self._home(self._env(tmp_path), "1502")
+
+        assert result.stdout != "/home/bob"
+
+    def test_the_login_shell_comes_from_the_entry(self, tmp_path: Path) -> None:
+        result = _run(f"source \"{SCRIPT}\"; user_shell 'alice@corp.example'", self._env(tmp_path))
+
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "/bin/bash"
 
 
 class TestNoRunnerHome:
