@@ -4,11 +4,13 @@ This document records the **exact** `gh api` payload used to apply branch
 protection on `main` and the rollback snippet. It is the audit trail
 for the policy install that lands in Phase A.
 
-> **Phase A applies protection with 4 required checks** (the existing
-> green workflows: `lint`, `test`, `coverage`, `build`). The remaining
-> 4 checks (`archgate`, `pr-issue-link`, `ty`, `deptry-pip-audit`) are
-> added incrementally in Phase B as their workflows go green. This
-> matches the ARCH-005 stacked-PR phasing principle.
+> **Protection requires the checks the workflows actually report.**
+> The `test` workflow's canonical job runs a Python-version matrix, so
+> GitHub reports the legs as `test (3.11)`, `test (3.12)` and
+> `test (3.13)` — a bare `test` check never exists and must not be
+> required. The 8 logical checks map to these 10 reported names:
+> `lint`, the three `test` legs, `coverage`, `build`, `archgate`,
+> `pr-issue-link`, `ty`, `deptry-pip-audit`.
 
 ## Policy
 
@@ -23,7 +25,7 @@ for the policy install that lands in Phase A.
 | `allow_deletions` | false |
 | `restrictions` | null |
 | `required_status_checks.strict` | false |
-| `required_status_checks.contexts` | `lint`, `test`, `coverage`, `build` |
+| `required_status_checks.contexts` | `lint`, `test (3.11)`, `test (3.12)`, `test (3.13)`, `coverage`, `build`, `archgate`, `pr-issue-link`, `ty`, `deptry-pip-audit` |
 
 ### Single-maintainer caveat
 
@@ -43,7 +45,7 @@ reference:
 {
   "required_status_checks": {
     "strict": false,
-    "contexts": ["lint", "test", "coverage", "build"]
+    "contexts": ["lint", "test (3.11)", "test (3.12)", "test (3.13)", "coverage", "build", "archgate", "pr-issue-link", "ty", "deptry-pip-audit"]
   },
   "required_pull_request_reviews": {
     "dismiss_stale_reviews": true,
@@ -75,10 +77,10 @@ gh api repos/r3dlex/github-runners-for-repo/branches/main/protection
 The response must echo the payload above. Spot checks:
 
 ```bash
-# 4 required checks
+# 10 required checks
 gh api repos/r3dlex/github-runners-for-repo/branches/main/protection/required_status_checks \
   | jq '.contexts | sort'
-# => ["build", "coverage", "lint", "test"]
+# => ["archgate", "build", "coverage", "deptry-pip-audit", "lint", "pr-issue-link", "test (3.11)", "test (3.12)", "test (3.13)", "ty"]
 
 # 1 review, CODEOWNERS, no admin bypass, linear, no force-push, no deletion
 gh api repos/r3dlex/github-runners-for-repo/branches/main/protection | jq -e '
