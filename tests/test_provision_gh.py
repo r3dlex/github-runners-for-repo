@@ -508,6 +508,25 @@ def _privilege_stub(env: dict[str, str], name: str, body: str, log_name: str) ->
     env[f"STUB_{name.upper()}_LOG"] = str(stub_dir.parent / log_name)
 
 
+# The proxy and CA settings the clean environment keeps: a download
+# needs them, and none of them carries an identity.
+PROXY_AND_CA_VARIABLES = (
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+)
+
+
 # The ways root becomes another account without sudo, in the order the
 # script tries them.
 SWITCH_HELPERS = ("setpriv", "runuser", "su")
@@ -937,7 +956,9 @@ if [ -n "${{STUB_GH_HOME_FILE:-}}" ]; then
   printf '%s\\n' "${{HOME:-}}" > "$STUB_GH_HOME_FILE"
 fi
 if [ -n "${{STUB_GH_ENV_FILE:-}}" ]; then
-  for name in HOME USER LOGNAME XDG_CONFIG_HOME GH_CONFIG_DIR; do
+  for name in HOME USER LOGNAME XDG_CONFIG_HOME GH_CONFIG_DIR \\
+    http_proxy https_proxy no_proxy all_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY \\
+    SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS; do
     if [ -n "${{!name+x}}" ]; then
       printf '%s=%s\\n' "$name" "${{!name}}"
     fi
@@ -2453,6 +2474,35 @@ class TestEscalation:
         assert seen.get("LOGNAME") == _current_user()
 
     @pytest.mark.parametrize("helper", SWITCH_HELPERS)
+    def test_proxy_and_ca_settings_reach_the_runner_user(self, tmp_path: Path, helper: str) -> None:
+        """The clean environment keeps what a download needs, and only that.
+
+        The tool installs run through the same switch and download over
+        HTTPS: a host behind a proxy or a private CA cannot provision
+        without these. They carry no identity, so they pass; the config
+        dirs gh reads still do not.
+        """
+        env = _sandbox(tmp_path)
+        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _switch_helper(env, helper)
+        kept = {name: f"value-of-{name}" for name in PROXY_AND_CA_VARIABLES}
+        env.update(kept)
+        env.update({"XDG_CONFIG_HOME": "/root/.config", "GH_CONFIG_DIR": "/root/.config/gh"})
+        env_file = tmp_path / "gh-env"
+        env["STUB_GH_ENV_FILE"] = str(env_file)
+        _gh_stub(env)
+        script = _verify_script(env)
+
+        result = _run(script, env)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        seen = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+        for name, value in kept.items():
+            assert seen.get(name) == value, f"{name} did not reach the switched command"
+        assert "XDG_CONFIG_HOME" not in seen, "the invoker's XDG_CONFIG_HOME leaked"
+        assert "GH_CONFIG_DIR" not in seen, "the invoker's GH_CONFIG_DIR leaked"
+
+    @pytest.mark.parametrize("helper", SWITCH_HELPERS)
     def test_the_check_runs_from_the_runner_users_home(self, tmp_path: Path, helper: str) -> None:
         """The command must not start in the invoker's working directory.
 
@@ -2574,7 +2624,8 @@ esac
         """getent resolves a numeric key as a uid: that entry is someone else's."""
         result = self._home(self._env(tmp_path), "1502")
 
-        assert result.stdout != "/home/bob"
+        assert result.returncode != 0, "a uid key must not resolve to a home"
+        assert result.stdout == ""
 
     def test_the_login_shell_comes_from_the_entry(self, tmp_path: Path) -> None:
         result = _run(f"source \"{SCRIPT}\"; user_shell 'alice@corp.example'", self._env(tmp_path))
@@ -2947,6 +2998,34 @@ class TestRunnerPathFile:
         )
         assert lines[-1] == "/usr/local/bin", (
             f"the entries that were there have to survive: {lines}"
+        )
+
+    def test_a_relative_runner_home_is_written_where_it_is(self, tmp_path: Path) -> None:
+        """A relative runner home still names the file it named.
+
+        The switched command starts in the runner user's home, not in
+        the invoker's working directory, so a relative path handed to it
+        would name a file somewhere else. The runner home is made
+        absolute first.
+        """
+        env = _sandbox(tmp_path)
+        runner_home = _root_host_with_runner_home(tmp_path, env, _current_user())
+        env["RUNNER_HOMES"] = str(runner_home.relative_to(tmp_path))
+        path_file = runner_home / ".path"
+        path_file.write_text("/usr/local/bin\n")
+        _privilege_stub(env, "setpriv", SETPRIV_STUB, "setpriv-calls.log")
+        _mv_stub(env)
+        script = (
+            f'cd "{tmp_path}"; source "{SCRIPT}"; resolve_tool_dirs; ensure_user_path_in_runner'
+        )
+
+        result = _run(script, env)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert ".local/bin" in path_file.read_text(), result.stdout
+        mv_calls = Path(env["STUB_MV_LOG"]).read_text().splitlines()
+        assert any(f"-- {path_file}.provision." in call for call in mv_calls), (
+            f"the rename was not handed the absolute path: {mv_calls}"
         )
 
 

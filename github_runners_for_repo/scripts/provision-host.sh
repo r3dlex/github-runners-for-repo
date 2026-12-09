@@ -1291,9 +1291,15 @@ as_user() {
     # `env -i` with an allowlist — what sudo's env_reset keeps: PATH (the
     # callers rely on it, and pass their own `env PATH=...` when they
     # need a different one; an inner env wins), USER and LOGNAME, HOME
-    # and SHELL from the passwd entry, and the locale and terminal
-    # variables that are set. When the passwd entry has no home, HOME is
-    # left out.
+    # from the passwd entry, SHELL where getent can read it (not on
+    # macOS), and the locale and terminal variables that are set. When
+    # the passwd entry has no home, HOME is left out.
+    #
+    # The proxy and CA settings are kept as well: the tool installs
+    # (uv, bun, archgate, npm, brew) run through here and download over
+    # HTTPS, and a host behind a proxy or a private CA cannot provision
+    # without them. They carry no identity and gh does not read its
+    # config dir from any of them.
     #
     # The command also starts in a directory the target user can reach:
     # its home, else /. setpriv keeps the invoker's working directory
@@ -1313,7 +1319,10 @@ as_user() {
     if shell="$(user_shell "$user")"; then
       clean+=("SHELL=$shell")
     fi
-    for name in LANG TERM "${!LC_@}"; do
+    for name in LANG TERM "${!LC_@}" \
+      http_proxy https_proxy no_proxy all_proxy \
+      HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY \
+      SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS; do
       if [ -n "${!name+x}" ]; then
         clean+=("$name=${!name}")
       fi
@@ -1502,12 +1511,22 @@ passwd_entry() {
   printf '%s' "$entry"
 }
 
+# One field of the passwd entry of a user (1-based: 6 is the home, 7
+# the login shell). Fails when there is no entry; a field the entry
+# leaves empty prints nothing.
+passwd_field() {
+  local entry
+  local -a fields
+  entry="$(passwd_entry "$1")" || return 1
+  IFS=: read -r -a fields <<<"$entry"
+  printf '%s' "${fields[$(($2 - 1))]:-}"
+}
+
 # The login shell of a user, from the passwd database. Only getent can
 # tell; without it the shell is unknown and the caller leaves it out.
 user_shell() {
-  local entry home shell
-  entry="$(passwd_entry "$1")" || return 1
-  IFS=: read -r _ _ _ _ _ home shell <<<"$entry"
+  local shell
+  shell="$(passwd_field "$1" 7)" || return 1
   [ -n "$shell" ] || return 1
   printf '%s' "$shell"
 }
@@ -1522,9 +1541,8 @@ user_shell() {
 # through it. An unknown user leaves the tilde unexpanded, which is how
 # the failure is detected.
 user_home() {
-  local user="$1" home="" entry shell
-  if entry="$(passwd_entry "$user")"; then
-    IFS=: read -r _ _ _ _ _ home shell <<<"$entry"
+  local user="$1" home=""
+  if home="$(passwd_field "$user" 6)"; then
     [ -n "$home" ] || return 1
     printf '%s' "$home"
     return 0

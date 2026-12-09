@@ -200,12 +200,19 @@ setpriv keeps the whole invoking environment (HOME=/root included), and
 runuser/su fix HOME and SHELL but keep the rest — and `gh` reads
 `GH_CONFIG_DIR` and `XDG_CONFIG_HOME` before HOME, so a leaked root path
 fails the check with Permission denied (#40). `as_user` therefore runs
-the command under `env -i` with an allowlist (PATH, USER, LOGNAME, HOME
-and SHELL from passwd — `getent` first, so SSSD names like
-`user@domain` keep their home — LANG, LC_*, TERM), from the target's
-home or `/`, never the invoker's working directory: an unset HOME does
-not make Go programs fall back to passwd, and go-gh would then read a
-relative `.config/gh`. Do not pass the invoker's environment through.
+the command under `env -i` with an allowlist: PATH, USER, LOGNAME, HOME
+from passwd (`getent` first, so SSSD names like `user@domain` keep
+their home), SHELL where `getent` can read it (not on macOS), LANG,
+LC_*, TERM, and the proxy and CA settings (`http_proxy`, `https_proxy`,
+`no_proxy`, `all_proxy` in both cases, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`). The
+proxy and CA settings carry no identity, and the tool installs that
+download through `as_user` fail without them behind a proxy or a
+private CA. The command starts in the target's home or `/`, never the
+invoker's working directory: an unset HOME does not make Go programs
+fall back to passwd, and go-gh would then read a relative
+`.config/gh`. Do not pass the rest of the invoker's environment
+through.
 
 **The GitHub CLI release is pinned, and the pin is the anchor.**
 `GH_VERSION=latest` is **refused**: a release that is named at install
