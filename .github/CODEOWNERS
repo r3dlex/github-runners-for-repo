@@ -1,10 +1,16 @@
 # CODEOWNERS — required reviewers for the repository
 # See https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
 #
-# Single-owner repo: every change is reviewed by the owner.
-# When a second maintainer joins, list both handles in the wildcard rule
+# Code owners must be users or `@org/team` handles. An organization handle
+# such as `@r3dlex` is reported as an unknown owner and matches nobody.
+#
+# Single-maintainer repo: both handles are identities of the same
+# maintainer — `@br4vesirrobin` authors pull requests, `@glenn-the-frog`
+# reviews them — so either one can review what the other authored, and
+# `required_approving_review_count` stays at 1 (ARCH-002 single-maintainer
+# caveat). When a second human maintainer joins, add their handle here
 # and raise `required_approving_review_count` to 2 in the same ADR
-# amendment (ARCH-002 single-maintainer caveat, AC-20).
+# amendment (ARCH-002, AC-20).
 
 # Default owners for everything in the repo
-* @r3dlex
+* @br4vesirrobin @glenn-the-frog

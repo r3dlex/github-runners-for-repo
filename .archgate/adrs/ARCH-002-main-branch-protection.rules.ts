@@ -15,7 +15,7 @@ export default {
             message:
               "ARCH-002 requires .github/CODEOWNERS so `require_code_owner_reviews` can match a reviewer.",
             file: ".github/CODEOWNERS",
-            fix: "Create .github/CODEOWNERS with at least one rule, e.g. `* @r3dlex` for a single-owner repo.",
+            fix: "Create .github/CODEOWNERS with at least one rule, e.g. `* @br4vesirrobin` (a user or `@org/team` handle; an organization handle matches nobody).",
           });
           return;
         }
@@ -29,7 +29,7 @@ export default {
             message:
               "CODEOWNERS contains no rules — every path will be uncovered. Add at least one pattern.",
             file: ".github/CODEOWNERS",
-            fix: "Add a wildcard rule, e.g. `* @r3dlex`.",
+            fix: "Add a wildcard rule, e.g. `* @br4vesirrobin`.",
           });
         }
       },
