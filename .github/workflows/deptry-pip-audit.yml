@@ -55,10 +55,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      overflow_deptry-pip-audit: ${{ steps.queue.outputs.overflow_deptry-pip-audit }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Queue probe
+        id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/ci_queue_probe.py --step "pip-audit" --leg "deptry-pip-audit=deptry-pip-audit (self-hosted)"

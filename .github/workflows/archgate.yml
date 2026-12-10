@@ -45,10 +45,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      overflow_archgate: ${{ steps.queue.outputs.overflow_archgate }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Queue probe
+        id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/ci_queue_probe.py --step "archgate check" --leg "archgate=archgate (self-hosted)"

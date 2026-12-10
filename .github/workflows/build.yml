@@ -71,10 +71,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      overflow_build: ${{ steps.queue.outputs.overflow_build }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Queue probe
+        id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/ci_queue_probe.py --step "Verify entry point exists in built wheel" --leg "build=Build (self-hosted)"
