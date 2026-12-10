@@ -8,11 +8,9 @@ on:
 jobs:
   _archgate-self-hosted:
     name: "archgate (self-hosted)"
-    runs-on: [self-hosted, ubuntu-latest]
+    runs-on: [self-hosted, Linux]
     timeout-minutes: 30
     continue-on-error: true
-    outputs:
-      passed: ${{ steps.mark.outputs.passed }}
     steps:
       - uses: actions/checkout@v4
       # archgate v0.43+ ships a bundled TypeScript runtime (bun + node),
@@ -31,29 +29,58 @@ jobs:
       - name: archgate check
         # archgate-runtime: bundled
         run: archgate check
-      - id: mark
-        if: success()
-        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+
+  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # contract. Watches the primary leg below: `archgate check` is the
+  # primary's LAST work step, so any earlier failure (checkout, setup
+  # action) shows up as the watched step being skipped or never running,
+  # and only a `success` on it proves the fleet served the leg.
+  # `ubuntu-24.04` routes hosted-only: no self-hosted runner in this org
+  # carries that label. `timeout-minutes` covers the primary's own 30m
+  # lifetime plus the grace, because a served leg is watched to completion.
+  _archgate-overflow-probe:
+    name: "archgate (overflow-probe)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      overflow_archgate: ${{ steps.queue.outputs.overflow_archgate }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Queue probe
+        id: queue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_queue_probe.py --step "archgate check" --leg "archgate=archgate (self-hosted)"
 
   archgate:
     name: "archgate"
-    needs: _archgate-self-hosted
-    if: always()
-    runs-on: ubuntu-latest
+    needs: _archgate-overflow-probe
+    # !cancelled(), not success(): the probe is this job's only needs, and
+    # if the probe itself dies (checkout failure, lost runner), this job must
+    # still run — with no probe output its `!= 'false'` conditions rerun
+    # the work hosted. A skipped required check counts as successful, so
+    # skipping the canonical on a dead probe would be exactly the vacuous
+    # green the probe exists to rule out.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Route
-        run: echo "self-hosted passed=${{ needs._archgate-self-hosted.outputs.passed }}"
+        run: echo "overflow=${{ needs._archgate-overflow-probe.outputs.overflow_archgate }}"
 
-      - if: needs._archgate-self-hosted.outputs.passed != 'true'
+      - if: needs._archgate-overflow-probe.outputs.overflow_archgate != 'false'
         uses: actions/checkout@v4
 
       - name: Setup archgate
-        if: needs._archgate-self-hosted.outputs.passed != 'true'
+        if: needs._archgate-overflow-probe.outputs.overflow_archgate != 'false'
         # archgate-runtime: bundled
         uses: archgate/setup-action@v1
 
       - name: archgate check
-        if: needs._archgate-self-hosted.outputs.passed != 'true'
+        if: needs._archgate-overflow-probe.outputs.overflow_archgate != 'false'
         # archgate-runtime: bundled
         run: archgate check

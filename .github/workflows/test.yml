@@ -9,25 +9,33 @@ on:
 jobs:
   _test-self-hosted:
     name: "Test (self-hosted)"
-    runs-on: [self-hosted, ubuntu-latest]
+    runs-on: [self-hosted, Linux]
     timeout-minutes: 30
-    # Self-hosted is the preferred leg; the canonical job falls back to a
-    # GitHub-hosted runner when it fails, so a failure here must not fail
-    # the overall run. The job level continue-on-error does exactly that,
-    # but it also hides a FAILING TEST SUITE: the job reported success,
-    # the gate said "passed" and the hosted legs skipped the work, so a
-    # green run proved nothing. The outcome of the Test step is published
-    # below and the gate requires it, so a failing suite always runs on
-    # the hosted leg as well.
+    # This is the preferred lane and it matches EVERY self-hosted Linux
+    # runner in the fleet — the four X64 runners, the four
+    # ARM64-standard runners and the two arm64 minis — so all ten drain the
+    # queue in parallel. (`[self-hosted, ubuntu-latest]` — carried by the
+    # X64 and ARM64-standard runners — would exclude the minis deliberately;
+    # `[self-hosted, Linux]` never leaves a Linux tier out.)
+    #
+    # The arm64 minis ship no host Python. That is fine: the steps below
+    # self-provision — setup-uv installs uv, and `uv sync` installs the
+    # matrix interpreter it needs.
+    #
+    # GitHub's scheduler picks at random among the runners that match a
+    # job's labels, so a busy or suspended fleet makes this job queue
+    # indefinitely — and `timeout-minutes` does not bound that wait, because
+    # the clock only starts when the job STARTS. The overflow probe below
+    # and the canonical hosted leg exist to take the work over before that
+    # happens.
+    #
+    # continue-on-error keeps this job's failure from failing the run, but
+    # it also makes the job report SUCCESS when pytest fails, so nothing
+    # may trust the job result. The queue probe reads the truth the
+    # job-level flag would otherwise hide: the conclusion of the `Test`
+    # step, straight from the run's own jobs API (step conclusions arrive
+    # per leg in the payload; job outputs do not).
     continue-on-error: true
-    # Each version writes its own output. A matrix job that writes the
-    # same name from every leg keeps only the last leg to finish, so a
-    # later pass would erase an earlier failure and the gate would skip
-    # the hosted suite. GitHub combines uniquely named outputs.
-    outputs:
-      passed_3_11: ${{ steps.mark.outputs.passed_3_11 }}
-      passed_3_12: ${{ steps.mark.outputs.passed_3_12 }}
-      passed_3_13: ${{ steps.mark.outputs.passed_3_13 }}
     strategy:
       fail-fast: false
       matrix:
@@ -46,59 +54,100 @@ jobs:
         run: uv sync --frozen --python ${{ matrix.python-version }}
 
       - name: Test
-        id: test
         run: uv run pytest
 
-      - id: mark
-        if: always()
-        # The OUTCOME, not the conclusion: the job level continue-on-error
-        # turns a failed step into a successful job, and the needs context
-        # does not expose step outcomes at all. steps.test.outcome is
-        # "failure" when pytest failed and "skipped" when an earlier step
-        # kept the suite from running — neither may pass the gate.
-        # The key is the version, not a shared "passed": the last matrix
-        # leg to finish would otherwise overwrite the others.
-        env:
-          VERSION: ${{ matrix.python-version }}
-        run: echo "passed_${VERSION//./_}=${{ steps.test.outcome == 'success' }}" >> "$GITHUB_OUTPUT"
-
-  _test-gate:
-    name: "Test gate"
-    needs: _test-self-hosted
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # contract. It starts in PARALLEL with the primary and watches every
+  # `Test (self-hosted) (<version>)` leg through the run's own jobs API:
+  #
+  #   the fleet served a leg and its `Test` step concluded success
+  #     -> overflow_<key>=false: the canonical leg below SKIPS its work and
+  #        the fleet's result is what the required check reports.
+  #   a leg is still queued when the 60s grace ends, its `Test` step failed
+  #   or was skipped, it never appeared, the watcher budget is exhausted
+  #   or the API is unreachable
+  #     -> overflow_<key>=true (or missing): the canonical leg RERUNS the
+  #        work on GitHub-hosted infrastructure.
+  #
+  # The canonical conditions are inverted on purpose (`!= 'false'`), so a
+  # missing or unreadable probe output can only ever cost a hosted rerun —
+  # never a vacuous green check over a suite that did not run. The probe
+  # always exits 0 and must never fail the run: a skipped required check
+  # counts as successful, and skipping the canonical would be exactly the
+  # vacuous green this lane exists to make impossible.
+  #
+  # `ubuntu-24.04` is deliberate. Eight fleet runners (the X64 and
+  # ARM64-standard pools) carry `ubuntu-latest`, so anything routed on that
+  # label can bounce back onto self-hosted; no self-hosted runner carries
+  # `ubuntu-24.04`, which keeps this lane — and the canonical below —
+  # hosted-only, with the hosted minutes predictable. `timeout-minutes` covers the primary's own 30m
+  # lifetime plus the grace, because the probe watches a served leg to
+  # completion.
+  _test-overflow-probe:
+    name: "test (overflow-probe)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      passed: ${{ steps.check.outputs.passed }}
+      overflow_311: ${{ steps.queue.outputs.overflow_311 }}
+      overflow_312: ${{ steps.queue.outputs.overflow_312 }}
+      overflow_313: ${{ steps.queue.outputs.overflow_313 }}
     steps:
-      - id: check
-        # The job result is only half of the truth: the job level
-        # continue-on-error reports success even when pytest failed, and
-        # a matrix overwrites a shared output with whichever leg finishes
-        # last. Every version has its own output, and the gate needs all
-        # of them before it may tell the canonical job to skip the work.
-        if: needs._test-self-hosted.result == 'success' && needs._test-self-hosted.outputs.passed_3_11 == 'true' && needs._test-self-hosted.outputs.passed_3_12 == 'true' && needs._test-self-hosted.outputs.passed_3_13 == 'true'
-        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+
+      - name: Queue probe
+        id: queue
+        # One invocation watches all three matrix legs in a single poll
+        # loop — one API call per cycle serves every leg. The leg names
+        # must match the primary's display name exactly (job name plus the
+        # matrix suffix).
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/ci_queue_probe.py \
+            --step "Test" \
+            --leg "311=Test (self-hosted) (3.11)" \
+            --leg "312=Test (self-hosted) (3.12)" \
+            --leg "313=Test (self-hosted) (3.13)"
 
   test:
-    name: "test"
-    needs: [_test-self-hosted, _test-gate]
-    if: always()
-    runs-on: ubuntu-latest
+    # The display name MUST stay "test (3.<minor>)" — those exact strings are
+    # the branch-protection required contexts. An explicit matrix expression
+    # pins them; the auto-generated matrix suffix would append the include
+    # key and change the contexts.
+    name: "test (${{ matrix.python-version }})"
+    needs: _test-overflow-probe
+    # !cancelled(), not success(): this job's only needs is the probe, and
+    # if the probe itself dies (checkout failure, lost runner), this job
+    # must still run — with no probe output, its `!= 'false'` conditions
+    # rerun the whole matrix on the hosted runner. required_checks
+    # count a SKIPPED check as successful, so letting the canonical be
+    # skipped on a dead probe is precisely the vacuous green the probe
+    # exists to rule out.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - python-version: "3.11"
+            key: "311"
+          - python-version: "3.12"
+            key: "312"
+          - python-version: "3.13"
+            key: "313"
     steps:
       - name: Route
-        run: echo "self-hosted passed=${{ needs._test-gate.outputs.passed }}"
+        run: echo "overflow=${{ needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] }}"
 
-      - if: needs._test-gate.outputs.passed != 'true'
+      - if: needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] != 'false'
         uses: actions/checkout@v4
 
       - name: Install uv
-        if: needs._test-gate.outputs.passed != 'true'
+        if: needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] != 'false'
         uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
@@ -106,9 +155,9 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        if: needs._test-gate.outputs.passed != 'true'
+        if: needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] != 'false'
         run: uv sync --frozen --python ${{ matrix.python-version }}
 
       - name: Test
-        if: needs._test-gate.outputs.passed != 'true'
+        if: needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] != 'false'
         run: uv run pytest

@@ -9,11 +9,9 @@ on:
 jobs:
   _coverage-self-hosted:
     name: "Coverage (self-hosted)"
-    runs-on: [self-hosted, ubuntu-latest]
+    runs-on: [self-hosted, Linux]
     timeout-minutes: 30
     continue-on-error: true
-    outputs:
-      passed: ${{ steps.mark.outputs.passed }}
     steps:
       - run: rm -rf .coverage coverage.xml || true
 
@@ -43,25 +41,54 @@ jobs:
       - name: Coverage threshold drift guard (AC-22)
         run: uv run python tools/check_cov_threshold_drift.py
 
-      - id: mark
-        if: success()
-        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+
+  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # contract. Watches the primary leg below: `Coverage threshold drift guard
+  # (AC-22)` is the primary's LAST work step, so any earlier failure
+  # (pytest --cov, install steps) shows up as the watched step being skipped
+  # or never running, and only a `success` on it proves the fleet served the
+  # leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner in this
+  # org carries that label. `timeout-minutes` covers the primary's own 30m
+  # lifetime plus the grace, because a served leg is watched to completion.
+  _coverage-overflow-probe:
+    name: "coverage (overflow-probe)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      overflow_coverage: ${{ steps.queue.outputs.overflow_coverage }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Queue probe
+        id: queue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_queue_probe.py --step "Coverage threshold drift guard (AC-22)" --leg "coverage=Coverage (self-hosted)"
 
   coverage:
     name: "coverage"
-    needs: _coverage-self-hosted
-    if: always()
-    runs-on: ubuntu-latest
+    needs: _coverage-overflow-probe
+    # !cancelled(), not success(): the probe is this job's only needs, and
+    # if the probe itself dies (checkout failure, lost runner), this job must
+    # still run — with no probe output its `!= 'false'` conditions rerun
+    # the work hosted. A skipped required check counts as successful, so
+    # skipping the canonical on a dead probe would be exactly the vacuous
+    # green the probe exists to rule out.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Route
-        run: echo "self-hosted passed=${{ needs._coverage-self-hosted.outputs.passed }}"
+        run: echo "overflow=${{ needs._coverage-overflow-probe.outputs.overflow_coverage }}"
 
-      - if: needs._coverage-self-hosted.outputs.passed != 'true'
+      - if: needs._coverage-overflow-probe.outputs.overflow_coverage != 'false'
         uses: actions/checkout@v4
 
       - name: Install uv
-        if: needs._coverage-self-hosted.outputs.passed != 'true'
+        if: needs._coverage-overflow-probe.outputs.overflow_coverage != 'false'
         uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
@@ -74,17 +101,17 @@ jobs:
       # 3.12 is also exactly the interpreter the hosted leg runs, so the two
       # legs stay true substitutes for each other.
       - name: Install Python 3.12
-        if: needs._coverage-self-hosted.outputs.passed != 'true'
+        if: needs._coverage-overflow-probe.outputs.overflow_coverage != 'false'
         run: uv python install 3.12
 
       - name: Install dependencies
-        if: needs._coverage-self-hosted.outputs.passed != 'true'
+        if: needs._coverage-overflow-probe.outputs.overflow_coverage != 'false'
         run: uv sync --frozen --python 3.12
 
       - name: Coverage
-        if: needs._coverage-self-hosted.outputs.passed != 'true'
+        if: needs._coverage-overflow-probe.outputs.overflow_coverage != 'false'
         run: uv run pytest --cov=github_runners_for_repo --cov-report=xml --cov-fail-under=95
 
       - name: Coverage threshold drift guard (AC-22)
-        if: needs._coverage-self-hosted.outputs.passed != 'true'
+        if: needs._coverage-overflow-probe.outputs.overflow_coverage != 'false'
         run: uv run python tools/check_cov_threshold_drift.py

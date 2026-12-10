@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Queue probe for the CI's hosted overflow lane.
+
+GitHub's scheduler picks at random among the runners that match a job's
+`runs-on` labels; there is no "prefer self-hosted" switch. The CI therefore
+runs three lanes (see AGENTS.md, issue #47):
+
+- the PRIMARY on `[self-hosted, Linux]` — the whole Linux fleet, preferred;
+- a tiny hosted PROBE (this script) that starts in parallel with the
+  primary and watches each primary leg through the run's own jobs API;
+- the CANONICAL hosted leg on `ubuntu-24.04` — the required branch
+  protection check — which runs the real work when the probe says so.
+
+`ubuntu-24.04` is deliberate: no self-hosted runner in this org carries the
+label, so the probe and the canonical can never bounce back onto the fleet,
+while the primary (`[self-hosted, Linux]`) can never leave it.
+
+For each primary leg — matched by its exact display name, for example
+`Test (self-hosted) (3.11)` — the probe answers one question per leg: how
+did the fleet serve it?
+
+- still `queued` after `--grace` seconds  -> hosted takes over (overflow:
+  the fleet could not serve the leg in time, so instead of queueing
+  behind it the hosted canonical runs the work).
+- watched work step concluded `success`   -> the fleet PROVED the leg:
+  the canonical skips its work and the fleet's result is the check.
+- watched step failed, was skipped or the
+  leg finished without it                 -> failure fallback: an earlier
+  step died on the fleet (setup, infra, a real failure), so the work
+  reruns hosted. Sequential bash steps mean every earlier failure shows
+  up as the watched step being skipped or never running.
+- leg never appeared, watcher budget
+  (`--watch`) exhausted, API unreachable
+  all window, run identity missing        -> hosted takes over (fail open).
+
+The decision polarity is the safety pin. The canonical's work steps run
+UNLESS the probe output is exactly `false` (`needs.*.outputs.overflow_* !=
+'false'`), so a missing, stale or garbage probe output can only ever cost
+a hosted rerun of the work — never a vacuous green check over a suite
+that did not run. Only an observed `success` on the watched step produces
+`false`, and only then may the canonical skip.
+
+The probe itself always exits 0 and writes one decision per leg to
+$GITHUB_OUTPUT as `overflow_<KEY>=true|false`. A probe job must not fail:
+its only dependent is the canonical, and a skipped required check counts
+as successful — skipping THE CHECK is exactly the vacuous green this
+lane exists to make impossible.
+
+The script needs only the standard library, like tools/check_runner_tiers.py.
+
+Usage (from the probe job):
+
+    python3 tools/ci_queue_probe.py \\
+      --step "Test" \\
+      --leg "311=Test (self-hosted) (3.11)" \\
+      --leg "312=Test (self-hosted) (3.12)"
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from typing import NamedTuple
+
+API_ROOT = "https://api.github.com"
+API_VERSION = "2022-11-28"
+# The fleet picks jobs up fast (measured: median 2s, p95 4s, outliers
+# minutes), so 60s of queue silence is a wedged fleet, not a hiccup — and
+# long enough that a healthy fleet is never overtaken mid-grace.
+DEFAULT_GRACE_SECONDS = 60
+# The primary's own `timeout-minutes` bounds its runtime (30m here), so the
+# watcher budget only ever fires on pathological cases; it must cover the
+# primary's full lifetime because the probe may start watching mid-run.
+DEFAULT_WATCH_SECONDS = 1800
+DEFAULT_POLL_SECONDS = 10
+PER_PAGE = 100
+MAX_PAGES = 5
+# How often one poll cycle retries a failed API call, and how long it backs
+# off between attempts. Poll cycles repeat until a deadline is hit, so a
+# short outage rides out several of them.
+RETRIES_PER_POLL = 3
+RETRY_BACKOFF_SECONDS = 3.0
+
+_LEG_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# Internal decision values. _SERVED means the fleet leg PROVED the work
+# (the watched step concluded success); everything else converges on
+# _TAKEOVER. _write_outputs maps them to the `false` / `true` output
+# values the canonical's conditions read.
+_SERVED = "served"
+_TAKEOVER = "takeover"
+
+
+class Leg(NamedTuple):
+    """One watched primary leg: its output KEY and exact display name."""
+
+    key: str
+    name: str
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Watch the run's self-hosted primary legs and decide per leg "
+            "whether the hosted overflow lane runs the work."
+        )
+    )
+    parser.add_argument(
+        "--step",
+        required=True,
+        help=(
+            "exact name of the primary's LAST work step, e.g. 'Test' — "
+            "earlier failures show up as this step being skipped"
+        ),
+    )
+    parser.add_argument(
+        "--leg",
+        action="append",
+        type=_parse_leg,
+        required=True,
+        metavar="KEY=DISPLAY NAME",
+        help=(
+            "a primary leg to watch: the output key and the job's exact "
+            "display name, repeatable, e.g. '311=Test (self-hosted) (3.11)'"
+        ),
+    )
+    parser.add_argument(
+        "--grace",
+        type=int,
+        default=DEFAULT_GRACE_SECONDS,
+        help="seconds of queue silence before hosted takes over (default %(default)s)",
+    )
+    parser.add_argument(
+        "--watch",
+        type=int,
+        default=DEFAULT_WATCH_SECONDS,
+        help=(
+            "seconds a started leg may be watched before hosted takes over (default %(default)s)"
+        ),
+    )
+    parser.add_argument(
+        "--poll",
+        type=float,
+        default=DEFAULT_POLL_SECONDS,
+        help="seconds between polls (default %(default)s)",
+    )
+    return parser.parse_args(argv)
+
+
+def _parse_leg(raw: str) -> Leg:
+    key, separator, name = raw.partition("=")
+    if not separator or not key.strip() or not name.strip():
+        raise argparse.ArgumentTypeError("expected 'KEY=DISPLAY NAME'")
+    key = key.strip()
+    if not _LEG_KEY_PATTERN.fullmatch(key):
+        raise argparse.ArgumentTypeError(
+            "KEY must match [A-Za-z0-9_-]+ so it can be written to $GITHUB_OUTPUT"
+        )
+    return Leg(key=key, name=name.strip())
+
+
+def _fetch_run_jobs(repo: str, run_id: str, token: str) -> list[dict]:
+    """Return every job of the run, paginated.
+
+    Raises the last urllib error to the caller, which owns the retry policy.
+    """
+    jobs: list[dict] = []
+    page = 1
+    while True:
+        url = (
+            f"{API_ROOT}/repos/{repo}/actions/runs/{run_id}/jobs"
+            f"?per_page={PER_PAGE}&filter=latest&page={page}"
+        )
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": API_VERSION,
+            },
+        )
+        with urllib.request.urlopen(request) as response:
+            payload = json.load(response)
+        jobs.extend(payload.get("jobs", []))
+        total = int(payload.get("total_count", len(jobs)))
+        if len(jobs) >= total or page >= MAX_PAGES:
+            return jobs
+        page += 1
+
+
+def _fetch_run_jobs_with_retries(repo: str, run_id: str, token: str) -> list[dict]:
+    last_error: BaseException | None = None
+    for attempt in range(RETRIES_PER_POLL):
+        try:
+            return _fetch_run_jobs(repo, run_id, token)
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            last_error = error
+            if attempt < RETRIES_PER_POLL - 1:
+                time.sleep(RETRY_BACKOFF_SECONDS)
+    print(f"::warning::jobs API unreachable after {RETRIES_PER_POLL} attempts: {last_error}")
+    return []
+
+
+def _find_leg(jobs: list[dict], display_name: str) -> dict | None:
+    for job in jobs:
+        if str(job.get("name")) == display_name:
+            return job
+    return None
+
+
+def _watched_step_conclusion(job: dict, step_name: str) -> str | None:
+    """Classify the watched work step of one primary leg.
+
+    Returns "success" when the step proved the leg, "failed" when anything
+    went wrong (step failure, cancellation, timeout, being skipped, or the
+    leg finishing without the step ever running — a failed setup step), or
+    None while the answer is not yet known (the leg is still running and
+    the step has not concluded).
+    """
+    leg_completed = str(job.get("status")) == "completed"
+    for step in job.get("steps") or []:
+        if str(step.get("name")) == step_name:
+            if str(step.get("status")) == "completed":
+                conclusion = step.get("conclusion")
+                return "success" if conclusion == "success" else "failed"
+            if leg_completed:
+                # The leg finished while the watched step never completed:
+                # the step was skipped or cancelled and the work did not run.
+                return "failed"
+            return None
+    if leg_completed:
+        # The leg finished without the watched step at all: an earlier step
+        # failed on the fleet and the work never started there.
+        return "failed"
+    return None
+
+
+def _decide_leg(
+    job: dict | None,
+    step_name: str,
+    takeover_at: float,
+    watch_until: float,
+    now: float,
+) -> str | None:
+    """Return _SERVED, _TAKEOVER or None (= keep watching) for one leg.
+
+    `takeover_at` only applies to legs observed QUEUED: a leg that the
+    fleet STARTED within the grace period is watched to completion rather
+    than overtaken at the grace deadline.
+    """
+    if job is None:
+        # A leg the API does not mention could still appear (payload lag at
+        # run start); it gets the full budget before the fail-open takeover.
+        return _TAKEOVER if now >= watch_until else None
+    if str(job.get("status", "queued")) == "queued":
+        return _TAKEOVER if now >= takeover_at else None
+    conclusion = _watched_step_conclusion(job, step_name)
+    if conclusion == "success":
+        return _SERVED
+    if conclusion == "failed":
+        return _TAKEOVER
+    # The leg started and the watched step has not concluded yet.
+    return _TAKEOVER if now >= watch_until else None
+
+
+def run_probe(
+    args: argparse.Namespace,
+    legs: list[Leg],
+    *,
+    fetch=None,
+    clock=time.monotonic,
+    sleep=time.sleep,
+    env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Poll the run until every leg can be decided; never raises, never fails.
+
+    Returns one decision per leg: "false" when the fleet proved the leg,
+    "true" when the hosted overflow lane must run the work.
+    """
+    fetch = fetch if fetch is not None else _fetch_run_jobs_with_retries
+    env = env if env is not None else os.environ
+    repo = env.get("GITHUB_REPOSITORY", "")
+    run_id = env.get("GITHUB_RUN_ID", "")
+    token = env.get("GITHUB_TOKEN", "")
+    missing = [
+        name
+        for name, value in (
+            ("GITHUB_RUN_ID", run_id),
+            ("GITHUB_REPOSITORY", repo),
+            ("GITHUB_TOKEN", token),
+        )
+        if not value
+    ]
+    if missing:
+        # Without the run identity the question cannot even be asked; a
+        # hosted takeover is the fail-open answer, as for a dead API.
+        print(f"::warning::{', '.join(missing)} missing — hosted takes over for every leg")
+        return {leg.key: "true" for leg in legs}
+
+    decisions: dict[str, str | None] = {leg.key: None for leg in legs}
+    start = clock()
+    takeover_at = start + args.grace
+    watch_until = start + args.grace + args.watch
+    while True:
+        now = clock()
+        try:
+            jobs = fetch(repo, run_id, token)
+        except Exception as error:  # the probe never fails; treat as outage
+            print(f"::warning::jobs fetch raised, treating as an API outage: {error}")
+            jobs = []
+        for leg in legs:
+            if decisions[leg.key] is not None:
+                continue
+            decision = _decide_leg(
+                _find_leg(jobs, leg.name), args.step, takeover_at, watch_until, now
+            )
+            if decision is None:
+                continue
+            decisions[leg.key] = "false" if decision == _SERVED else "true"
+            if decision == _SERVED:
+                print(f"leg '{leg.name}': fleet served it (overflow_{leg.key}=false)")
+            else:
+                print(f"leg '{leg.name}': hosted takes over (overflow_{leg.key}=true)")
+        if all(value is not None for value in decisions.values()):
+            return {key: str(value) for key, value in decisions.items()}
+        remaining = watch_until - clock()
+        if remaining <= 0:
+            for leg in legs:
+                if decisions[leg.key] is None:
+                    decisions[leg.key] = "true"
+                    print(
+                        f"::warning::watcher budget exhausted for '{leg.name}' — hosted takes over"
+                    )
+            return {key: str(value) for key, value in decisions.items()}
+        sleep(min(args.poll, remaining))
+
+
+def _write_outputs(decisions: dict[str, str]) -> None:
+    """Write `overflow_<KEY>=<value>` to $GITHUB_OUTPUT (or stdout locally)."""
+    lines = [f"overflow_{key}={value}" for key, value in decisions.items()]
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as stream:
+            for line in lines:
+                stream.write(line + "\n")
+    for line in lines:
+        print(line)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    decisions = run_probe(args, args.leg)
+    _write_outputs(decisions)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
