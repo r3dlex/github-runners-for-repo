@@ -632,6 +632,12 @@ per matrix entry):
   leg (`overflow_<key>=false`); that step failed/skipped/missing on a completed
   leg, the leg never appeared, the 30m watcher budget ran out, or the API
   stayed unreachable → `overflow_<key>=true`. It always exits 0.
+  Its step (`id: queue`) writes the decisions into `$GITHUB_OUTPUT` and
+  the probe JOB must publish each one as a job output
+  (`outputs: overflow_<key>: ${{ steps.queue.outputs.overflow_<key> }}`) —
+  without that mapping `needs.*.outputs.overflow_*` resolves empty and
+  every canonical reruns hosted (live-caught on PR #49; the structural
+  test pins it).
 - The CANONICAL `X` — unchanged job id and display name (the branch-protection
   required context) — `needs` ONLY the probe, runs `if: ${{ !cancelled() }}`
   on `ubuntu-24.04` (in test.yml: one leg per matrix entry, addressed through
