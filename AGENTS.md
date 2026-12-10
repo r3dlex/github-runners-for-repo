@@ -609,15 +609,68 @@ ever deletes, so it never leaves a root-owned artefact behind — **do not
 add a `mkdir` under a runner home to the sweep.**
 
 Every job in `.github/workflows/` sets `timeout-minutes` explicitly — 30 for
-test/build/lint work, 5 for the health heartbeat and the verdict gate.
-GitHub's default is 360 minutes, and with only two Linux runners one hung
-job can occupy a runner for six hours.
+test/build/lint work, 35 for the `*-overflow-probe` watchers (they have to out-wait
+a served primary's own 30m lifetime plus the grace), 5 for the health heartbeat
+and the verdict gate. GitHub's default is 360 minutes, and with only two Linux
+runners one hung job can occupy a runner for six hours.
 
-GitHub-hosted runners **cannot start for private repositories** in this org:
-the Actions spending limit is exhausted ("The job was not started because
-recent account payments have failed or your spending limit needs to be
-increased."). Public repositories are unaffected. For private repos the
-self-hosted fleet is the only working path.
+**Hybrid lanes: self-hosted preferred, hosted minutes as timed overflow.**
+The Linux CI workflows each run three lanes (test.yml runs one full leg set
+per matrix entry):
+
+- The PRIMARY `_X-self-hosted` on `[self-hosted, Linux]` — every Linux
+  runner in the fleet (X64, ARM64-standard, arm64 minis) is eligible, so
+  all ten drain the queue. `continue-on-error: true` keeps a fleet failure
+  from failing the run; nothing may trust the job result the flag produces,
+  which is why the probe reads STEP conclusions from the jobs API instead.
+- The PROBE `_X-overflow-probe` on `ubuntu-24.04` — a tiny hosted job
+  (`timeout-minutes: 35`, `permissions: contents: read + actions: read`, never
+  `continue-on-error`) that starts IN PARALLEL with the primary and runs
+  `tools/ci_queue_probe.py` (stdlib-only) to watch every primary leg through
+  the run's own jobs API. Per leg: queued past the 60s grace → hosted takes
+  over; the primary's LAST work step concluded success → the fleet served the
+  leg (`overflow_<key>=false`); that step failed/skipped/missing on a completed
+  leg, the leg never appeared, the 30m watcher budget ran out, or the API
+  stayed unreachable → `overflow_<key>=true`. It always exits 0.
+- The CANONICAL `X` — unchanged job id and display name (the branch-protection
+  required context) — `needs` ONLY the probe, runs `if: ${{ !cancelled() }}`
+  on `ubuntu-24.04` (in test.yml: one leg per matrix entry, addressed through
+  `outputs[format('overflow_{0}', matrix.key)]`), and gates EVERY work step on
+  `needs._X-overflow-probe.outputs.overflow_X != 'false'`.
+
+The condition polarity is fail-closed on purpose: work steps run UNLESS the
+probe literally said `false`, so a failed, skipped or silent probe can only
+ever cost a hosted rerun — never a vacuous green check over work that did not
+run. Only a probe-observed `success` on the primary's watched step lets the
+canonical skip, and then the fleet's result is what the check reports. A
+skipped required check counts as successful, which is exactly why the probe
+must never fail and the canonical must never be skipped. Keep the three
+invariants when touching this: the inverted `!= 'false'` conditions,
+`!cancelled()` (not `success()`) on the canonical, and the probe always
+exiting 0.
+
+Routing invariants: `ubuntu-24.04` is hosted-only on purpose — no self-hosted
+runner carries that label (verified against the live org), so the probe and
+the canonical can never bounce back onto the fleet. The minis deliberately do
+not carry `ubuntu-latest` (the X64 and ARM64-standard pools do), so
+`[self-hosted, Linux]` is the label set every Linux tier matches; the minis
+ship no host Python, but the workflow steps self-provision via uv. A healthy
+fleet picks jobs up in seconds (median 2s, p95 4s measured over 300
+dispatches) — 60 seconds of queue silence is a wedged fleet, not a hiccup, and
+a queue is NOT bounded by `timeout-minutes`, because the clock only starts
+when the job STARTS. A late fleet pickup can duplicate an execution; it can
+never hide a failure — the probe answers only "did the fleet serve the leg in
+time".
+
+GitHub-hosted runners are available again for private repositories in
+this org — the Actions spending limit that once failed every hosted job
+with "The job was not started because recent account payments have
+failed or your spending limit needs to be increased." is now paid, and
+those hosted minutes are exactly what the hybrid lanes above spend as
+timed overflow. The self-hosted fleet stays the preferred pool: the
+hosted probe and canonical only ever take the work when the fleet could
+not serve a leg in time (or the leg failed on the fleet), never as the
+default.
 
 ## The fleet heartbeat
 

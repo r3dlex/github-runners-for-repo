@@ -9,11 +9,9 @@ on:
 jobs:
   _build-self-hosted:
     name: "Build (self-hosted)"
-    runs-on: [self-hosted, ubuntu-latest]
+    runs-on: [self-hosted, Linux]
     timeout-minutes: 30
     continue-on-error: true
-    outputs:
-      passed: ${{ steps.mark.outputs.passed }}
     steps:
       - run: rm -rf dist/ || true
 
@@ -57,25 +55,51 @@ jobs:
           name: dist
           path: dist/
 
-      - id: mark
-        if: success()
-        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+
+  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # contract. Watches the primary leg below: `Verify entry point exists in
+  # built wheel` is the primary's LAST work step, so any earlier failure
+  # (uv build, install steps) shows up as the watched step being skipped or
+  # never running, and only a `success` on it proves the fleet served the
+  # leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner in this org
+  # carries that label. `timeout-minutes` covers the primary's own 30m
+  # lifetime plus the grace, because a served leg is watched to completion.
+  _build-overflow-probe:
+    name: "build (overflow-probe)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Queue probe
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_queue_probe.py --step "Verify entry point exists in built wheel" --leg "build=Build (self-hosted)"
 
   build:
     name: "build"
-    needs: _build-self-hosted
-    if: always()
-    runs-on: ubuntu-latest
+    needs: _build-overflow-probe
+    # !cancelled(), not success(): the probe is this job's only needs, and
+    # if the probe itself dies (checkout failure, lost runner), this job must
+    # still run — with no probe output its `!= 'false'` conditions rerun
+    # the work hosted. A skipped required check counts as successful, so
+    # skipping the canonical on a dead probe would be exactly the vacuous
+    # green the probe exists to rule out.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Route
-        run: echo "self-hosted passed=${{ needs._build-self-hosted.outputs.passed }}"
+        run: echo "overflow=${{ needs._build-overflow-probe.outputs.overflow_build }}"
 
-      - if: needs._build-self-hosted.outputs.passed != 'true'
+      - if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         uses: actions/checkout@v4
 
       - name: Install uv
-        if: needs._build-self-hosted.outputs.passed != 'true'
+        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
@@ -88,19 +112,19 @@ jobs:
       # 3.12 is also exactly the interpreter the hosted leg runs, so the two
       # legs stay true substitutes for each other.
       - name: Install Python 3.12
-        if: needs._build-self-hosted.outputs.passed != 'true'
+        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         run: uv python install 3.12
 
       - name: Install dependencies
-        if: needs._build-self-hosted.outputs.passed != 'true'
+        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         run: uv sync --frozen --python 3.12
 
       - name: Build
-        if: needs._build-self-hosted.outputs.passed != 'true'
+        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         run: uv build
 
       - name: Verify entry point exists in built wheel
-        if: needs._build-self-hosted.outputs.passed != 'true'
+        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         run: |
           uv run python -c "
           import zipfile, sys
@@ -111,7 +135,7 @@ jobs:
               print('entry point OK:', entry[0])
           "
 
-      - if: needs._build-self-hosted.outputs.passed != 'true'
+      - if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         uses: actions/upload-artifact@v4
         with:
           name: dist
