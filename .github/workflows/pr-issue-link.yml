@@ -67,10 +67,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      overflow_pr-issue-link: ${{ steps.queue.outputs.overflow_pr-issue-link }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Queue probe
+        id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/ci_queue_probe.py --step "Run check_pr_link.py" --leg "pr-issue-link=pr-issue-link (self-hosted)"

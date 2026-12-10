@@ -90,10 +90,15 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      overflow_311: ${{ steps.queue.outputs.overflow_311 }}
+      overflow_312: ${{ steps.queue.outputs.overflow_312 }}
+      overflow_313: ${{ steps.queue.outputs.overflow_313 }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Queue probe
+        id: queue
         # One invocation watches all three matrix legs in a single poll
         # loop — one API call per cycle serves every leg. The leg names
         # must match the primary's display name exactly (job name plus the

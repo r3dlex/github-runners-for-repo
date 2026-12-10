@@ -229,6 +229,37 @@ def test_test_matrix_legs_and_required_contexts() -> None:
         assert f'python-version: "{version}"' in canonical, version
 
 
+def test_probe_job_publishes_the_overflow_outputs() -> None:
+    """Every `needs.*.outputs.overflow_*` reference must actually resolve.
+
+    The probe writes `overflow_<key>=<value>` into `$GITHUB_OUTPUT` — a
+    STEP output. The probe job must map each one as a job `outputs:`
+    entry (and the step must carry `id: queue`), otherwise
+    `needs.*.outputs.overflow_*` resolves to the empty string,
+    `'' != 'false'` is true, and the canonical reruns the whole work
+    hosted even when the fleet served the leg. Observed live on PR #49:
+    the probe decided `false`, the canonical ran everything anyway.
+    """
+    for filename in [*NON_MATRIX_CI, "test.yml"]:
+        text = _workflow_text(filename)
+        base = Path(filename).stem
+        probe = _job_blocks(text)[f"_{base}-overflow-probe"]
+        keys = ["311", "312", "313"] if filename == "test.yml" else [base]
+        outputs = re.search(r"^    outputs:\n((?:      .+\n)+)", probe, re.MULTILINE)
+        assert outputs is not None, f"{filename}: probe job publishes no outputs"
+        for key in keys:
+            mapping = "      overflow_%s: ${{ steps.queue.outputs.overflow_%s }}" % (
+                key,
+                key,
+            )
+            assert mapping in outputs.group(1), (
+                f"{filename}: job output overflow_{key} is not mapped to the queue step"
+            )
+        assert re.search(r"^      - name: Queue probe\n        id: queue$", probe, re.MULTILINE), (
+            f"{filename}: the queue step has no id: queue"
+        )
+
+
 def test_health_heartbeat_stays_self_hosted_only() -> None:
     """The fleet heartbeat must never overflow onto hosted machines.
 

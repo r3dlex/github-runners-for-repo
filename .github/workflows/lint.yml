@@ -56,10 +56,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      overflow_lint: ${{ steps.queue.outputs.overflow_lint }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Queue probe
+        id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 tools/ci_queue_probe.py --step "Ruff format check" --leg "lint=Lint (self-hosted)"
