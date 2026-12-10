@@ -2,7 +2,7 @@
 
 ## Overview
 
-Seven GitHub Actions workflows run on every push to `main` and on every pull request. All are zero-install: they use `astral-sh/setup-uv@v4` + `uv sync --frozen` + `uv run <tool>` — no Poetry, no custom pipeline-runner library, no pre-configured runners or external services required.
+Nine GitHub Actions CI workflows run on every push to `main` and on every pull request (`runner-health.yml` is the tenth workflow — a heartbeat, not a gate). All are zero-install: they use `astral-sh/setup-uv@v4` + `uv sync --frozen` + `uv run <tool>` — no Poetry, no custom pipeline-runner library, no pre-configured runners or external services required.
 
 The same `uv run` commands run locally via pre-commit (see `.pre-commit-config.yaml` and `AGENTS.md`) and in CI. Local and CI parity is enforced: if a check is green on a maintainer's machine, it will be green in CI.
 
@@ -69,6 +69,23 @@ Dependency hygiene: deptry catches unused/undeclared dependencies, pip-audit cat
 - **Runs:** `uv run deptry .` + `uv run pip-audit`
 - **Fails on:** any dependency issue or known vulnerability
 
+### secrets-scan (`secrets-scan.yml`)
+
+gitleaks over the full git history.
+
+- **Runs:** `gitleaks detect --source . --config .gitleaks.toml --redact --no-banner` (binary pinned to 8.30.1, platform-matched tarball)
+- **Fails on:** any detected secret — advisory, not a required branch-protection check (the pre-commit `gitleaks` hook mirrors it locally)
+
+## Hybrid lanes (issue #47)
+
+Every CI workflow runs three lanes (workflows with a matrix — `test.yml` — run one full set per matrix leg):
+
+1. **Primary** `_<name>-self-hosted` on `[self-hosted, Linux]` — the preferred lane; every Linux runner in the fleet (X64, ARM64-standard, arm64 minis) is eligible. `continue-on-error: true` keeps a fleet failure from failing the run.
+2. **Probe** `_<name>-overflow-probe` on `ubuntu-24.04` — tiny hosted watcher (`timeout-minutes: 35`), runs `tools/ci_queue_probe.py` in parallel with the primary and decides per leg whether the fleet served it. Only the primary's LAST work step concluding `success` yields `false` (fleet served); queued past the 60s grace, failed/skipped/missing, never appeared, watcher budget or API exhausted → `true` (hosted takes over). Always exits 0.
+3. **Canonical** `<name>` on `ubuntu-24.04` — unchanged id and display name (the branch-protection required context); `needs` only the probe, `if: ${{ !cancelled() }}`, and every work step under `needs._<name>-overflow-probe.outputs.overflow_<key> != 'false'`.
+
+The condition polarity is fail-closed: a missing or failed probe can only ever cost a hosted rerun — never a vacuous green check. See AGENTS.md ("Hybrid lanes") for the full rationale and the three invariants that must survive any refactor, and `tests/test_workflow_overflow.py` for their enforcement.
+
 ## Design Decisions
 
 **Why `astral-sh/setup-uv@v4`?**
@@ -77,7 +94,7 @@ It's the upstream first-party action for `uv`. It caches `~/.cache/uv` keyed on 
 **Why `uv sync --frozen` in CI?**
 `--frozen` means "do not modify the lockfile" — it asserts the committed `uv.lock` is in sync with `pyproject.toml`. If they drift, the install fails fast.
 
-**Why seven workflows and not one?**
+**Why nine workflows and not one?**
 Each concern (style, correctness, packaging, types, dependencies, governance, PR hygiene) has a distinct failure mode and fix path. Splitting them gives faster feedback — a lint failure doesn't block seeing test results — and lets branch protection require each as a separate gate.
 
 **Why matrix only on tests?**
