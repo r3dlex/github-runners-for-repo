@@ -1,7 +1,7 @@
 {
   "required_status_checks": {
     "strict": false,
-    "contexts": ["lint", "test", "coverage", "build"]
+    "contexts": ["lint", "test (3.11)", "test (3.12)", "test (3.13)", "coverage", "build", "archgate", "pr-issue-link", "ty", "deptry-pip-audit"]
   },
   "required_pull_request_reviews": {
     "dismiss_stale_reviews": true,

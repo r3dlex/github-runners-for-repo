@@ -24,6 +24,12 @@ In addition the project uses the 8 required status checks listed in
 safety net (the review count is trace, not separation of duties — see
 the single-maintainer caveat below).
 
+The `test` workflow's canonical job runs a Python-version matrix, so
+GitHub reports the legs as `test (3.11)`, `test (3.12)` and
+`test (3.13)` — a bare `test` check never exists. The contexts list
+names the legs; requiring a check the workflow never reports blocks
+every PR.
+
 ## Decision
 
 Branch protection on `main` enforces the following policy:
@@ -38,7 +44,7 @@ Branch protection on `main` enforces the following policy:
 | `allow_force_pushes` | false |
 | `allow_deletions` | false |
 | `restrictions` | null |
-| `required_status_checks.contexts` | `lint`, `test`, `coverage`, `build`, `archgate`, `pr-issue-link`, `ty`, `deptry-pip-audit` |
+| `required_status_checks.contexts` | `lint`, `test (3.11)`, `test (3.12)`, `test (3.13)`, `coverage`, `build`, `archgate`, `pr-issue-link`, `ty`, `deptry-pip-audit` |
 
 The exact `gh api` payload and the rollback snippet live in
 `docs/branch-protection.md`. The companion rule asserts
