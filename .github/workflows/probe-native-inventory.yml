@@ -1,0 +1,38 @@
+name: probe-native-inventory
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inventory:
+    name: inventory (${{ matrix.tier }})
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: mac-arm64-primary
+            runner: '["self-hosted","macOS","ARM64","r3dlex-org"]'
+          - tier: linux-arm64-standard
+            runner: '["self-hosted","Linux","ARM64","r3dlex-linux-arm64"]'
+          - tier: linux-x64
+            runner: '["self-hosted","Linux","X64","r3dlex-org"]'
+    steps:
+      - name: Record native inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "runner=$RUNNER_NAME host=$(hostname)"
+          echo "arch=$(uname -m) os=$(uname -s)"
+          RUNNER_DIR="$(dirname "$RUNNER_WORKSPACE")"
+          if [ -x "$RUNNER_DIR/config.sh" ]; then
+            echo "runner-dir=$RUNNER_DIR"
+            "$RUNNER_DIR/config.sh" --version 2>&1 | head -3 || true
+          else
+            echo "config.sh not executable at $RUNNER_DIR"
+            ls "$RUNNER_DIR" 2>/dev/null | head -10 || true
+          fi
