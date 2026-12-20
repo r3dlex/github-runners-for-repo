@@ -38,12 +38,15 @@ Four modules:
   else `repo`), `runner_url`, and `api_path` properties that the API
   client reads.
 - `github_api.py` — `_check_access`, `get_registration_token`,
-  `list_runners`, `remove_runner`. All four dispatch on
-  `config.api_path`, so the same code path serves org- and repo-scope.
+  `list_runners`, `remove_runner`, `list_runner_labels`,
+  `add_runner_labels`, `set_runner_labels`, `remove_runner_label`. All
+  dispatch on `config.api_path`, so the same code path serves org- and
+  repo-scope.
 - `runner_manager.py` — `install` (download + extract),
-  `configure` (token + `config.sh`), `start` (`run.sh` or `svc.sh`),
-  `stop` (`svc.sh` teardown), `status` (API list), `remove` (API
-  delete).
+  `configure` (token + `config.sh`, non-root enforced),
+  `start` (`run.sh` or `svc.sh`, non-root enforced),
+  `stop` (`svc.sh` teardown), `status` (API list), `labels` (custom label
+  inspect/add/remove/set), `remove` (API delete).
 - `cli.py` — argparse subcommand dispatch with `--target-dir`,
   `--name`, `--labels`, `--runner-group`, `--work-dir`, `--service`,
   `--version`, and `--env-file` flags.
@@ -110,6 +113,11 @@ User runs `gh-runners stop --target-dir ./runners/mac-1`
 User runs `gh-runners status`
     │
     └─► GET /orgs/{org}/actions/runners → list with status, busy, labels
+
+User runs `gh-runners labels --name r3dlex-runner-1 --remove r3dlex-org`
+    │
+    ├─► List runners, find id for the named runner
+    └─► DELETE /orgs/{org}/actions/runners/{id}/labels/r3dlex-org
 
 User runs `gh-runners remove --name r3dlex-runner-1`
     │

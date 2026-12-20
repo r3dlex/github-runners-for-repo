@@ -119,6 +119,55 @@ class TestCLI:
         main(["remove", "--name", "stale-runner"])
         mock_remove.assert_called_once_with("config", "stale-runner")
 
+    @patch("github_runners_for_repo.cli.manage_labels")
+    @patch("github_runners_for_repo.cli.load_config")
+    def test_labels_command_list(self, mock_load, mock_labels):
+        mock_load.return_value = "config"
+        main(["labels", "--name", "r3dlex-linux-x64-5"])
+        mock_labels.assert_called_once_with(
+            "config",
+            "r3dlex-linux-x64-5",
+            add=None,
+            remove=None,
+            replace=None,
+        )
+
+    @patch("github_runners_for_repo.cli.manage_labels")
+    @patch("github_runners_for_repo.cli.load_config")
+    def test_labels_command_add_and_remove(self, mock_load, mock_labels):
+        mock_load.return_value = "config"
+        main(
+            [
+                "labels",
+                "--name",
+                "r3dlex-linux-x64-5",
+                "--add",
+                "ubuntu-latest, r3dlex-x64-docker",
+                "--remove",
+                "r3dlex-org",
+            ]
+        )
+        mock_labels.assert_called_once_with(
+            "config",
+            "r3dlex-linux-x64-5",
+            add=["ubuntu-latest", "r3dlex-x64-docker"],
+            remove=["r3dlex-org"],
+            replace=None,
+        )
+
+    @patch("github_runners_for_repo.cli.manage_labels")
+    @patch("github_runners_for_repo.cli.load_config")
+    def test_labels_command_set_empty(self, mock_load, mock_labels):
+        mock_load.return_value = "config"
+        main(["labels", "--name", "r3dlex-linux-x64-5", "--set", ""])
+        mock_labels.assert_called_once_with(
+            "config",
+            "r3dlex-linux-x64-5",
+            add=None,
+            remove=None,
+            replace=[],
+        )
+
     @patch("github_runners_for_repo.cli.install")
     @patch("github_runners_for_repo.cli.load_config")
     def test_env_file_option(self, mock_load, mock_install):

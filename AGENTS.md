@@ -78,6 +78,7 @@ uv run gh-runners start --service
 uv run gh-runners stop
 uv run gh-runners status
 uv run gh-runners remove --name <NAME>
+uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 ```
 
 ### Project Structure
@@ -271,8 +272,14 @@ The flow for one runner:
    systemd on Linux).
 4. `gh-runners stop` — runs `svc.sh stop && svc.sh uninstall` for
    service-mode runners.
-5. `gh-runners status` / `gh-runners remove` — query and mutate the
-   runner list at the configured scope via the GitHub API.
+5. `gh-runners status` / `gh-runners labels` / `gh-runners remove` — query and
+   mutate the runner list and custom labels at the configured scope via the
+   GitHub API.
+
+Both `gh-runners configure` and `gh-runners start` refuse to run as root
+(`euid == 0`) or with `RUNNER_ALLOW_RUNASROOT` enabled: jobs spawned by a root
+runner inherit UID 0 / `CAP_DAC_OVERRIDE` and bypass POSIX `chmod(0o000)` /
+`0o555` checks.
 
 See `specs/architecture.md` for more details.
 
@@ -671,6 +678,14 @@ The check lives in `tools/check_runner_tiers.py` and is tested by
 `tests/test_check_runner_tiers.py`. It was an inline script in the
 workflow until 2026-11-28, which is why nobody could test it and why it
 stayed broken for a month. **Keep it in the repository.**
+
+**Every heartbeat leg verifies non-root execution and POSIX mode enforcement.**
+A containerised runner launched as `uid=0` (`RUNNER_ALLOW_RUNASROOT=1`) passes
+liveness, tooling, writability and disk probes while silently breaking any job
+that tests `chmod(0o000)` / `EACCES`. `tools/check_runner_isolation.py`
+(tested by `tests/test_check_runner_isolation.py`, stdlib-only Python 3.9+)
+asserts `geteuid() != 0`, rejects `RUNNER_ALLOW_RUNASROOT`, and verifies that
+reading a `0o000` probe file in `$RUNNER_TEMP` raises `PermissionError`.
 
 **A runner can be `online` and unable to take a job.** GitHub expires a
 runner's session long after it stops hearing from it, so the API reports

@@ -19,10 +19,19 @@ import urllib.request
 from pathlib import Path
 
 from .config import RunnerConfig
-from .github_api import get_registration_token, list_runners, remove_runner
+from .github_api import (
+    add_runner_labels,
+    get_registration_token,
+    list_runner_labels,
+    list_runners,
+    remove_runner,
+    remove_runner_label,
+    set_runner_labels,
+)
 
 DEFAULT_RUNNER_VERSION = "2.334.0"
 GITHUB_RUNNER_RELEASES = "https://github.com/actions/runner/releases/download"
+TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 PROVISION_SCRIPT = Path(__file__).parent / "scripts" / "provision-host.sh"
 
@@ -130,6 +139,26 @@ def provision(config: RunnerConfig, non_interactive: bool = False) -> None:
     print("Host provisioning complete.")
 
 
+def _assert_not_root(action: str) -> None:
+    """Refuse running the runner agent as root or with RUNNER_ALLOW_RUNASROOT.
+
+    A runner executing as effective UID 0 (or with CAP_DAC_OVERRIDE) bypasses
+    POSIX ``chmod(0o000)`` / ``0o555`` restrictions, breaking tests that verify
+    ``EACCES`` failures.
+    """
+    geteuid = getattr(os, "geteuid", None)
+    if geteuid is not None and geteuid() == 0:
+        raise RunnerError(
+            f"Refusing to {action} runner as root (euid=0): jobs bypass POSIX "
+            "permission checks (chmod 000 / EACCES). Run as a dedicated non-root user."
+        )
+    if os.environ.get("RUNNER_ALLOW_RUNASROOT", "").strip().lower() in TRUTHY_ENV_VALUES:
+        raise RunnerError(
+            f"Refusing to {action} runner with RUNNER_ALLOW_RUNASROOT set: "
+            "unset it and run as a dedicated non-root user."
+        )
+
+
 def _require_config_sh(target_dir: Path) -> Path:
     config_sh = target_dir / "config.sh"
     if not config_sh.exists():
@@ -156,6 +185,7 @@ def configure(
     ``--runnergroup`` values. With ``replace=True`` (default), an existing
     runner with the same name is replaced in place.
     """
+    _assert_not_root("configure")
     target_dir = target_dir.expanduser().resolve()
     config_sh = _require_config_sh(target_dir)
 
@@ -206,6 +236,7 @@ def start(
     replaces the current process with ``run.sh`` in the foreground.
     """
     del config  # scope is captured at configure time
+    _assert_not_root("start")
     target_dir = target_dir.expanduser().resolve()
     config_sh = _require_config_sh(target_dir)
     _ = config_sh
@@ -284,3 +315,64 @@ def remove(config: RunnerConfig, name: str) -> None:
         return
     remove_runner(config, int(target["id"]))
     print(f"Runner '{name}' (id={target['id']}) removed from {config.runner_url}.")
+
+
+def _normalize_labels(raw_labels: list[str], *, allow_empty: bool = False) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_labels:
+        item = raw.strip()
+        if not item:
+            raise RunnerError("Label names must not be empty or whitespace-only.")
+        if item not in seen:
+            seen.add(item)
+            normalized.append(item)
+    if not normalized and not allow_empty:
+        raise RunnerError("At least one non-empty label must be specified.")
+    return normalized
+
+
+def labels(
+    config: RunnerConfig,
+    name: str,
+    *,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    replace: list[str] | None = None,
+) -> list[dict]:
+    """Inspect or update custom labels for a registered runner by name.
+
+    With no mutation flags, lists all current labels. ``replace`` replaces all
+    custom labels (pass ``[]`` to clear them) and cannot be combined with
+    ``add`` or ``remove``.
+    """
+    if replace is not None and (add is not None or remove is not None):
+        raise RunnerError("Cannot combine --set with --add or --remove.")
+
+    normalized_replace = (
+        _normalize_labels(replace, allow_empty=True) if replace is not None else None
+    )
+    normalized_add = _normalize_labels(add) if add is not None else None
+    normalized_remove = _normalize_labels(remove) if remove is not None else None
+
+    runners = list_runners(config)
+    target = next((r for r in runners if r.get("name") == name), None)
+    if target is None:
+        raise RunnerError(f"Runner '{name}' not found in {config.runner_url}.")
+    runner_id = int(target["id"])
+
+    if normalized_replace is not None:
+        current = set_runner_labels(config, runner_id, normalized_replace)
+    elif normalized_add is None and normalized_remove is None:
+        current = list_runner_labels(config, runner_id)
+    else:
+        current = []
+        if normalized_add is not None:
+            current = add_runner_labels(config, runner_id, normalized_add)
+        if normalized_remove is not None:
+            for label in normalized_remove:
+                current = remove_runner_label(config, runner_id, label)
+
+    formatted = ", ".join(label["name"] for label in current)
+    print(f"Runner '{name}' (id={runner_id}) labels=[{formatted}]")
+    return current
