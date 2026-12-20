@@ -138,6 +138,13 @@ jobs:
           cat "$probe"
           rm -f "$probe"
 
+      - name: Non-root and POSIX permission enforcement
+        # A runner executing as uid=0 or holding CAP_DAC_OVERRIDE bypasses
+        # chmod(0o000)/0o555 checks and silently breaks tests that assert
+        # EACCES. Keep the check in tools/check_runner_isolation.py so it
+        # is unit-tested and runs on Python 3.9+ (macOS) without packages.
+        run: python3 tools/check_runner_isolation.py
+
       - name: Disk headroom
         run: |
           set -euo pipefail

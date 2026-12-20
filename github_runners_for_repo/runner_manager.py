@@ -17,9 +17,23 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import ModuleType
+
+try:
+    import pwd as _pwd
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _pwd: ModuleType | None = None
 
 from .config import RunnerConfig
-from .github_api import get_registration_token, list_runners, remove_runner
+from .github_api import (
+    add_runner_labels,
+    get_registration_token,
+    list_runner_labels,
+    list_runners,
+    remove_runner,
+    remove_runner_label,
+    set_runner_labels,
+)
 
 DEFAULT_RUNNER_VERSION = "2.334.0"
 GITHUB_RUNNER_RELEASES = "https://github.com/actions/runner/releases/download"
@@ -130,6 +144,75 @@ def provision(config: RunnerConfig, non_interactive: bool = False) -> None:
     print("Host provisioning complete.")
 
 
+def _assert_no_run_as_root_env(action: str) -> None:
+    """Refuse any non-empty RUNNER_ALLOW_RUNASROOT.
+
+    Upstream ``actions/runner`` checks ``[ -z "$RUNNER_ALLOW_RUNASROOT" ]``,
+    so any non-empty value (including ``"0"``, ``"false"``, or whitespace)
+    disarms its root guard.
+    """
+    if os.environ.get("RUNNER_ALLOW_RUNASROOT", "") != "":
+        raise RunnerError(
+            f"Refusing to {action} runner with RUNNER_ALLOW_RUNASROOT set "
+            "(actions/runner treats any non-empty value, including '0' or 'false', "
+            "as enabling root): unset it and run as a dedicated non-root user."
+        )
+
+
+def _is_root_euid() -> bool:
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
+
+
+def _assert_not_root(action: str) -> None:
+    """Refuse running the runner agent as root or with RUNNER_ALLOW_RUNASROOT."""
+    _assert_no_run_as_root_env(action)
+    if _is_root_euid():
+        raise RunnerError(
+            f"Refusing to {action} runner as root (euid=0): jobs bypass POSIX "
+            "permission checks (chmod 000 / EACCES). Run as a dedicated non-root user."
+        )
+
+
+def _validate_non_root_service_user(candidate: str) -> str:
+    """Validate that a service username is non-empty and resolves to a non-root UID."""
+    name = candidate.strip()
+    if not name:
+        raise RunnerError("Service user must not be empty or whitespace-only.")
+    if _pwd is not None:
+        try:
+            pw_entry = _pwd.getpwnam(name)
+        except KeyError as exc:
+            raise RunnerError(f"Service user '{name}' does not exist.") from exc
+        if pw_entry.pw_uid == 0:
+            raise RunnerError(f"Refusing to install runner service for root user '{name}' (uid=0).")
+    elif name == "root":
+        raise RunnerError("Refusing to install runner service for root user 'root'.")
+    return name
+
+
+def _resolve_linux_service_user(target_dir: Path, service_user: str | None) -> str:
+    """Resolve and validate a non-root user for Linux ``svc.sh install``."""
+    if service_user is not None:
+        return _validate_non_root_service_user(service_user)
+
+    candidate = os.environ.get("SUDO_USER", "").strip()
+    if not candidate and _pwd is not None:
+        owner_uid = target_dir.stat().st_uid
+        if owner_uid != 0:
+            try:
+                candidate = _pwd.getpwuid(owner_uid).pw_name
+            except KeyError:
+                candidate = ""
+    if not candidate:
+        raise RunnerError(
+            "Refusing to install Linux runner service as root without a non-root service user: "
+            "pass --service-user <user>, invoke via sudo as a non-root user, or chown "
+            f"{target_dir} to the non-root runner user."
+        )
+    return _validate_non_root_service_user(candidate)
+
+
 def _require_config_sh(target_dir: Path) -> Path:
     config_sh = target_dir / "config.sh"
     if not config_sh.exists():
@@ -156,6 +239,7 @@ def configure(
     ``--runnergroup`` values. With ``replace=True`` (default), an existing
     runner with the same name is replaced in place.
     """
+    _assert_not_root("configure")
     target_dir = target_dir.expanduser().resolve()
     config_sh = _require_config_sh(target_dir)
 
@@ -198,28 +282,50 @@ def start(
     config: RunnerConfig,
     target_dir: Path,
     as_service: bool = False,
+    service_user: str | None = None,
 ) -> None:
     """Start the runner in ``target_dir``.
 
     With ``as_service=True`` (recommended for persistent hosts), installs
     and starts a launchd (macOS) or systemd (Linux) service. Otherwise
     replaces the current process with ``run.sh`` in the foreground.
+
+    On Linux, ``svc.sh install`` must run as root to write the systemd unit,
+    so ``start(..., as_service=True)`` allows ``euid == 0`` only when a
+    verified non-root service user is resolved and passed explicitly to
+    ``svc.sh install <user>``.
     """
     del config  # scope is captured at configure time
+    _assert_no_run_as_root_env("start")
+    if service_user is not None and not as_service:
+        raise RunnerError("--service-user can only be used with --service.")
     target_dir = target_dir.expanduser().resolve()
     config_sh = _require_config_sh(target_dir)
     _ = config_sh
 
+    os_name, _ = detect_platform()
     if as_service:
+        install_cmd: list[str]
         svc = _svc(target_dir)
         if svc is None:
             raise RunnerError(f"svc.sh not found in {target_dir}; cannot install as service.")
+        if os_name == "Linux" and _is_root_euid():
+            resolved_user = _resolve_linux_service_user(target_dir, service_user)
+            install_cmd = [str(svc), "install", resolved_user]
+        else:
+            _assert_not_root("start")
+            if service_user is not None:
+                validated_user = _validate_non_root_service_user(service_user)
+                install_cmd = [str(svc), "install", validated_user]
+            else:
+                install_cmd = [str(svc), "install"]
         print(f"Installing runner service from {target_dir}...")
-        subprocess.run([str(svc), "install"], cwd=target_dir, check=True)  # noqa: S603
+        subprocess.run(install_cmd, cwd=target_dir, check=True)  # noqa: S603
         subprocess.run([str(svc), "start"], cwd=target_dir, check=True)  # noqa: S603
         print("Runner service installed and started.")
         return
 
+    _assert_not_root("start")
     run_sh = target_dir / "run.sh"
     if not run_sh.exists():
         raise RunnerError(f"run.sh not found in {target_dir}")
@@ -284,3 +390,75 @@ def remove(config: RunnerConfig, name: str) -> None:
         return
     remove_runner(config, int(target["id"]))
     print(f"Runner '{name}' (id={target['id']}) removed from {config.runner_url}.")
+
+
+def _normalize_labels(raw_labels: list[str], *, allow_empty: bool = False) -> list[str]:
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_labels:
+        item = raw.strip()
+        if not item:
+            raise RunnerError("Label names must not be empty or whitespace-only.")
+        if item in {".", ".."}:
+            raise RunnerError(f"Invalid label name {item!r}: dot segments are not allowed.")
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            normalized.append(item)
+    if not normalized and not allow_empty:
+        raise RunnerError("At least one non-empty label must be specified.")
+    return normalized
+
+
+def labels(
+    config: RunnerConfig,
+    name: str,
+    *,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    replace: list[str] | None = None,
+) -> list[dict]:
+    """Inspect or update custom labels for a registered runner by name.
+
+    With no mutation flags, lists all current labels. ``replace`` replaces all
+    custom labels (pass ``[]`` to clear them) and cannot be combined with
+    ``add`` or ``remove``.
+    """
+    if replace is not None and (add is not None or remove is not None):
+        raise RunnerError("Cannot combine --set with --add or --remove.")
+
+    normalized_replace = (
+        _normalize_labels(replace, allow_empty=True) if replace is not None else None
+    )
+    normalized_add = _normalize_labels(add) if add is not None else None
+    normalized_remove = _normalize_labels(remove) if remove is not None else None
+
+    if normalized_add is not None and normalized_remove is not None:
+        remove_keys = {item.lower() for item in normalized_remove}
+        overlap = [item for item in normalized_add if item.lower() in remove_keys]
+        if overlap:
+            raise RunnerError(
+                f"Cannot both add and remove the same label(s): {', '.join(overlap)}."
+            )
+
+    runners = list_runners(config)
+    target = next((r for r in runners if r.get("name") == name), None)
+    if target is None:
+        raise RunnerError(f"Runner '{name}' not found in {config.runner_url}.")
+    runner_id = int(target["id"])
+
+    if normalized_replace is not None:
+        current = set_runner_labels(config, runner_id, normalized_replace)
+    elif normalized_add is None and normalized_remove is None:
+        current = list_runner_labels(config, runner_id)
+    else:
+        current = []
+        if normalized_add is not None:
+            current = add_runner_labels(config, runner_id, normalized_add)
+        if normalized_remove is not None:
+            for label in normalized_remove:
+                current = remove_runner_label(config, runner_id, label)
+
+    formatted = ", ".join(label["name"] for label in current)
+    print(f"Runner '{name}' (id={runner_id}) labels=[{formatted}]")
+    return current

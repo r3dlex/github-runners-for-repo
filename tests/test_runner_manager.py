@@ -19,6 +19,7 @@ from github_runners_for_repo.runner_manager import (
     detect_platform,
     download_url,
     install,
+    labels,
     package_name,
     provision,
     remove,
@@ -172,6 +173,13 @@ class TestInstall:
 
 
 class TestConfigure:
+    @pytest.fixture(autouse=True)
+    def _non_root_env(self, monkeypatch):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1000, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+
     @patch("github_runners_for_repo.runner_manager.subprocess.run")
     @patch("github_runners_for_repo.runner_manager.get_registration_token")
     def test_configure_runs_config_sh(self, mock_token, mock_run, config, installed_runner, capsys):
@@ -277,6 +285,13 @@ class TestConfigure:
 
 
 class TestStart:
+    @pytest.fixture(autouse=True)
+    def _non_root_env(self, monkeypatch):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1000, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+
     @patch("github_runners_for_repo.runner_manager.os.execv")
     @patch("github_runners_for_repo.runner_manager.subprocess.run")
     def test_start_foreground_uses_run_sh(
@@ -390,6 +405,346 @@ class TestRemove:
         mock_delete.assert_not_called()
         captured = capsys.readouterr()
         assert "not found" in captured.out
+
+
+class TestNonRootGuard:
+    def test_configure_refuses_root_euid(self, monkeypatch, config, installed_runner):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        with pytest.raises(RunnerError, match="Refusing to configure runner as root"):
+            configure(config, installed_runner, name="r1")
+
+    @pytest.mark.parametrize("raw", ["1", "0", "false", " "])
+    def test_configure_refuses_any_non_empty_runasroot_env(
+        self, monkeypatch, config, installed_runner, raw
+    ):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1001, raising=False
+        )
+        monkeypatch.setenv("RUNNER_ALLOW_RUNASROOT", raw)
+        with pytest.raises(RunnerError, match="RUNNER_ALLOW_RUNASROOT"):
+            configure(config, installed_runner, name="r1")
+
+    def test_start_refuses_root_euid_foreground(self, monkeypatch, config, installed_runner):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        with pytest.raises(RunnerError, match="Refusing to start runner as root"):
+            start(config, installed_runner, as_service=False)
+
+    def test_start_service_refuses_runasroot_env(self, monkeypatch, config, installed_runner):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1001, raising=False
+        )
+        monkeypatch.setenv("RUNNER_ALLOW_RUNASROOT", "0")
+        with pytest.raises(RunnerError, match="RUNNER_ALLOW_RUNASROOT"):
+            start(config, installed_runner, as_service=True)
+
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Darwin", "arm64")
+    )
+    def test_start_service_macos_refuses_root_euid(
+        self, _mock_plat, monkeypatch, config, installed_runner
+    ):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        with pytest.raises(RunnerError, match="Refusing to start runner as root"):
+            start(config, installed_runner, as_service=True)
+
+    @patch("github_runners_for_repo.runner_manager.subprocess.run")
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Linux", "x86_64")
+    )
+    def test_start_service_linux_root_uses_explicit_non_root_service_user(
+        self, _mock_plat, mock_run, monkeypatch, config, installed_runner
+    ):
+        fake_pwd = MagicMock()
+        fake_pwd.getpwnam.return_value = MagicMock(pw_uid=1001, pw_name="runner")
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", fake_pwd)
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        monkeypatch.delenv("SUDO_USER", raising=False)
+
+        start(config, installed_runner, as_service=True, service_user="runner")
+        assert mock_run.call_args_list[0][0][0] == [
+            str(installed_runner / "svc.sh"),
+            "install",
+            "runner",
+        ]
+        assert mock_run.call_args_list[1][0][0] == [str(installed_runner / "svc.sh"), "start"]
+
+    @patch("github_runners_for_repo.runner_manager.subprocess.run")
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Linux", "x86_64")
+    )
+    def test_start_service_linux_root_resolves_sudo_user(
+        self, _mock_plat, mock_run, monkeypatch, config, installed_runner
+    ):
+        fake_pwd = MagicMock()
+        fake_pwd.getpwnam.return_value = MagicMock(pw_uid=1000, pw_name="andre")
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", fake_pwd)
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        monkeypatch.setenv("SUDO_USER", "andre")
+
+        start(config, installed_runner, as_service=True)
+        assert mock_run.call_args_list[0][0][0][-1] == "andre"
+
+    @patch("github_runners_for_repo.runner_manager.subprocess.run")
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Linux", "x86_64")
+    )
+    def test_start_service_linux_root_falls_back_to_target_dir_owner(
+        self, _mock_plat, mock_run, monkeypatch, config, installed_runner
+    ):
+        fake_pwd = MagicMock()
+        fake_pwd.getpwuid.return_value = MagicMock(pw_uid=1001, pw_name="runner")
+        fake_pwd.getpwnam.return_value = MagicMock(pw_uid=1001, pw_name="runner")
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", fake_pwd)
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        monkeypatch.delenv("SUDO_USER", raising=False)
+
+        with patch("pathlib.Path.stat", return_value=MagicMock(st_uid=1001)):
+            start(config, installed_runner, as_service=True)
+        assert mock_run.call_args_list[0][0][0][-1] == "runner"
+
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Linux", "x86_64")
+    )
+    def test_start_service_linux_root_refuses_when_no_non_root_user_resolved(
+        self, _mock_plat, monkeypatch, config, installed_runner
+    ):
+        fake_pwd = MagicMock()
+        fake_pwd.getpwuid.side_effect = KeyError(1001)
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", fake_pwd)
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        monkeypatch.delenv("SUDO_USER", raising=False)
+
+        with patch("pathlib.Path.stat", return_value=MagicMock(st_uid=1001)):
+            with pytest.raises(RunnerError, match="without a non-root service user"):
+                start(config, installed_runner, as_service=True)
+
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Linux", "x86_64")
+    )
+    def test_start_service_linux_root_refuses_root_owned_dir_without_sudo_user(
+        self, _mock_plat, monkeypatch, config, installed_runner
+    ):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        monkeypatch.delenv("SUDO_USER", raising=False)
+
+        with patch("pathlib.Path.stat", return_value=MagicMock(st_uid=0)):
+            with pytest.raises(RunnerError, match="without a non-root service user"):
+                start(config, installed_runner, as_service=True)
+
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Linux", "x86_64")
+    )
+    def test_start_service_linux_root_refuses_root_service_user_and_unknown_user(
+        self, _mock_plat, monkeypatch, config, installed_runner
+    ):
+        fake_pwd = MagicMock()
+        fake_pwd.getpwnam.return_value = MagicMock(pw_uid=0, pw_name="root")
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", fake_pwd)
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+
+        with pytest.raises(RunnerError, match="uid=0"):
+            start(config, installed_runner, as_service=True, service_user="root")
+
+        fake_pwd.getpwnam.side_effect = KeyError("ghost")
+        with pytest.raises(RunnerError, match="does not exist"):
+            start(config, installed_runner, as_service=True, service_user="ghost")
+
+    @patch("github_runners_for_repo.runner_manager.subprocess.run")
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Linux", "x86_64")
+    )
+    def test_start_service_linux_root_without_pwd_module(
+        self, _mock_plat, mock_run, monkeypatch, config, installed_runner
+    ):
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", None)
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+
+        with pytest.raises(RunnerError, match="root user 'root'"):
+            start(config, installed_runner, as_service=True, service_user="root")
+
+        start(config, installed_runner, as_service=True, service_user="runner")
+        assert mock_run.call_args_list[0][0][0][-1] == "runner"
+
+    @patch("github_runners_for_repo.runner_manager.subprocess.run")
+    def test_start_service_non_root_forwards_validated_service_user(
+        self, mock_run, monkeypatch, config, installed_runner
+    ):
+        fake_pwd = MagicMock()
+        fake_pwd.getpwnam.return_value = MagicMock(pw_uid=1001, pw_name="runner")
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", fake_pwd)
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1000, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        start(config, installed_runner, as_service=True, service_user=" runner ")
+        assert mock_run.call_args_list[0][0][0] == [
+            str(installed_runner / "svc.sh"),
+            "install",
+            "runner",
+        ]
+
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Linux", "x86_64")
+    )
+    def test_start_service_explicit_blank_service_user_does_not_fallback(
+        self, _mock_plat, monkeypatch, config, installed_runner
+    ):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        monkeypatch.setenv("SUDO_USER", "andre")
+        with pytest.raises(RunnerError, match="must not be empty"):
+            start(config, installed_runner, as_service=True, service_user="")
+        with pytest.raises(RunnerError, match="must not be empty"):
+            start(config, installed_runner, as_service=True, service_user="   ")
+
+    def test_start_foreground_rejects_service_user(self, monkeypatch, config, installed_runner):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1000, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        with pytest.raises(RunnerError, match="only be used with --service"):
+            start(config, installed_runner, as_service=False, service_user="runner")
+
+    def test_start_service_non_root_rejects_root_service_user(
+        self, monkeypatch, config, installed_runner
+    ):
+        fake_pwd = MagicMock()
+        fake_pwd.getpwnam.return_value = MagicMock(pw_uid=0, pw_name="root")
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", fake_pwd)
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1000, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        with pytest.raises(RunnerError, match="uid=0"):
+            start(config, installed_runner, as_service=True, service_user="root")
+
+
+class TestLabels:
+    @patch("github_runners_for_repo.runner_manager.list_runner_labels")
+    @patch("github_runners_for_repo.runner_manager.list_runners")
+    def test_list_labels_for_runner(self, mock_runners, mock_list_labels, org_config, capsys):
+        mock_runners.return_value = [{"id": 233, "name": "r3dlex-linux-x64-5"}]
+        mock_list_labels.return_value = [
+            {"name": "self-hosted", "type": "read-only"},
+            {"name": "r3dlex-org", "type": "custom"},
+        ]
+        result = labels(org_config, "r3dlex-linux-x64-5")
+        assert [lbl["name"] for lbl in result] == ["self-hosted", "r3dlex-org"]
+        mock_list_labels.assert_called_once_with(org_config, 233)
+        captured = capsys.readouterr()
+        assert "r3dlex-linux-x64-5" in captured.out
+        assert "r3dlex-org" in captured.out
+
+    @patch("github_runners_for_repo.runner_manager.add_runner_labels")
+    @patch("github_runners_for_repo.runner_manager.list_runners")
+    def test_add_labels_deduplicates_and_strips(self, mock_runners, mock_add, org_config):
+        mock_runners.return_value = [{"id": 233, "name": "x64-5"}]
+        mock_add.return_value = [{"name": "ubuntu-latest"}, {"name": "r3dlex-x64-docker"}]
+
+        result = labels(
+            org_config, "x64-5", add=[" ubuntu-latest ", "r3dlex-x64-docker", "ubuntu-latest"]
+        )
+        assert len(result) == 2
+        mock_add.assert_called_once_with(org_config, 233, ["ubuntu-latest", "r3dlex-x64-docker"])
+
+    @patch("github_runners_for_repo.runner_manager.remove_runner_label")
+    @patch("github_runners_for_repo.runner_manager.list_runners")
+    def test_remove_labels_in_order(self, mock_runners, mock_remove, org_config):
+        mock_runners.return_value = [{"id": 233, "name": "x64-5"}]
+        mock_remove.side_effect = [
+            [{"name": "self-hosted"}, {"name": "extra"}],
+            [{"name": "self-hosted"}],
+        ]
+        result = labels(org_config, "x64-5", remove=["r3dlex-org", "extra"])
+        assert result == [{"name": "self-hosted"}]
+        assert mock_remove.call_count == 2
+        mock_remove.assert_any_call(org_config, 233, "r3dlex-org")
+        mock_remove.assert_any_call(org_config, 233, "extra")
+
+    @patch("github_runners_for_repo.runner_manager.remove_runner_label")
+    @patch("github_runners_for_repo.runner_manager.add_runner_labels")
+    @patch("github_runners_for_repo.runner_manager.list_runners")
+    def test_add_and_remove_in_same_call(self, mock_runners, mock_add, mock_remove, org_config):
+        mock_runners.return_value = [{"id": 233, "name": "x64-5"}]
+        mock_add.return_value = [{"name": "r3dlex-org"}, {"name": "r3dlex-x64-docker"}]
+        mock_remove.return_value = [{"name": "r3dlex-x64-docker"}]
+
+        result = labels(org_config, "x64-5", add=["r3dlex-x64-docker"], remove=["r3dlex-org"])
+        assert result == [{"name": "r3dlex-x64-docker"}]
+        mock_add.assert_called_once_with(org_config, 233, ["r3dlex-x64-docker"])
+        mock_remove.assert_called_once_with(org_config, 233, "r3dlex-org")
+
+    @patch("github_runners_for_repo.runner_manager.set_runner_labels")
+    @patch("github_runners_for_repo.runner_manager.list_runners")
+    def test_replace_labels_and_clear_empty(self, mock_runners, mock_set, org_config):
+        mock_runners.return_value = [{"id": 233, "name": "x64-5"}]
+        mock_set.return_value = [{"name": "self-hosted"}]
+
+        result = labels(org_config, "x64-5", replace=[])
+        assert result == [{"name": "self-hosted"}]
+        mock_set.assert_called_once_with(org_config, 233, [])
+
+    def test_replace_cannot_combine_with_add_or_remove(self, org_config):
+        with pytest.raises(RunnerError, match="Cannot combine --set"):
+            labels(org_config, "x64-5", add=["a"], replace=["b"])
+        with pytest.raises(RunnerError, match="Cannot combine --set"):
+            labels(org_config, "x64-5", remove=["a"], replace=["b"])
+
+    @pytest.mark.parametrize(("add_lbl", "remove_lbl"), [("foo", "foo"), ("Foo", "foo")])
+    def test_overlapping_add_and_remove_raises(self, org_config, add_lbl, remove_lbl):
+        with pytest.raises(RunnerError, match="Cannot both add and remove"):
+            labels(org_config, "x64-5", add=[add_lbl], remove=[remove_lbl])
+
+    @pytest.mark.parametrize("dot_label", [".", "..", " .. "])
+    def test_dot_segment_label_raises(self, org_config, dot_label):
+        with pytest.raises(RunnerError, match="dot segments"):
+            labels(org_config, "x64-5", remove=[dot_label])
+
+    def test_blank_label_raises(self, org_config):
+        with pytest.raises(RunnerError, match="must not be empty"):
+            labels(org_config, "x64-5", add=["valid", "  "])
+
+    def test_empty_add_list_raises(self, org_config):
+        with pytest.raises(RunnerError, match="At least one non-empty label"):
+            labels(org_config, "x64-5", add=[])
+
+    @patch("github_runners_for_repo.runner_manager.list_runners")
+    def test_missing_runner_raises(self, mock_runners, org_config):
+        mock_runners.return_value = [{"id": 1, "name": "other"}]
+        with pytest.raises(RunnerError, match="not found"):
+            labels(org_config, "ghost")
 
 
 # Imported here (not at top) to keep the test header tidy and to avoid

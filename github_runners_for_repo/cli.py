@@ -10,12 +10,19 @@ from .runner_manager import (
     DEFAULT_RUNNER_VERSION,
     configure,
     install,
+    labels as manage_labels,
     provision,
     remove,
     start,
     status,
     stop,
 )
+
+
+def _parse_csv_labels(raw: str) -> list[str]:
+    if raw == "":
+        return []
+    return [item.strip() for item in raw.split(",")]
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -115,6 +122,11 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Install and start as a launchd (macOS) or systemd (Linux) service",
     )
+    start_p.add_argument(
+        "--service-user",
+        default=None,
+        help="Non-root user to run the Linux systemd service as (used with --service)",
+    )
 
     stop_p = subparsers.add_parser(
         "stop",
@@ -135,6 +147,28 @@ def main(argv: list[str] | None = None) -> None:
     )
     remove_p.add_argument("--name", required=True, help="Runner name to deregister")
 
+    labels_p = subparsers.add_parser(
+        "labels",
+        help="Inspect or update custom labels on a registered runner",
+    )
+    labels_p.add_argument("--name", required=True, help="Runner name to inspect or update")
+    labels_p.add_argument(
+        "--add",
+        default=None,
+        help="Comma-separated custom labels to add",
+    )
+    labels_p.add_argument(
+        "--remove",
+        default=None,
+        help="Comma-separated custom labels to remove",
+    )
+    labels_p.add_argument(
+        "--set",
+        dest="set_labels",
+        default=None,
+        help="Comma-separated custom labels to replace all existing custom labels (empty clears)",
+    )
+
     args = parser.parse_args(argv)
     config = load_config(args.env_file)
 
@@ -153,13 +187,29 @@ def main(argv: list[str] | None = None) -> None:
             replace=not args.no_replace,
         )
     elif args.command == "start":
-        start(config, args.target_dir, as_service=args.service)
+        if args.service_user is not None:
+            start(
+                config,
+                args.target_dir,
+                as_service=args.service,
+                service_user=args.service_user,
+            )
+        else:
+            start(config, args.target_dir, as_service=args.service)
     elif args.command == "stop":
         stop(config, args.target_dir)
     elif args.command == "status":
         status(config)
     elif args.command == "remove":
         remove(config, args.name)
+    elif args.command == "labels":
+        manage_labels(
+            config,
+            args.name,
+            add=_parse_csv_labels(args.add) if args.add is not None else None,
+            remove=_parse_csv_labels(args.remove) if args.remove is not None else None,
+            replace=_parse_csv_labels(args.set_labels) if args.set_labels is not None else None,
+        )
 
 
 if __name__ == "__main__":
