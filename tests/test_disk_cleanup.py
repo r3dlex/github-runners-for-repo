@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import os
 import platform
+import select
 import shlex
 import shutil
 import subprocess
+import sys
+import sysconfig
 import time
 from pathlib import Path
 
@@ -47,7 +50,7 @@ DAY = 86400.0
 
 
 def _make_runnable(binary: Path) -> None:
-    """Make a COPIED system binary executable on macOS.
+    """Make a COPIED binary executable on macOS.
 
     A copy of an Apple platform binary keeps its signature but is killed
     with SIGKILL the moment it is executed outside its original location:
@@ -1967,29 +1970,92 @@ class TestExecutableLiveness:
         """
         tree = _managed_interpreter(tmp_path)
         target = tree / "bin" / "python3"
-        # A real binary, so the kernel's /proc/<pid>/exe names it. The
-        # content is copied and the mode set explicitly: copy2 also
+        # A REAL interpreter, so the kernel's /proc/<pid>/exe names it.
+        #
+        # The interpreter that runs the tests is copied rather than a
+        # system binary: /bin/sleep is a coreutils MULTICALL on some
+        # hosts (cargo installs one, and /bin/sleep is a symlink to it),
+        # and a multicall dispatches on the name of the executable it was
+        # started under - a copy named "python3" is told to run a program
+        # it does not have, exits 1, and the test fails while proving
+        # nothing. On macOS framework builds (Homebrew, python.org),
+        # bin/python3 is a launcher stub that execv()s Python.app outside
+        # the tree, so copy the underlying framework executable when present.
+        #
+        # The content is copied and the mode set explicitly: copy2 also
         # copies the extended attributes, which a copy onto another
         # volume refuses.
-        shutil.copyfile("/bin/sleep", target)
+        source_binary = Path(sys.executable)
+        if platform.system() == "Darwin":
+            framework_python = (
+                Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+            )
+            if framework_python.is_file():
+                source_binary = framework_python
+        shutil.copyfile(source_binary, target)
         target.chmod(0o755)
         _make_runnable(target)
         # The tree is aged AFTER the copy: a fresh file would survive the
         # sweep on its mtime alone and the test would prove nothing.
         _age(tree, 60)
 
-        holder = subprocess.Popen([str(target), "30"], cwd=tmp_path)
+        # A relocated interpreter computes its prefix from its own path,
+        # and the copy has none - so point PYTHONHOME at the original
+        # prefix/exec_prefix and expose LIBDIR for --enable-shared builds
+        # that resolve libpython via RUNPATH/LD_LIBRARY_PATH (modern
+        # uv-managed python-build-standalone statically links libpython).
+        env = dict(os.environ, PYTHONHOME=f"{sys.base_prefix}:{sys.base_exec_prefix}")
+        libdir = sysconfig.get_config_var("LIBDIR")
+        if libdir:
+            lib_var = "DYLD_LIBRARY_PATH" if platform.system() == "Darwin" else "LD_LIBRARY_PATH"
+            existing = env.get(lib_var)
+            env[lib_var] = f"{libdir}:{existing}" if existing else str(libdir)
+
+        holder = subprocess.Popen(
+            [str(target), "-S", "-c", "import time; print('ready', flush=True); time.sleep(30)"],
+            cwd=tmp_path,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
         try:
-            time.sleep(0.5)
-            assert holder.poll() is None, (
-                "the fixture binary did not start, so the test would prove "
-                f"nothing (exit {holder.poll()})"
-            )
+            assert holder.stdout is not None and holder.stderr is not None
+            ready_fds, _, _ = select.select([holder.stdout], [], [], 10.0)
+            ready_line = holder.stdout.readline().strip() if ready_fds else ""
+            if ready_line != "ready" or holder.poll() is not None:
+                holder.terminate()
+                try:
+                    _out, err = holder.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    holder.kill()
+                    _out, err = holder.communicate()
+                pytest.fail(
+                    "the fixture binary did not reach ready state, so the test would prove "
+                    f"nothing (exit={holder.returncode}, ready={ready_line!r}, stderr={err!r})"
+                )
+            # Age the tree AGAIN, now that the interpreter has started and
+            # signaled readiness. Executing it updates its access time on
+            # a filesystem mounted with relatime, and the "used recently"
+            # rule would then keep the tree on its own. Re-aging ensures
+            # liveness (not recency) is what preserves the tree.
+            _age(tree, 60)
             output = _sweep_caches(runner_home, tmp_path, tier=3)
         finally:
             holder.terminate()
-            holder.wait()
+            try:
+                holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait()
+            if holder.stdout is not None:
+                holder.stdout.close()
+            if holder.stderr is not None:
+                holder.stderr.close()
 
+        assert "used recently" not in output, (
+            f"the fixture must be preserved by liveness, not recency: {output}"
+        )
         assert tree.exists(), (
             f"the interpreter a live process is running must never be swept: {output}"
         )
