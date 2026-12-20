@@ -24,6 +24,7 @@ import platform
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -1967,24 +1968,49 @@ class TestExecutableLiveness:
         """
         tree = _managed_interpreter(tmp_path)
         target = tree / "bin" / "python3"
-        # A real binary, so the kernel's /proc/<pid>/exe names it. The
-        # content is copied and the mode set explicitly: copy2 also
+        # A REAL interpreter, so the kernel's /proc/<pid>/exe names it.
+        #
+        # The interpreter that runs the tests is copied rather than a
+        # system binary: /bin/sleep is a coreutils MULTICALL on some
+        # hosts (cargo installs one, and /bin/sleep is a symlink to it),
+        # and a multicall dispatches on the name of the executable it was
+        # started under - a copy named "python3" is told to run a program
+        # it does not have, exits 1, and the test fails while proving
+        # nothing. A copy of the interpreter behaves the same on every
+        # host, and it is a copy of the very thing the tree stands for.
+        #
+        # The content is copied and the mode set explicitly: copy2 also
         # copies the extended attributes, which a copy onto another
         # volume refuses.
-        shutil.copyfile("/bin/sleep", target)
+        shutil.copyfile(sys.executable, target)
         target.chmod(0o755)
         _make_runnable(target)
         # The tree is aged AFTER the copy: a fresh file would survive the
         # sweep on its mtime alone and the test would prove nothing.
         _age(tree, 60)
 
-        holder = subprocess.Popen([str(target), "30"], cwd=tmp_path)
+        # A relocated interpreter computes its prefix from its own path,
+        # and the copy has none - so it is pointed at the prefix of the
+        # original, where its standard library lives.
+        env = dict(os.environ, PYTHONHOME=sys.base_prefix)
+        holder = subprocess.Popen(
+            [str(target), "-c", "import time; time.sleep(30)"],
+            cwd=tmp_path,
+            env=env,
+        )
         try:
             time.sleep(0.5)
             assert holder.poll() is None, (
                 "the fixture binary did not start, so the test would prove "
                 f"nothing (exit {holder.poll()})"
             )
+            # Age the tree AGAIN, now that the interpreter has been run.
+            # Executing it updates its access time on a filesystem mounted
+            # with relatime, and the "used recently" rule would then keep
+            # the tree on its own. The tree has to be reclaimable by the
+            # sweep's own rules, so that the executable-image check is the
+            # ONLY thing that can keep it.
+            _age(tree, 60)
             output = _sweep_caches(runner_home, tmp_path, tier=3)
         finally:
             holder.terminate()
