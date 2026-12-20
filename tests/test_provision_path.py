@@ -59,6 +59,7 @@ def _update_path_file(
     home: Path,
     env_extra: dict[str, str] | None = None,
     parents: Path | None = None,
+    cwd: Path | None = None,
 ) -> str:
     """Run ensure_user_path_in_runner with $HOME pointing at `home`.
 
@@ -77,6 +78,7 @@ def _update_path_file(
                 "dir_owner",
                 "as_user",
                 "home_parents",
+                "runner_home_dirs",
                 "ensure_user_path_in_runner",
             ),
             "ensure_user_path_in_runner",
@@ -91,6 +93,7 @@ def _update_path_file(
     result = subprocess.run(
         ["bash", "-c", script],
         env=env,
+        cwd=str(cwd) if cwd else None,
         capture_output=True,
         text=True,
         check=False,
@@ -119,6 +122,41 @@ def _home_parents(env_extra: dict[str, str] | None = None) -> list[str]:
     )
     assert result.returncode == 0, f"failed: {result.stderr}"
     return result.stdout.split()
+
+
+def _runner_home_dirs(
+    env_extra: dict[str, str] | None = None, cwd: Path | None = None
+) -> list[str]:
+    """The runner homes the shipped code enumerates, one per line.
+
+    The enumeration is driven with an empty $HOME and an explicitly empty
+    parent list, so the ONLY homes it can report are the ones the knob
+    names.
+    """
+    script = "\n".join(
+        [
+            _function_source("home_parents", "runner_home_dirs"),
+            "runner_home_dirs",
+        ]
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": "/nonexistent-home-for-the-test",
+            "RUNNER_HOME_PARENTS": "",
+        }
+    )
+    env.update(env_extra or {})
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env=env,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"failed: {result.stderr}"
+    return [line for line in result.stdout.splitlines() if line]
 
 
 class TestRunnerHomeEnumeration:
@@ -275,6 +313,130 @@ class TestRunnerHomeEnumeration:
             )
 
 
+class TestRunnerHomePaths:
+    """The knob names ABSOLUTE paths, and the script makes them so.
+
+    The other two scripts in this repository resolve the knob's entries
+    to absolute paths before they use them. This one did not, so a
+    relative entry was resolved against whatever the working directory
+    happened to be at the moment of use — and the provisioning SWITCHES
+    USERS, which starts the switched command in the target's home: the
+    same relative string names a different file there than it names
+    here.
+    """
+
+    def test_a_relative_runner_home_is_resolved_to_an_absolute_path(self, tmp_path: Path) -> None:
+        runner = tmp_path / "runner" / "actions-runner-linux"
+        runner.mkdir(parents=True)
+
+        homes = _runner_home_dirs({"RUNNER_HOMES": "runner/actions-runner-linux"}, cwd=tmp_path)
+
+        assert homes == [str(runner)], f"the runner homes have to be absolute, got {homes}"
+
+    def test_an_absolute_runner_home_is_left_alone(self, tmp_path: Path) -> None:
+        runner = tmp_path / "runner" / "actions-runner-linux"
+        runner.mkdir(parents=True)
+
+        homes = _runner_home_dirs({"RUNNER_HOMES": str(runner)}, cwd=tmp_path)
+
+        assert homes == [str(runner)], f"got {homes}"
+
+    def test_a_relative_runner_home_still_gets_its_path_file_updated(self, tmp_path: Path) -> None:
+        """The knob and the enumeration have to name the same file.
+
+        The .path file is written through the enumeration, and the write
+        runs as the runner user — in the runner user's home. A relative
+        path would name a different file there than it names here.
+        """
+        runner = tmp_path / "runner" / "actions-runner-linux"
+        runner.mkdir(parents=True)
+        path_file = runner / ".path"
+        path_file.write_text("/usr/local/bin:/usr/bin\n")
+
+        _update_path_file(
+            tmp_path,
+            {"RUNNER_HOMES": "runner/actions-runner-linux"},
+            parents=tmp_path / "no-home-parents",
+            cwd=tmp_path,
+        )
+
+        content = path_file.read_text()
+        assert str(runner.parent / ".local/bin") in content, (
+            f"the runner's .path file was not updated: {content!r}"
+        )
+
+    def test_equivalent_spellings_of_the_same_runner_home_are_deduplicated(
+        self, tmp_path: Path
+    ) -> None:
+        runner = tmp_path / "runner" / "actions-runner-linux"
+        runner.mkdir(parents=True)
+
+        homes = _runner_home_dirs(
+            {
+                "RUNNER_HOMES": (
+                    f"./runner/actions-runner-linux/ runner/actions-runner-linux/ {runner}/ {runner}"
+                )
+            },
+            cwd=tmp_path,
+        )
+
+        assert homes == [str(runner)], f"expected single canonical entry, got {homes}"
+
+    def test_relative_runner_home_from_root_has_no_double_slash_and_dedups(self) -> None:
+        homes = _runner_home_dirs(
+            {"RUNNER_HOMES": "tmp /tmp ./tmp/ ./tmp/."},
+            cwd=Path("/"),
+        )
+
+        assert homes == ["/tmp"], f"expected ['/tmp'] without leading '//', got {homes}"
+
+    def test_symlinked_runner_home_keeps_logical_path_and_dedups(self, tmp_path: Path) -> None:
+        real_runner = tmp_path / "mnt" / "data" / "actions-runner-linux"
+        real_runner.mkdir(parents=True)
+        user_home = tmp_path / "home" / "guest"
+        user_home.mkdir(parents=True)
+        symlink_runner = user_home / "actions-runner-linux"
+        symlink_runner.symlink_to(real_runner)
+
+        homes = _runner_home_dirs(
+            {
+                "RUNNER_HOMES": (
+                    f"{symlink_runner} {symlink_runner}/ {symlink_runner}/. {real_runner}"
+                )
+            },
+            cwd=tmp_path,
+        )
+
+        assert homes == [str(symlink_runner)], (
+            f"expected logical symlink path preserved and physical target deduplicated, got {homes}"
+        )
+
+    def test_runner_home_dirs_does_not_leak_helper_function(self) -> None:
+        script = "\n".join(
+            [
+                _function_source("home_parents", "runner_home_dirs"),
+                "runner_home_dirs >/dev/null",
+                "! declare -F emit_runner_dir >/dev/null",
+            ]
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": "/nonexistent-home-for-the-test",
+                "RUNNER_HOME_PARENTS": "",
+                "RUNNER_HOMES": "",
+            }
+        )
+        result = subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, f"emit_runner_dir leaked into global scope: {result.stderr}"
+
+
 class TestPathFileUpdate:
     """HIGH 1: the .path file must be replaced, not truncated in place.
 
@@ -302,6 +464,7 @@ class TestPathFileUpdate:
                     "dir_owner",
                     "as_user",
                     "home_parents",
+                    "runner_home_dirs",
                     "ensure_user_path_in_runner",
                 ),
                 'exec 9<"$PATH_FILE"',

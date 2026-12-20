@@ -1124,6 +1124,74 @@ class TestUvInterpreterRepair:
         assert _mode(interp) == 0o755
         assert "restored the execute bit" not in output
 
+    def test_an_explicitly_named_owner_home_is_repaired(self, tmp_path: Path) -> None:
+        """Every owner home is repaired, not only the runner homes' parents.
+
+        The routine sweeps the owner home of every runner home AND the
+        owner home that was named with HOME_DIR — the knob exists for a
+        host whose runner home is not directly under the user's home.
+        The uv trees of that home are reclaimed by the sweep, so their
+        interpreters have to be repaired too: a tree whose interpreter
+        lost the execute bit breaks every uv call on the host, and the
+        repair is not a disk-pressure matter.
+        """
+        runner_home = tmp_path / "home" / "actions-runner-linux"
+        runner_home.mkdir(parents=True)
+        bin_dir = (
+            tmp_path
+            / ".local"
+            / "share"
+            / "uv"
+            / "python"
+            / "cpython-3.14.5-linux-aarch64-gnu"
+            / "bin"
+        )
+        bin_dir.mkdir(parents=True)
+        interp = bin_dir / "python3.14"
+        interp.write_text("#!/bin/sh\n")
+        interp.chmod(0o444)
+
+        _repair(runner_home, tmp_path)
+
+        assert _mode(interp) == 0o755, (
+            f"the execute bit must be restored, mode is {oct(_mode(interp))}"
+        )
+
+    def test_a_relative_home_dir_is_repaired_even_after_cd_root(self, tmp_path: Path) -> None:
+        """Relative HOME_DIR is normalized against $PWD before cd /."""
+        runner_home = tmp_path / "home" / "actions-runner-linux"
+        runner_home.mkdir(parents=True)
+        owner = tmp_path / "owner"
+        bin_dir = (
+            owner
+            / ".local"
+            / "share"
+            / "uv"
+            / "python"
+            / "cpython-3.14.5-linux-aarch64-gnu"
+            / "bin"
+        )
+        bin_dir.mkdir(parents=True)
+        interp = bin_dir / "python3.14"
+        interp.write_text("#!/bin/sh\n")
+        interp.chmod(0o444)
+
+        env = _env(runner_home, tmp_path)
+        env["HOME_DIR"] = "./owner/"
+        env["CLEANUP_SCRIPT"] = str(SCRIPT)
+        result = subprocess.run(
+            ["bash", "-c", 'source "$CLEANUP_SCRIPT"; cd /; repair_uv_interpreters'],
+            env=env,
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, f"repair failed: {result.returncode}\n{result.stderr}"
+        assert _mode(interp) == 0o755, (
+            f"the execute bit must be restored after cd /, mode is {oct(_mode(interp))}"
+        )
+
 
 class TestNeverPruned:
     """Directories the sweep must never touch, whatever their age."""
@@ -2605,6 +2673,70 @@ class TestRunnerHomePaths:
             assert entry.startswith("/"), (
                 f"a relative runner home would make the sweep delete paths relative to /: {entry}"
             )
+
+    def test_resolve_knob_path_from_root_trailing_dot_and_whitespace(self, tmp_path: Path) -> None:
+        runner_home = tmp_path / "owner" / "actions-runner-linux"
+        env = _env(runner_home, tmp_path)
+        env.update(
+            {
+                "CLEANUP_SCRIPT": str(SCRIPT),
+                "RUNNER_HOMES": "tmp ./tmp/. /tmp/.",
+                "HOME_DIR": "   ",
+            }
+        )
+        script = "\n".join(
+            [
+                'source "$CLEANUP_SCRIPT"',
+                'printf "list:%s\\n" "${RUNNER_HOME_LIST[@]}"',
+                'printf "owners:%s\\n" "${OWNER_HOME_LIST[@]}"',
+                'printf "home:%s\\n" "$HOME_DIR"',
+                'for arg in "foo" "./foo/." "foo/./" "/." "/" "." "   "; do',
+                '  printf "knob:%s\\n" "$(resolve_knob_path "$arg")"',
+                "done",
+            ]
+        )
+        result = subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            cwd="/",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        lines = result.stdout.splitlines()
+        assert lines == [
+            "list:/tmp",
+            "list:/tmp",
+            "list:/tmp",
+            "owners:/",
+            "home:/",
+            "knob:/foo",
+            "knob:/foo",
+            "knob:/foo",
+            "knob:/",
+            "knob:/",
+            "knob:/",
+            "knob:",
+        ], f"unexpected knob resolution output: {lines}"
+
+    def test_whitespace_only_home_dir_is_skipped(self, tmp_path: Path) -> None:
+        owner = tmp_path / "owner"
+        runner_home = owner / "actions-runner-linux"
+        env = _env(runner_home, tmp_path)
+        env.update({"CLEANUP_SCRIPT": str(SCRIPT), "HOME_DIR": "   "})
+        result = subprocess.run(
+            ["bash", "-c", 'source "$CLEANUP_SCRIPT"; printf "%s\\n" "${OWNER_HOME_LIST[@]}"'],
+            env=env,
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == [str(owner)], (
+            f"whitespace-only HOME_DIR must be skipped: {result.stdout!r}"
+        )
 
 
 class TestUnitFileWrite:

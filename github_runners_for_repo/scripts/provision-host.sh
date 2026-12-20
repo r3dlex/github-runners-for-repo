@@ -129,8 +129,11 @@ GH_VERSION="${GH_VERSION:-v2.103.3}"
 # at the same place. Unset means "discover them" (see home_parents): a
 # hardcoded fleet path would miss every other host, and a $HOME lookup
 # misses them when provisioning runs as root.
+#
+# The list is resolved to absolute paths ONCE, by runner_home_dirs, and
+# every consumer of it uses that function — so the knob and the
+# enumeration cannot disagree about which file a runner home names.
 RUNNER_HOMES="${RUNNER_HOMES:-}"
-read -r -a RUNNER_HOME_LIST <<<"$RUNNER_HOMES"
 
 log() { printf '[provision] %s\n' "$*"; }
 
@@ -418,7 +421,8 @@ ensure_user_path_in_runner() {
   # home (/home/<user>/actions-runner*), so the old "$HOME"/actions-runner*
   # glob matched nothing and the runner's .path file was NEVER updated.
   #
-  # The runner homes are enumerated explicitly instead:
+  # The runner homes are enumerated by runner_home_dirs, which is the
+  # ONE enumeration of them:
   #
   #   - $RUNNER_HOMES, the space separated list the disk cleanup routine
   #     uses, when the operator sets it. The list is split on WHITESPACE,
@@ -435,29 +439,13 @@ ensure_user_path_in_runner() {
   # runner dir — and not from $HOME, so the entries point at the tools the
   # user the runner runs as actually has.
   local runner_dir owner_home current d path_file owner tmp_file
-  local -a runner_dirs=() bin_dirs=() missing=()
+  local -a bin_dirs=() missing=()
 
-  if [ -n "${RUNNER_HOMES:-}" ]; then
-    read -r -a runner_dirs <<<"$RUNNER_HOMES" || true
-  fi
-  for d in "$HOME"/actions-runner*; do
-    runner_dirs+=("$d")
-  done
-  while IFS= read -r d; do
-    [ -n "$d" ] || continue
-    for runner_dir in "$d"/*/actions-runner*; do
-      runner_dirs+=("$runner_dir")
-    done
-  done < <(home_parents)
-
-  for runner_dir in "${runner_dirs[@]}"; do
-    [ -d "$runner_dir" ] || continue
-    # The .path file is rewritten through as_user, which starts the
-    # command in the owner's home: a relative path would land there.
-    case "$runner_dir" in
-      /*) ;;
-      *) runner_dir="$PWD/$runner_dir" ;;
-    esac
+  while IFS= read -r runner_dir; do
+    [ -n "$runner_dir" ] || continue
+    # The enumeration hands out ABSOLUTE paths: the .path file is
+    # rewritten through as_user, which starts the command in the owner's
+    # home, so a relative path would land there.
     path_file="$runner_dir/.path"
     [ -f "$path_file" ] || continue
     # The owner home is resolved PHYSICALLY. On the Linux fleet
@@ -528,7 +516,7 @@ ensure_user_path_in_runner() {
       fi
       log "updated $path_file (added $(IFS=,; echo "${missing[*]}"))"
     fi
-  done
+  done < <(runner_home_dirs)
 }
 
 ensure_node_linux() {
@@ -1414,38 +1402,80 @@ tool_tmpdir() {
 # layout: a root-run provision has HOME=/root, and the runners live one
 # level below /home. An explicitly empty RUNNER_HOME_PARENTS scans nothing.
 #
+# A knob entry that is NOT absolute is resolved against the current
+# working directory, the way the other two scripts in this repository
+# resolve it: the provisioning switches users, and the switched command
+# starts in the TARGET's home, so a relative path would name a different
+# file there than it names here. Resolving it once, here, means every
+# consumer of the list sees the same path.
+#
 # Both halves of the script use this list, so the runner home that is
 # verified is the runner home whose .path file is written.
 runner_home_dirs() {
   local dir parent seen=""
-  for dir in "${RUNNER_HOME_LIST[@]:-}"; do
-    [ -n "$dir" ] || continue
-    [ -d "$dir" ] || continue
-    case "$seen" in
-      *"|$dir|"*) continue ;;
+  local -a knob_dirs=()
+
+  emit_runner_dir() {
+    local candidate="$1" key
+    [ -n "$candidate" ] || return 0
+    while [ "$candidate" != "/" ]; do
+      case "$candidate" in
+        */) candidate="${candidate%/}" ;;
+        */.)
+          candidate="${candidate%/.}"
+          [ -n "$candidate" ] || candidate="/"
+          ;;
+        *) break ;;
+      esac
+    done
+    while :; do
+      case "$candidate" in
+        ./*)
+          candidate="${candidate#./}"
+          while :; do
+            case "$candidate" in
+              /*) candidate="${candidate#/}" ;;
+              *) break ;;
+            esac
+          done
+          ;;
+        *) break ;;
+      esac
+    done
+    if [ "$candidate" = "." ]; then
+      candidate="$PWD"
+    fi
+    case "$candidate" in
+      /*) ;;
+      *) candidate="${PWD%/}/$candidate" ;;
     esac
-    seen="$seen|$dir|"
-    printf '%s\n' "$dir"
+    [ -d "$candidate" ] || return 0
+    if ! key="$(cd -- "$candidate" 2>/dev/null && pwd -P)"; then
+      key="$candidate"
+    fi
+    case "$seen" in
+      *"|$key|"*) return 0 ;;
+    esac
+    seen="$seen|$key|"
+    printf '%s\n' "$candidate"
+  }
+
+  if [ -n "${RUNNER_HOMES:-}" ]; then
+    read -r -a knob_dirs <<<"$RUNNER_HOMES" || true
+  fi
+  for dir in "${knob_dirs[@]:-}"; do
+    emit_runner_dir "$dir"
   done
   for dir in "$HOME"/actions-runner*; do
-    [ -d "$dir" ] || continue
-    case "$seen" in
-      *"|$dir|"*) continue ;;
-    esac
-    seen="$seen|$dir|"
-    printf '%s\n' "$dir"
+    emit_runner_dir "$dir"
   done
   while IFS= read -r parent; do
     [ -n "$parent" ] || continue
     for dir in "$parent"/*/actions-runner*; do
-      [ -d "$dir" ] || continue
-      case "$seen" in
-        *"|$dir|"*) continue ;;
-      esac
-      seen="$seen|$dir|"
-      printf '%s\n' "$dir"
+      emit_runner_dir "$dir"
     done
   done < <(home_parents)
+  unset -f emit_runner_dir
 }
 
 # The owners of the runner homes on this host, one per line.

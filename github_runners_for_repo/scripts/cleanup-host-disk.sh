@@ -171,19 +171,56 @@ log() {
 # be expressed in this list.
 RUNNER_HOMES="${RUNNER_HOMES:-/home/redlexgilgamesh.guest/actions-runner-linux /home/redlexgilgamesh.guest/actions-runner-linux-2}"
 
-# Every runner home is made absolute before it is used. A relative value
-# would make every path derived from it relative as well, and the cache
-# sweep would then delete paths relative to the unit's working directory
-# (/) — the sweep must never depend on where the unit happens to run.
+# Every runner home and owner home is made absolute before it is used. A
+# relative value would make every path derived from it relative as well,
+# and the cache sweep or uv repair would then touch paths relative to the
+# unit's working directory (/) — the routine must never depend on where
+# the unit happens to run.
+resolve_knob_path() {
+  local path="$1"
+  case "$path" in
+    *[![:space:]]*) ;;
+    *) return 0 ;;
+  esac
+  while [ "$path" != "/" ]; do
+    case "$path" in
+      */) path="${path%/}" ;;
+      */.)
+        path="${path%/.}"
+        [ -n "$path" ] || path="/"
+        ;;
+      *) break ;;
+    esac
+  done
+  while :; do
+    case "$path" in
+      ./*)
+        path="${path#./}"
+        while :; do
+          case "$path" in
+            /*) path="${path#/}" ;;
+            *) break ;;
+          esac
+        done
+        ;;
+      *) break ;;
+    esac
+  done
+  if [ "$path" = "." ]; then
+    printf '%s' "$PWD"
+    return 0
+  fi
+  case "$path" in
+    /*) printf '%s' "$path" ;;
+    *) printf '%s' "${PWD%/}/$path" ;;
+  esac
+}
+
 read -r -a _runner_homes <<<"$RUNNER_HOMES"
 RUNNER_HOME_LIST=()
 for _runner_home in "${_runner_homes[@]:-}"; do
   [ -n "$_runner_home" ] || continue
-  case "$_runner_home" in
-    /*) ;;
-    *) _runner_home="$PWD/$_runner_home" ;;
-  esac
-  RUNNER_HOME_LIST+=("$_runner_home")
+  RUNNER_HOME_LIST+=("$(resolve_knob_path "$_runner_home")")
 done
 unset _runner_home _runner_homes
 
@@ -200,6 +237,9 @@ unset _runner_home _runner_homes
 # second user's toolchains growing without bound while the routine
 # reported green.
 HOME_DIR="${HOME_DIR:-}"
+if [ -n "$HOME_DIR" ]; then
+  HOME_DIR="$(resolve_knob_path "$HOME_DIR")"
+fi
 OWNER_HOME_LIST=()
 
 add_owner_home() {
@@ -1231,11 +1271,17 @@ sweep_once() {
 # within one timer interval rather than at the next provisioning run.
 repair_uv_interpreters() {
   local home tree interp fixed=0
-  for home in "${RUNNER_HOME_LIST[@]:-}"; do
+  # EVERY owner home is repaired, not only the parents of the runner
+  # homes. The owner home list holds the parent of every runner home AND
+  # the owner home that was named with HOME_DIR — the knob exists for a
+  # host whose runner home does not sit directly under the user's home.
+  # The sweep reclaims the toolchains of all of them, so an interpreter
+  # that lost its execute bit has to be repaired in all of them: the
+  # repair is not a disk-pressure matter, and a host that names its
+  # owner home explicitly used to be skipped entirely.
+  for home in "${OWNER_HOME_LIST[@]:-}"; do
     [ -n "$home" ] || continue
-    # The managed trees live in the USER's home, one level above the runner
-    # directory.
-    home="$(dirname "$home")"
+    # The managed trees live in the USER's home.
     [ -d "$home/.local/share/uv/python" ] || continue
     for tree in "$home"/.local/share/uv/python/*/bin; do
       [ -d "$tree" ] || continue

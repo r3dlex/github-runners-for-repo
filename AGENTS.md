@@ -194,6 +194,17 @@ the install the other way round — the binary has to be executable by
 every user on the host — rather than verifying the invoking user, which
 would pass for a `gh` the runner user cannot execute.
 
+**The runner homes are enumerated ONCE, and the list is absolute.**
+`runner_home_dirs` is the single enumeration: the knob, the glob under
+`$HOME` and the home-parent scan. A knob entry that is not absolute is
+resolved against the current working directory, the way the other two
+scripts in this repository resolve it — the provisioning **switches
+users**, and the switched command starts in the **target's** home, so a
+relative path would name a different file there than it names here. Every
+consumer (the `.path` file update, the runner-user lookup, the Homebrew
+check) goes through that one function, so the knob and the enumeration
+cannot disagree about which file a runner home names.
+
 **The runner-user check fails the install when it cannot run.** A host
 whose runner user cannot be switched to has verified nothing, and
 reporting success for an unverified install is the exact failure the
@@ -521,7 +532,11 @@ and breaks CI on the fleet even though the interpreter itself is intact.
 That is not a disk-pressure problem, so the repair is **not** gated on the
 pressure tiers — it runs on the tier-0 tick too, restores `0755` (the mode
 `uv` itself installs, so the tree stays consistent with its siblings), and
-is idempotent. **Do not move it behind the tier gate.**
+is idempotent. **Do not move it behind the tier gate.** The repair covers
+**every owner home** — the owner of every runner home AND the owner home
+named with `HOME_DIR` — because the sweep reclaims the toolchains of all
+of them: an owner home whose interpreters are never repaired is a host
+whose uv keeps failing while the routine reports green.
 
 **The routine takes an exclusive `flock` on
 `/run/runner-disk-cleanup.lock`.** The weekly `runner-cleanup.service` on
