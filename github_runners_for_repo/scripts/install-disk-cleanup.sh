@@ -123,6 +123,14 @@ umask 022
 
 log() { printf '[install-disk-cleanup] %s\n' "$*"; }
 
+# A message that must not end up in a command substitution.
+#
+# `log` writes to stdout, and the functions that answer a question print
+# their answer on stdout too: the caller captures it with $(...). A
+# message on the same stream is captured with it, and the answer is then
+# read out of the middle of a log line.
+log_stderr() { printf '[install-disk-cleanup] %s\n' "$*" >&2; }
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE_SCRIPT="$SCRIPT_DIR/cleanup-host-disk.sh"
 
@@ -724,23 +732,44 @@ as_user() {
 # runner home is just a proxy for it, and that proxy is wrong exactly in the
 # case this install exists to repair: a root-owned runner home.
 runner_service_user() {
-  local runner_dir="${1:-}" unit user work
+  local runner_dir="${1:-}" dir unit user work
   [ -n "$runner_dir" ] || return 1
-  for unit in "$UNIT_DIR"/actions.runner.*.service; do
-    [ -f "$unit" ] || continue
-    user="$(sed -n 's/^User[[:space:]]*=[[:space:]]*//p' "$unit" 2>/dev/null | head -n 1)"
-    [ -n "$user" ] || continue
-    # A unit can name a user that does not exist on this host; that is not a
-    # user to chown anything to.
-    id "$user" >/dev/null 2>&1 || continue
-    # The first unit on the host is not this runner's unit. Two runners
-    # owned by different users would otherwise hand the first user's
-    # identity to every root-owned home.
-    work="$(sed -n 's/^WorkingDirectory[[:space:]]*=[[:space:]]*//p' "$unit" 2>/dev/null | head -n 1)"
-    [ -n "$work" ] || continue
-    [ "$(resolve_path "$work")" = "$(resolve_path "$runner_dir")" ] || continue
-    printf '%s' "$user"
-    return 0
+  # The unit directory this run writes to is NOT the only place the
+  # runner's unit can be: systemd reads several directories, and a run
+  # with an isolated unit directory still has to find the unit that names
+  # the user the runner runs as. Without this, a root-owned runner home
+  # could not be repaired by a run whose units go somewhere else - and
+  # the run refused, because the unit is the only place the real user is
+  # written down.
+  local -a search_dirs=("$UNIT_DIR") extra_dirs=()
+  if [ "${SANDBOX:-0}" = "1" ]; then
+    if [ -n "${SYSTEMD_UNIT_DIRS:-}" ]; then
+      read -r -a extra_dirs <<<"${SYSTEMD_UNIT_DIRS:-}"
+    fi
+  else
+    read -r -a extra_dirs <<<"$LIVE_SYSTEMD_UNIT_DIRS"
+  fi
+  if [ "${#extra_dirs[@]}" -gt 0 ]; then
+    search_dirs+=("${extra_dirs[@]}")
+  fi
+  for dir in "${search_dirs[@]}"; do
+    [ -n "$dir" ] || continue
+    for unit in "$dir"/actions.runner.*.service; do
+      [ -f "$unit" ] || continue
+      user="$(sed -n 's/^User[[:space:]]*=[[:space:]]*//p' "$unit" 2>/dev/null | head -n 1)"
+      [ -n "$user" ] || continue
+      # A unit can name a user that does not exist on this host; that is not a
+      # user to chown anything to.
+      id "$user" >/dev/null 2>&1 || continue
+      # The first unit on the host is not this runner's unit. Two runners
+      # owned by different users would otherwise hand the first user's
+      # identity to every root-owned home.
+      work="$(sed -n 's/^WorkingDirectory[[:space:]]*=[[:space:]]*//p' "$unit" 2>/dev/null | head -n 1)"
+      [ -n "$work" ] || continue
+      [ "$(resolve_path "$work")" = "$(resolve_path "$runner_dir")" ] || continue
+      printf '%s' "$user"
+      return 0
+    done
   done
   return 1
 }
@@ -758,7 +787,7 @@ runner_owner_and_group() {
   local runner_dir="$1" owner group svc_owner
   owner="$(dir_owner "$runner_dir")"
   if [ -z "$owner" ]; then
-    log "WARN: cannot determine the owner of $runner_dir"
+    log_stderr "WARN: cannot determine the owner of $runner_dir"
     return 1
   fi
   # Read the group before the chown — the chown changes it.
@@ -767,10 +796,10 @@ runner_owner_and_group() {
     root | 0)
       svc_owner="$(runner_service_user "$runner_dir" || true)"
       if [ -z "$svc_owner" ]; then
-        log "WARN: $runner_dir is root-owned and no runner service unit names a user"
+        log_stderr "WARN: $runner_dir is root-owned and no runner service unit names a user"
         return 1
       fi
-      log "$runner_dir is root-owned; the runner service runs as $svc_owner"
+      log_stderr "$runner_dir is root-owned; the runner service runs as $svc_owner"
       owner="$svc_owner"
       group="$owner"
       ;;
@@ -929,19 +958,37 @@ fix_runner_ownership() {
     # never removes group/other write, so it leaves a 0664 .credentials
     # exactly as it found it — and any other non-root user on the host can
     # then read (and rewrite) the runner's credentials.
+    #
+    # A failure here fails the install: the alternative is a report of
+    # success with credentials that every local user can read, which is
+    # the exact defect the tightening exists to remove.
     for cred in "$runner_dir/.credentials" "$runner_dir/.credentials_rsaparams"; do
+      if [ -L "$cred" ]; then
+        log "ERROR: refusing symlinked credential file $cred"
+        exit 1
+      fi
       [ -f "$cred" ] || continue
       if ! $SUDO chmod 0600 "$cred"; then
-        log "WARN: could not restrict the permissions of $cred"
+        log "ERROR: could not restrict the permissions of $cred"
+        log "ERROR: the runner's credentials would stay readable by other users on this host"
+        exit 1
       fi
     done
 
     # These are created by the runner itself, but it must be able to: create
     # them AS the runner user so they are owned correctly from the start
     # instead of being root-owned leftovers.
-    as_user "$owner" mkdir -p "$runner_dir/_work/_tool" \
-                               "$runner_dir/_work/_temp" \
-                               "$runner_dir/_work/_actions" 2>/dev/null || true
+    #
+    # A failure is reported, not swallowed: a root-owned _tool, _temp or
+    # _actions produces exactly the "assigned, zero steps" failure this
+    # install repairs, and a silent mkdir hides it. The write check below
+    # is what fails the install.
+    if ! as_user "$owner" mkdir -p "$runner_dir/_work/_tool" \
+                                        "$runner_dir/_work/_temp" \
+                                        "$runner_dir/_work/_actions"; then
+      log "WARN: could not create $runner_dir/_work/_tool, $runner_dir/_work/_temp and $runner_dir/_work/_actions"
+      log "WARN: a root-owned work tree makes every job fail with a permission error"
+    fi
 
     log "runner home $runner_dir owned by $owner:$group"
   done
@@ -1071,6 +1118,28 @@ path_file_has() {
   return 1
 }
 
+# True when a mktemp path is a direct `.path.*` child of the runner home.
+is_safe_path_tmp() {
+  local runner_dir="$1" tmp_file="$2"
+  case "$tmp_file" in
+    "$runner_dir/.path."*)
+      case "${tmp_file#"$runner_dir/.path."}" in
+        "" | */*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Remove a validated, non-symlink `.path.*` temporary file as the runner user.
+cleanup_path_tmp() {
+  local owner="$1" runner_dir="$2" tmp_file="$3"
+  if is_safe_path_tmp "$runner_dir" "$tmp_file" && [ ! -L "$tmp_file" ]; then
+    as_user "$owner" rm -f -- "$tmp_file" 2>/dev/null || true
+  fi
+}
+
 # Prepend the install directory to each runner's .path file, exactly like
 # scripts/provision-host.sh does for the toolchain directories. The file is
 # only rewritten when the directory is missing from it.
@@ -1079,7 +1148,7 @@ path_file_has() {
 # AS THE RUNNER USER: the runner reads this file when it starts a job, so a
 # truncated file or a root-owned one breaks the next job.
 ensure_runner_path() {
-  local runner_dir path_file current bin_dir owner tmp_file rc=0
+  local runner_dir path_file current bin_dir owner tmp_file mktemp_rc rc=0 owner_group
   bin_dir="$(dirname "$INSTALL_PATH")"
   # The install directory has to exist before it goes into a .path file: a
   # dead entry costs every job on that runner a failed lookup, and the
@@ -1099,15 +1168,41 @@ ensure_runner_path() {
     [ -f "$path_file" ] || continue
     path_file_has "$path_file" "$bin_dir" && continue
 
-    owner="$(dir_owner "$runner_dir")"
-    if [ -z "$owner" ]; then
-      log "WARN: cannot determine the owner of $runner_dir; leaving $path_file untouched"
+    # The user the runner SERVICE runs as, not the owner of the runner
+    # home. The two are the same except in the case this installer
+    # repairs: a root-owned runner home, whose owner is root and whose
+    # runner runs as somebody else. A .path file written as root is a
+    # .path file the runner service cannot rewrite itself, and the
+    # runner reads it when it starts a job.
+    if ! owner_group="$(runner_owner_and_group "$runner_dir")"; then
+      log "ERROR: the user that must own $runner_dir could not be determined"
+      log "ERROR: leaving $path_file untouched rather than writing it as the wrong user"
       rc=1
       continue
     fi
+    owner="${owner_group%% *}"
 
     current="$(cat "$path_file" 2>/dev/null || true)"
-    tmp_file="$path_file.tmp.$$"
+    # The temp file is created by the RUNNER USER, in the runner home,
+    # under a name the installer alone picked: `$path_file.tmp.$$` is a
+    # name every local user can guess, and the file it points at is
+    # replaced by a rename. The same directory keeps the rename atomic.
+    tmp_file=""
+    mktemp_rc=0
+    tmp_file="$(as_user "$owner" mktemp "$runner_dir/.path.XXXXXX" 2>/dev/null | tail -n 1)" || mktemp_rc=$?
+    if [ "$mktemp_rc" -ne 0 ] || [ -z "$tmp_file" ] || [ -L "$tmp_file" ] || [ ! -f "$tmp_file" ]; then
+      log "ERROR: could not create a temporary file in $runner_dir as $owner"
+      if [ "$mktemp_rc" -eq 0 ]; then
+        cleanup_path_tmp "$owner" "$runner_dir" "$tmp_file"
+      fi
+      rc=1
+      continue
+    fi
+    if ! is_safe_path_tmp "$runner_dir" "$tmp_file"; then
+      log "ERROR: invalid temporary file path $tmp_file"
+      rc=1
+      continue
+    fi
     # Written as the runner user, so the runner owns the result and no
     # root-owned artefact is left behind. The single quotes are deliberate:
     # $1..$3 are expanded by that shell at runtime.
@@ -1129,6 +1224,14 @@ ensure_runner_path() {
         fi
       ' sh "$bin_dir" "$current" "$tmp_file"; then
       log "ERROR: could not write $tmp_file as $owner"
+      cleanup_path_tmp "$owner" "$runner_dir" "$tmp_file"
+      rc=1
+      continue
+    fi
+    # mktemp creates 0600; restore 0644 so .path keeps its expected mode.
+    if ! as_user "$owner" chmod -- 0644 "$tmp_file"; then
+      log "ERROR: could not set permissions on $tmp_file"
+      cleanup_path_tmp "$owner" "$runner_dir" "$tmp_file"
       rc=1
       continue
     fi
@@ -1136,7 +1239,7 @@ ensure_runner_path() {
     # the old file or the new one, never a half-written one.
     if ! as_user "$owner" mv -f -- "$tmp_file" "$path_file"; then
       log "ERROR: could not replace $path_file with $tmp_file"
-      rm -f -- "$tmp_file" 2>/dev/null || true
+      cleanup_path_tmp "$owner" "$runner_dir" "$tmp_file"
       rc=1
       continue
     fi
