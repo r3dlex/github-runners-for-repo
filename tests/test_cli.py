@@ -98,6 +98,18 @@ class TestCLI:
         main(["start", "--service", "--target-dir", "/var/runners/1"])
         mock_start.assert_called_once_with("config", Path("/var/runners/1"), as_service=True)
 
+    @patch("github_runners_for_repo.cli.start")
+    @patch("github_runners_for_repo.cli.load_config")
+    def test_start_command_with_service_user(self, mock_load, mock_start):
+        mock_load.return_value = "config"
+        main(["start", "--service", "--service-user", "runner"])
+        mock_start.assert_called_once_with(
+            "config",
+            Path("./actions-runner"),
+            as_service=True,
+            service_user="runner",
+        )
+
     @patch("github_runners_for_repo.cli.stop")
     @patch("github_runners_for_repo.cli.load_config")
     def test_stop_command(self, mock_load, mock_stop):
@@ -166,6 +178,19 @@ class TestCLI:
             add=None,
             remove=None,
             replace=[],
+        )
+
+    @patch("github_runners_for_repo.cli.manage_labels")
+    @patch("github_runners_for_repo.cli.load_config")
+    def test_labels_command_set_whitespace_not_treated_as_empty_clear(self, mock_load, mock_labels):
+        mock_load.return_value = "config"
+        main(["labels", "--name", "r3dlex-linux-x64-5", "--set", "   "])
+        mock_labels.assert_called_once_with(
+            "config",
+            "r3dlex-linux-x64-5",
+            add=None,
+            remove=None,
+            replace=[""],
         )
 
     @patch("github_runners_for_repo.cli.install")

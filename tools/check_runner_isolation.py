@@ -12,7 +12,7 @@ Standard library only; compatible with Python 3.9+ (the macOS fleet ships
 Python 3.9.6).
 
 Exit codes:
-    0  runner is non-root, RUNNER_ALLOW_RUNASROOT is not enabled, and a
+    0  runner is non-root, RUNNER_ALLOW_RUNASROOT is unset/empty, and a
        chmod 0o000 probe file refuses reads with PermissionError
     1  at least one isolation invariant failed
     2  the probe could not be executed (e.g. missing/unwritable temp dir)
@@ -22,12 +22,9 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 import tempfile
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
-
-TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 
 def check_non_root_uid(
@@ -47,13 +44,18 @@ def check_non_root_uid(
 
 
 def check_run_as_root_env(env: Mapping[str, str] | None = None) -> str | None:
-    """Return an error message if ``RUNNER_ALLOW_RUNASROOT`` is enabled."""
+    """Return an error message if ``RUNNER_ALLOW_RUNASROOT`` is non-empty.
+
+    Upstream ``actions/runner`` checks ``[ -z "$RUNNER_ALLOW_RUNASROOT" ]``,
+    so any non-empty value (including ``"0"``, ``"false"``, or whitespace)
+    disarms its built-in root guard.
+    """
     source = os.environ if env is None else env
-    raw = source.get("RUNNER_ALLOW_RUNASROOT", "").strip().lower()
-    if raw in TRUTHY_ENV_VALUES:
+    raw = source.get("RUNNER_ALLOW_RUNASROOT", "")
+    if raw != "":
         return (
-            "RUNNER_ALLOW_RUNASROOT is enabled in the runner environment; "
-            "self-hosted runners must execute under a dedicated non-root user"
+            f"RUNNER_ALLOW_RUNASROOT is set ({raw!r}); actions/runner treats any "
+            "non-empty value as enabling root — unset it and run as a non-root user"
         )
     return None
 
@@ -79,8 +81,8 @@ def check_chmod_enforced(
             prefix="runner-isolation-probe-",
             delete=False,
         ) as handle:
-            handle.write("probe\n")
             probe_path = Path(handle.name)
+            handle.write("probe\n")
 
         os.chmod(probe_path, 0o000)
         try:
@@ -123,7 +125,8 @@ def run_checks(
     try:
         chmod_err = check_chmod_enforced(temp_dir, read_file=read_file)
     except OSError as exc:
-        return 2, uid, [f"could not run POSIX permission probe in {temp_dir}: {exc}"]
+        errors.append(f"could not run POSIX permission probe in {temp_dir}: {exc}")
+        return 2, uid, errors
 
     if chmod_err is not None:
         errors.append(chmod_err)
@@ -132,7 +135,9 @@ def run_checks(
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description="Verify that a self-hosted runner executes non-root and enforces POSIX modes."
+    )
     parser.add_argument(
         "--temp-dir",
         default=os.environ.get("RUNNER_TEMP") or tempfile.gettempdir(),
@@ -148,12 +153,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if code == 0:
         uid_label = "n/a" if uid is None else str(uid)
         print(
-            f"Runner isolation OK (euid={uid_label}, RUNNER_ALLOW_RUNASROOT unset, "
+            f"Runner isolation OK (euid={uid_label}, RUNNER_ALLOW_RUNASROOT unset/empty, "
             f"chmod 0o000 refused with EACCES in {temp_dir})."
         )
         return 0
     for error in errors:
-        print(f"::error::{error}", file=sys.stderr)
+        print(f"::error::{error}")
     return code
 
 

@@ -92,7 +92,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 ├── .env                         # Actual secrets (NOT committed)
 ├── github_runners_for_repo/     # Python package
 │   ├── __init__.py
-│   ├── cli.py                   # CLI entry point (provision/install/configure/start/stop/status/remove)
+│   ├── cli.py                   # CLI entry point (provision/install/configure/start/stop/status/labels/remove)
 │   ├── config.py                # Configuration from env vars
 │   ├── github_api.py            # GitHub API interactions
 │   ├── runner_manager.py        # Native actions/runner binary lifecycle
@@ -102,7 +102,9 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │       └── install-disk-cleanup.sh  # Installs the routine + its two systemd units
 ├── tools/
 │   ├── check_pr_link.py         # AC-21: pr-issue-link CI script
-│   └── check_cov_threshold_drift.py  # AC-22: coverage drift guard
+│   ├── check_cov_threshold_drift.py  # AC-22: coverage drift guard
+│   ├── check_runner_tiers.py    # Fleet heartbeat tier-starvation check
+│   └── check_runner_isolation.py  # Fleet heartbeat non-root & POSIX chmod probe
 ├── tests/                       # Test suite
 │   ├── test_cli.py
 │   ├── test_config.py
@@ -110,7 +112,9 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── test_github_api.py
 │   ├── test_runner_manager.py
 │   ├── test_check_pr_link.py
-│   └── test_check_cov_threshold_drift.py
+│   ├── test_check_cov_threshold_drift.py
+│   ├── test_check_runner_tiers.py
+│   └── test_check_runner_isolation.py
 ├── specs/                       # Documentation
 │   ├── architecture.md
 │   └── PIPELINES.md
@@ -276,10 +280,13 @@ The flow for one runner:
    mutate the runner list and custom labels at the configured scope via the
    GitHub API.
 
-Both `gh-runners configure` and `gh-runners start` refuse to run as root
-(`euid == 0`) or with `RUNNER_ALLOW_RUNASROOT` enabled: jobs spawned by a root
-runner inherit UID 0 / `CAP_DAC_OVERRIDE` and bypass POSIX `chmod(0o000)` /
-`0o555` checks.
+Both `gh-runners configure` and `gh-runners start` reject any non-empty
+`RUNNER_ALLOW_RUNASROOT` (matching upstream `actions/runner`, which treats any
+non-empty string including `"0"` or `"false"` as enabling root) and refuse root
+execution (`euid == 0`) — except Linux `gh-runners start --service`, where
+`svc.sh install` requires root to write the systemd unit and therefore requires
+a verified non-root service user (`--service-user`, `SUDO_USER`, or the
+non-root owner of `--target-dir`) passed explicitly to `svc.sh install <user>`.
 
 See `specs/architecture.md` for more details.
 
@@ -684,8 +691,9 @@ A containerised runner launched as `uid=0` (`RUNNER_ALLOW_RUNASROOT=1`) passes
 liveness, tooling, writability and disk probes while silently breaking any job
 that tests `chmod(0o000)` / `EACCES`. `tools/check_runner_isolation.py`
 (tested by `tests/test_check_runner_isolation.py`, stdlib-only Python 3.9+)
-asserts `geteuid() != 0`, rejects `RUNNER_ALLOW_RUNASROOT`, and verifies that
-reading a `0o000` probe file in `$RUNNER_TEMP` raises `PermissionError`.
+asserts `geteuid() != 0`, rejects any non-empty `RUNNER_ALLOW_RUNASROOT`, and
+verifies that reading a `0o000` probe file in `$RUNNER_TEMP` raises
+`PermissionError`.
 
 **A runner can be `online` and unable to take a job.** GitHub expires a
 runner's session long after it stops hearing from it, so the API reports

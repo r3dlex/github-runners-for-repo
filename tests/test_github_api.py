@@ -224,6 +224,26 @@ class TestListRunners:
         assert runners[0]["name"] == "org-runner"
         called_url = mock_get.call_args[0][0]
         assert called_url == "https://api.github.com/orgs/r3dlex/actions/runners"
+        assert mock_get.call_args[1]["params"] == {"per_page": 100, "page": 1}
+
+    @patch("github_runners_for_repo.github_api.requests.get")
+    def test_paginates_multiple_pages(self, mock_get, org_config):
+        page1 = MagicMock()
+        page1.status_code = 200
+        page1.json.return_value = {
+            "runners": [{"id": i, "name": f"r-{i}", "status": "online"} for i in range(100)]
+        }
+        page2 = MagicMock()
+        page2.status_code = 200
+        page2.json.return_value = {"runners": [{"id": 100, "name": "r-100", "status": "online"}]}
+        mock_get.side_effect = [page1, page2]
+
+        runners = list_runners(org_config)
+        assert len(runners) == 101
+        assert runners[-1]["name"] == "r-100"
+        assert mock_get.call_count == 2
+        assert mock_get.call_args_list[0][1]["params"] == {"per_page": 100, "page": 1}
+        assert mock_get.call_args_list[1][1]["params"] == {"per_page": 100, "page": 2}
 
 
 class TestRemoveRunner:
@@ -366,3 +386,26 @@ class TestRunnerLabelsAPI:
 
         with pytest.raises(GitHubAPIError, match="404"):
             remove_runner_label(org_config, runner_id=233, label="r3dlex-org")
+
+    @patch("github_runners_for_repo.github_api.requests.delete")
+    def test_remove_runner_label_repo_scope_and_special_chars(self, mock_delete, config):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"labels": [{"name": "self-hosted"}]}
+        mock_delete.return_value = mock_resp
+
+        result = remove_runner_label(config, runner_id=5, label="a%b?c#d/über")
+        assert result == [{"name": "self-hosted"}]
+        assert (
+            mock_delete.call_args[0][0]
+            == "https://api.github.com/repos/owner/repo/actions/runners/5/labels/a%25b%3Fc%23d%2F%C3%BCber"
+        )
+
+    @pytest.mark.parametrize("bad_label", ["", "   ", ".", "..", " .. "])
+    @patch("github_runners_for_repo.github_api.requests.delete")
+    def test_remove_runner_label_rejects_empty_and_dot_segments(
+        self, mock_delete, org_config, bad_label
+    ):
+        with pytest.raises(GitHubAPIError, match="Invalid runner label name"):
+            remove_runner_label(org_config, runner_id=233, label=bad_label)
+        mock_delete.assert_not_called()

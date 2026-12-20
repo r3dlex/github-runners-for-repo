@@ -49,7 +49,8 @@ Four modules:
   inspect/add/remove/set), `remove` (API delete).
 - `cli.py` — argparse subcommand dispatch with `--target-dir`,
   `--name`, `--labels`, `--runner-group`, `--work-dir`, `--service`,
-  `--version`, and `--env-file` flags.
+  `--service-user`, `--add`, `--remove`, `--set`, `--version`, and
+  `--env-file` flags.
 
 No container runtime, no Compose, no `Dockerfile`. The CLI runs the
 official scripts directly on the host.

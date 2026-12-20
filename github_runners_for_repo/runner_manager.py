@@ -17,6 +17,12 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import ModuleType
+
+try:
+    import pwd as _pwd
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    _pwd: ModuleType | None = None
 
 from .config import RunnerConfig
 from .github_api import (
@@ -31,7 +37,6 @@ from .github_api import (
 
 DEFAULT_RUNNER_VERSION = "2.334.0"
 GITHUB_RUNNER_RELEASES = "https://github.com/actions/runner/releases/download"
-TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 PROVISION_SCRIPT = Path(__file__).parent / "scripts" / "provision-host.sh"
 
@@ -139,24 +144,64 @@ def provision(config: RunnerConfig, non_interactive: bool = False) -> None:
     print("Host provisioning complete.")
 
 
-def _assert_not_root(action: str) -> None:
-    """Refuse running the runner agent as root or with RUNNER_ALLOW_RUNASROOT.
+def _assert_no_run_as_root_env(action: str) -> None:
+    """Refuse any non-empty RUNNER_ALLOW_RUNASROOT.
 
-    A runner executing as effective UID 0 (or with CAP_DAC_OVERRIDE) bypasses
-    POSIX ``chmod(0o000)`` / ``0o555`` restrictions, breaking tests that verify
-    ``EACCES`` failures.
+    Upstream ``actions/runner`` checks ``[ -z "$RUNNER_ALLOW_RUNASROOT" ]``,
+    so any non-empty value (including ``"0"``, ``"false"``, or whitespace)
+    disarms its root guard.
     """
+    if os.environ.get("RUNNER_ALLOW_RUNASROOT", "") != "":
+        raise RunnerError(
+            f"Refusing to {action} runner with RUNNER_ALLOW_RUNASROOT set "
+            "(actions/runner treats any non-empty value, including '0' or 'false', "
+            "as enabling root): unset it and run as a dedicated non-root user."
+        )
+
+
+def _is_root_euid() -> bool:
     geteuid = getattr(os, "geteuid", None)
-    if geteuid is not None and geteuid() == 0:
+    return geteuid is not None and geteuid() == 0
+
+
+def _assert_not_root(action: str) -> None:
+    """Refuse running the runner agent as root or with RUNNER_ALLOW_RUNASROOT."""
+    _assert_no_run_as_root_env(action)
+    if _is_root_euid():
         raise RunnerError(
             f"Refusing to {action} runner as root (euid=0): jobs bypass POSIX "
             "permission checks (chmod 000 / EACCES). Run as a dedicated non-root user."
         )
-    if os.environ.get("RUNNER_ALLOW_RUNASROOT", "").strip().lower() in TRUTHY_ENV_VALUES:
+
+
+def _resolve_linux_service_user(target_dir: Path, service_user: str | None) -> str:
+    """Resolve and validate a non-root user for Linux ``svc.sh install``."""
+    candidate = service_user or os.environ.get("SUDO_USER", "").strip()
+    if not candidate and _pwd is not None:
+        owner_uid = target_dir.stat().st_uid
+        if owner_uid != 0:
+            try:
+                candidate = _pwd.getpwuid(owner_uid).pw_name
+            except KeyError:
+                candidate = ""
+    if not candidate:
         raise RunnerError(
-            f"Refusing to {action} runner with RUNNER_ALLOW_RUNASROOT set: "
-            "unset it and run as a dedicated non-root user."
+            "Refusing to install Linux runner service as root without a non-root service user: "
+            "pass --service-user <user>, invoke via sudo as a non-root user, or chown "
+            f"{target_dir} to the non-root runner user."
         )
+    if _pwd is not None:
+        try:
+            pw_entry = _pwd.getpwnam(candidate)
+        except KeyError as exc:
+            raise RunnerError(f"Service user '{candidate}' does not exist.") from exc
+        if pw_entry.pw_uid == 0:
+            raise RunnerError(
+                f"Refusing to install Linux runner service for root user '{candidate}' (uid=0)."
+            )
+    elif candidate == "root":
+        raise RunnerError("Refusing to install Linux runner service for root user 'root'.")
+    return candidate
 
 
 def _require_config_sh(target_dir: Path) -> Path:
@@ -228,29 +273,46 @@ def start(
     config: RunnerConfig,
     target_dir: Path,
     as_service: bool = False,
+    service_user: str | None = None,
 ) -> None:
     """Start the runner in ``target_dir``.
 
     With ``as_service=True`` (recommended for persistent hosts), installs
     and starts a launchd (macOS) or systemd (Linux) service. Otherwise
     replaces the current process with ``run.sh`` in the foreground.
+
+    On Linux, ``svc.sh install`` must run as root to write the systemd unit,
+    so ``start(..., as_service=True)`` allows ``euid == 0`` only when a
+    verified non-root service user is resolved and passed explicitly to
+    ``svc.sh install <user>``.
     """
     del config  # scope is captured at configure time
-    _assert_not_root("start")
+    _assert_no_run_as_root_env("start")
     target_dir = target_dir.expanduser().resolve()
     config_sh = _require_config_sh(target_dir)
     _ = config_sh
 
+    os_name, _ = detect_platform()
     if as_service:
+        install_cmd: list[str]
         svc = _svc(target_dir)
         if svc is None:
             raise RunnerError(f"svc.sh not found in {target_dir}; cannot install as service.")
+        if os_name == "Linux" and _is_root_euid():
+            resolved_user = _resolve_linux_service_user(target_dir, service_user)
+            install_cmd = [str(svc), "install", resolved_user]
+        else:
+            _assert_not_root("start")
+            install_cmd = (
+                [str(svc), "install", service_user] if service_user else [str(svc), "install"]
+            )
         print(f"Installing runner service from {target_dir}...")
-        subprocess.run([str(svc), "install"], cwd=target_dir, check=True)  # noqa: S603
+        subprocess.run(install_cmd, cwd=target_dir, check=True)  # noqa: S603
         subprocess.run([str(svc), "start"], cwd=target_dir, check=True)  # noqa: S603
         print("Runner service installed and started.")
         return
 
+    _assert_not_root("start")
     run_sh = target_dir / "run.sh"
     if not run_sh.exists():
         raise RunnerError(f"run.sh not found in {target_dir}")
@@ -324,8 +386,11 @@ def _normalize_labels(raw_labels: list[str], *, allow_empty: bool = False) -> li
         item = raw.strip()
         if not item:
             raise RunnerError("Label names must not be empty or whitespace-only.")
-        if item not in seen:
-            seen.add(item)
+        if item in {".", ".."}:
+            raise RunnerError(f"Invalid label name {item!r}: dot segments are not allowed.")
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
             normalized.append(item)
     if not normalized and not allow_empty:
         raise RunnerError("At least one non-empty label must be specified.")
@@ -354,6 +419,14 @@ def labels(
     )
     normalized_add = _normalize_labels(add) if add is not None else None
     normalized_remove = _normalize_labels(remove) if remove is not None else None
+
+    if normalized_add is not None and normalized_remove is not None:
+        remove_keys = {item.lower() for item in normalized_remove}
+        overlap = [item for item in normalized_add if item.lower() in remove_keys]
+        if overlap:
+            raise RunnerError(
+                f"Cannot both add and remove the same label(s): {', '.join(overlap)}."
+            )
 
     runners = list_runners(config)
     target = next((r for r in runners if r.get("name") == name), None)

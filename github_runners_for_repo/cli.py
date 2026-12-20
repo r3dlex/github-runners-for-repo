@@ -20,7 +20,7 @@ from .runner_manager import (
 
 
 def _parse_csv_labels(raw: str) -> list[str]:
-    if not raw.strip():
+    if raw == "":
         return []
     return [item.strip() for item in raw.split(",")]
 
@@ -122,6 +122,11 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="Install and start as a launchd (macOS) or systemd (Linux) service",
     )
+    start_p.add_argument(
+        "--service-user",
+        default=None,
+        help="Non-root user to run the Linux systemd service as (used with --service)",
+    )
 
     stop_p = subparsers.add_parser(
         "stop",
@@ -182,7 +187,15 @@ def main(argv: list[str] | None = None) -> None:
             replace=not args.no_replace,
         )
     elif args.command == "start":
-        start(config, args.target_dir, as_service=args.service)
+        if args.service_user is not None:
+            start(
+                config,
+                args.target_dir,
+                as_service=args.service,
+                service_user=args.service_user,
+            )
+        else:
+            start(config, args.target_dir, as_service=args.service)
     elif args.command == "stop":
         stop(config, args.target_dir)
     elif args.command == "status":

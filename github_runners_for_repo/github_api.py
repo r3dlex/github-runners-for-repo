@@ -87,15 +87,29 @@ def get_registration_token(config: RunnerConfig) -> str:
 
 
 def list_runners(config: RunnerConfig) -> list[dict]:
-    """List all self-hosted runners for the org or repository."""
+    """List all self-hosted runners for the org or repository (paginated)."""
     url = f"{GITHUB_API_BASE}/{config.api_path}"
-    resp = requests.get(url, headers=_headers(config.github_access_token), timeout=30)
-    if resp.status_code != 200:
-        raise GitHubAPIError(
-            f"Failed to list runners: {resp.status_code} {resp.text}",
-            status_code=resp.status_code,
+    runners: list[dict] = []
+    page = 1
+    per_page = 100
+    while True:
+        resp = requests.get(
+            url,
+            headers=_headers(config.github_access_token),
+            params={"per_page": per_page, "page": page},
+            timeout=30,
         )
-    return resp.json().get("runners", [])
+        if resp.status_code != 200:
+            raise GitHubAPIError(
+                f"Failed to list runners: {resp.status_code} {resp.text}",
+                status_code=resp.status_code,
+            )
+        batch = resp.json().get("runners", [])
+        runners.extend(batch)
+        if len(batch) < per_page:
+            break
+        page += 1
+    return runners
 
 
 def remove_runner(config: RunnerConfig, runner_id: int) -> None:
@@ -157,6 +171,9 @@ def set_runner_labels(config: RunnerConfig, runner_id: int, labels: list[str]) -
 
 def remove_runner_label(config: RunnerConfig, runner_id: int, label: str) -> list[dict]:
     """Remove a single custom label from a self-hosted runner."""
+    stripped = label.strip()
+    if not stripped or stripped in {".", ".."}:
+        raise GitHubAPIError(f"Invalid runner label name: {label!r}")
     encoded = urllib.parse.quote(label, safe="")
     url = f"{GITHUB_API_BASE}/{config.api_path}/{runner_id}/labels/{encoded}"
     resp = requests.delete(url, headers=_headers(config.github_access_token), timeout=30)
