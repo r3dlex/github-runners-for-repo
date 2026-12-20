@@ -16,7 +16,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import pwd
 import re
 import shutil
 import stat
@@ -44,9 +43,31 @@ ASSET = f"gh_{VERSION}_linux_{ARCH}.tar.gz"
 CHECKSUMS_FILE = SCRIPT.parent / f"gh_{VERSION}_checksums.txt"
 
 
-def _current_user() -> str:
-    """The name of the user that runs the test."""
-    return subprocess.run(["id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
+# The identities the fixtures use. They are SYNTHETIC on purpose.
+#
+# The suite has to prove the same thing on every host: a laptop, a host
+# where the tests run as root, and a container. A fixture built out of
+# "the user that runs the test" does not: the provisioning DELIBERATELY
+# treats a root-owned runner home as "not a runner user" (root bypasses
+# the mode bits, so a check that ran as root would prove nothing), so on
+# a host where the tests run as root the runner home a fixture builds
+# becomes root-owned, the runner user disappears, and the script takes
+# the other branch. The suite was green on a laptop and red on the
+# fleet's containerised runners for exactly that reason.
+#
+# The names are synthetic for a second reason: a name the host happens
+# to have — a "runner" account, an "alice" — would be resolved against
+# the host's own passwd database, and the test would answer differently
+# on another host.
+RUNNER_USER = "runneruser"
+INVOKING_USER = "provisioner"
+ROOT_USER = "root"
+
+# The uid and gid the synthetic identities get. Root is 0 — the script
+# reads the uid to tell a root host from an ordinary one — and everybody
+# else is an ordinary account.
+ROOT_UID = "0"
+USER_UID = "1000"
 
 
 # The release the script installs when nothing else is asked for, and the
@@ -172,6 +193,12 @@ REQUIRED_BINARIES = (
     "sh",
     "stat",
     "tar",
+    # The .path file is folded into ONE colon-joined line with `tr`: the
+    # runner reads it with `PATH=$(cat .path)`, and a newline is not a
+    # separator. Without `tr` in the sandbox the fold silently produced
+    # nothing, the old entries were lost, and the test that read the
+    # file back saw only the new ones.
+    "tr",
     "uname",
 )
 
@@ -264,34 +291,186 @@ exit 0
 """
 
 
-# A `stat` stub that reports the gh and the dir that holds it as owned
-# by root.
+def _chown_users(calls: list[str]) -> list[str]:
+    """Extract the user component from recorded `chown` invocations."""
+    users: list[str] = []
+    for call in calls:
+        args = [tok for tok in call.split()[1:] if not tok.startswith("-")]
+        if args:
+            users.append(args[0].split(":", 1)[0])
+    return users
+
+
+# A `stat` stub for the sandbox.
 #
-# The sandbox cannot create a root-owned directory: the install creates
-# the dir as the test user, and the provisioning REFUSES a dir that does
-# not belong to root. The ownership is the one thing the real filesystem
-# cannot show here, so it is stubbed — the mode and the group stay real,
-# so the write bits are still checked against the filesystem.
-ROOT_OWNED_STAT_STUB = """#!/usr/bin/env bash
+# Two things about ownership cannot be shown by the real filesystem here:
+# the dir that holds the host-wide gh is root-owned (the sandbox cannot
+# create a root-owned directory), and a runner home belongs to the
+# runner user (the sandbox cannot create a directory owned by another
+# account either). The mode and the group stay real, so the write bits
+# are still checked against the filesystem.
+SANDBOX_STAT_STUB = """#!/usr/bin/env bash
 format=""
+target="${@: -1}"
 for arg in "$@"; do
   case "$arg" in
     %*) format="$arg" ;;
   esac
 done
-target="${{@: -1}}"
 case "$format" in
   %U | %Su)
-    case "$target" in
-      "$STUB_GH_DIR" | "$STUB_GH_DIR_REAL" | "$STUB_GH_PATH" | "$STUB_GH_PATH_REAL")
-        printf '%s\\n' "root"
-        exit 0
-        ;;
-    esac
+    if [ -n "$target" ]; then
+      case "$target" in
+        "${STUB_GH_DIR:-}" | "${STUB_GH_DIR_REAL:-}" | "${STUB_GH_PATH:-}" | "${STUB_GH_PATH_REAL:-}")
+          printf '%s\\n' "root"
+          exit 0
+          ;;
+        *actions-runner*)
+          if [ -n "${STUB_RUNNER_OWNER:-}" ]; then
+            printf '%s\\n' "$STUB_RUNNER_OWNER"
+            exit 0
+          fi
+          ;;
+      esac
+    fi
     ;;
 esac
 exec "{real_stat}" "$@"
 """
+
+
+# A `getent` stub: the sandbox's own passwd database, and nothing else.
+#
+# The provisioning resolves a runner user's home and shell from the
+# passwd entry (getent first, the tilde only as a fallback). A name the
+# database does not hold has to be "no such user" — exactly as getent
+# reports it — so a user the host happens to have cannot leak into the
+# answer and make the test host-dependent. The stub is self-contained:
+# getent is an OPTIONAL binary on the host, and the sandbox must answer
+# the same way whether the host has one or not.
+GETENT_STUB = """#!/usr/bin/env bash
+if [ "${1:-}" = "passwd" ]; then
+  shift
+  if [ "${1:-}" = "--" ]; then shift; fi
+  name="${1:-}"
+  if [ -n "$name" ]; then
+    while IFS=: read -r n u g h grp; do
+      [ -n "$n" ] || continue
+      if [ "$n" = "$name" ]; then
+        printf '%s:x:%s:%s::%s:/bin/sh\\n' "$n" "$u" "$g" "$h"
+        exit 0
+      fi
+    done < "$STUB_PASSWD_FILE"
+  fi
+fi
+# The sandbox has no answer for anything else, and getent's status for
+# "no such entry" is 2.
+exit 2
+"""
+
+
+# An `id` stub: the sandbox's own identities, and nothing else.
+#
+# The script asks `id` four things: the uid of the user it runs as (to
+# tell a root host from an ordinary one), the name of that user, and
+# the uid and the gid of the user it wants to switch to. All of them
+# decide which branch the script takes, and "whoever runs the test" is
+# not an answer: on a host where the tests run as root it is a
+# different answer than on a laptop. The stub is self-contained, so the
+# answer is the same on every host.
+ID_STUB = """#!/usr/bin/env bash
+want=""
+target=""
+for arg in "$@"; do
+  case "$arg" in
+    -u) want="uid" ;;
+    -un|-nu) want="name" ;;
+    -g) want="gid" ;;
+    -gn|-ng) want="group" ;;
+    -*)
+      printf "id: unrecognized option '%s'\\n" "$arg" >&2
+      exit 1
+      ;;
+    *) target="$arg" ;;
+  esac
+done
+entry=""
+if [ -z "$target" ]; then
+  entry="$STUB_INVOKING_USER $STUB_INVOKING_UID $STUB_INVOKING_GID $STUB_INVOKING_GROUP"
+else
+  while IFS=: read -r n u g h grp; do
+    [ -n "$n" ] || continue
+    [ "$n" = "$target" ] || continue
+    entry="$n $u $g $grp"
+    break
+  done < "$STUB_PASSWD_FILE"
+  if [ -z "$entry" ]; then
+    # A name the sandbox does not hold is not a user, and `id` says so.
+    printf "id: '%s': no such user\\n" "$target" >&2
+    exit 1
+  fi
+fi
+set -- $entry
+case "$want" in
+  name) printf '%s\\n' "$1" ;;
+  uid) printf '%s\\n' "$2" ;;
+  gid) printf '%s\\n' "$3" ;;
+  group) printf '%s\\n' "$4" ;;
+  *) printf 'uid=%s(%s) gid=%s(%s)\\n' "$2" "$1" "$3" "$4" ;;
+esac
+"""
+
+
+def _passwd_file(env: dict[str, str]) -> Path:
+    """The sandbox's passwd database: `name:uid:gid:home:group`, one per line."""
+    return Path(env["STUB_PASSWD_FILE"])
+
+
+def _register_user(
+    env: dict[str, str],
+    user: str,
+    *,
+    uid: str = USER_UID,
+    gid: str = USER_UID,
+    home: str | None = None,
+    group: str | None = None,
+) -> None:
+    """Give the sandbox a passwd entry for `user`.
+
+    The entry is what `getent` and `id` answer with, so it decides the
+    home the provisioning hands the runner user and the uid the script
+    reads to tell a root account from an ordinary one.
+    """
+    entry = f"{user}:{uid}:{gid}:{home or f'/home/{user}'}:{group or user}"
+    with _passwd_file(env).open("a") as handle:
+        handle.write(f"{entry}\n")
+
+
+def _set_invoking_user(
+    env: dict[str, str], user: str, *, uid: str, gid: str = USER_UID, group: str | None = None
+) -> None:
+    """Make the sandbox answer `id` with `user` as the user that runs the script."""
+    env["STUB_INVOKING_USER"] = user
+    env["STUB_INVOKING_UID"] = uid
+    env["STUB_INVOKING_GID"] = gid
+    env["STUB_INVOKING_GROUP"] = group or user
+
+
+def _identity_stubs(env: dict[str, str]) -> None:
+    """Put the sandbox's `id` and `getent` into the sandbox.
+
+    Without them the script asks the HOST who it is running as, and the
+    answer decides what it does: the uid tells it whether it is root,
+    the name is the user it would switch to, and the passwd entry is
+    the home it hands that user. "Whoever runs the test" is not an
+    answer — the fleet's containerised runners run their jobs as root,
+    and a fixture built out of that changes shape under the tests.
+    """
+    stub_dir = Path(env["STUB_DIR"])
+    for name, body in (("id", ID_STUB), ("getent", GETENT_STUB)):
+        path = stub_dir / name
+        path.write_text(body)
+        path.chmod(0o755)
 
 
 def _sandbox(tmp_path: Path, arch: str = ARCH) -> dict[str, str]:
@@ -334,7 +513,7 @@ def _sandbox(tmp_path: Path, arch: str = ARCH) -> dict[str, str]:
     real_stat = shutil.which("stat", path=host_path)
     assert real_stat is not None, "the sandbox needs stat and this host does not have it"
     stat_stub = stub_dir / "stat"
-    stat_stub.write_text(ROOT_OWNED_STAT_STUB.format(real_stat=real_stat))
+    stat_stub.write_text(SANDBOX_STAT_STUB.replace("{real_stat}", real_stat))
     stat_stub.chmod(0o755)
 
     tarball = _write_release_tarball(tmp_path, arch)
@@ -342,11 +521,16 @@ def _sandbox(tmp_path: Path, arch: str = ARCH) -> dict[str, str]:
     checksums = tmp_path / "checksums.txt"
     checksums.write_text(f"{digest}  gh_{VERSION}_linux_{arch}.tar.gz\n")
 
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    passwd = tmp_path / "passwd"
+    passwd.write_text("")
+
     env = os.environ.copy()
     env.update(
         {
             "PATH": f"{stub_dir}{os.pathsep}{sysbin}",
-            "HOME": str(tmp_path / "home"),
+            "HOME": str(home),
             "PROVISION_SUDO": "env",
             "GH_INSTALL_PATH": str(tmp_path / "usr-local-bin" / "gh"),
             "RUNNER_HOMES": str(tmp_path / "no-such-runner-home"),
@@ -367,16 +551,28 @@ def _sandbox(tmp_path: Path, arch: str = ARCH) -> dict[str, str]:
             "STUB_INSTALL_LOG": str(tmp_path / "install-calls.log"),
             "STUB_CHOWN_LOG": str(tmp_path / "chown-calls.log"),
             "STUB_DIR": str(stub_dir),
+            "STUB_PASSWD_FILE": str(passwd),
             "STUB_GH_DIR": str(gh_dir),
             "STUB_GH_DIR_REAL": str(gh_dir.resolve()),
             "STUB_GH_PATH": str(gh_dir / "gh"),
             "STUB_GH_PATH_REAL": str((gh_dir / "gh").resolve()),
         }
     )
-    (tmp_path / "home").mkdir(exist_ok=True)
+    # The identities the sandbox answers with. The script runs as an
+    # ORDINARY user here: the root flow is what `_root_host_with_runner_home`
+    # sets up, and a sandbox that is root on one host and not on another
+    # is a sandbox that tests something different on each of them.
+    _identity_stubs(env)
+    _set_invoking_user(env, INVOKING_USER, uid=USER_UID)
+    _register_user(env, ROOT_USER, uid=ROOT_UID, gid=ROOT_UID, home="/root", group="root")
+    _register_user(env, INVOKING_USER, uid=USER_UID, gid=USER_UID, home=str(home))
+    # A runner home with no owner of its own belongs to the user that
+    # runs the script — the "provision as the runner user" flow, where
+    # the two are the same account.
+    env["STUB_RUNNER_OWNER"] = INVOKING_USER
     _assert_sandbox_shape(
         env,
-        stubbed=("curl", "tar", "install", "chown", "stat"),
+        stubbed=("curl", "tar", "install", "chown", "stat", "id", "getent"),
         absent=("node", "npm", "gh", "uv", "python3"),
     )
     return env
@@ -583,58 +779,6 @@ def _without_sudo(env: dict[str, str]) -> None:
 # `id -u <user>` is NOT faked: the script asks it whether the runner
 # user is root, and a stub that answered "0" for every user would make
 # every runner home look root-owned.
-def _id_stub() -> str:
-    real_id = shutil.which("id", path=os.environ.get("PATH", ""))
-    assert real_id is not None, "the sandbox needs id and this host does not have it"
-    return f"""#!/usr/bin/env bash
-if [ "${{1:-}}" = "-u" ] && [ "$#" -eq 1 ]; then
-  printf '0\\n'
-  exit 0
-fi
-exec "{real_id}" "$@"
-"""
-
-
-# An `id` stub for a host where the provisioning runs AS root: both the
-# uid and the user NAME are root. The name matters — the check that
-# verifies the runner user compares the user it would switch to with the
-# user that runs the script, and a root invocation has to look like one.
-def _root_id_stub() -> str:
-    real_id = shutil.which("id", path=os.environ.get("PATH", ""))
-    assert real_id is not None, "the sandbox needs id and this host does not have it"
-    return f"""#!/usr/bin/env bash
-case "${{1:-}}" in
-  -u)
-    if [ "$#" -eq 1 ]; then printf '0\\n'; exit 0; fi
-    ;;
-  -un)
-    if [ "$#" -eq 1 ]; then printf 'root\\n'; exit 0; fi
-    ;;
-esac
-exec "{real_id}" "$@"
-"""
-
-
-# A `stat` stub that reports the runner user as the owner of a runner
-# home. The real `stat` reports whoever created the directory — the test
-# user — and the point of the check is that the runner user comes from the
-# runner home and not from whoever runs the script.
-def _stat_stub() -> str:
-    real_stat = shutil.which("stat", path=os.environ.get("PATH", ""))
-    assert real_stat is not None, "the sandbox needs stat and this host does not have it"
-    return f"""#!/usr/bin/env bash
-for arg in "$@"; do
-  case "$arg" in
-    *actions-runner*)
-      printf '%s\\n' "$STUB_RUNNER_OWNER"
-      exit 0
-      ;;
-  esac
-done
-exec "{real_stat}" "$@"
-"""
-
-
 # A `stat` stub that reports a DIFFERENT owner per runner home. Two
 # runner homes on one host can belong to different users, and the check
 # has to look at every one of them.
@@ -682,12 +826,26 @@ fi
 # What util-linux `runuser -u` and `su` (without -) do to the
 # environment: HOME and SHELL are the target's, and so are USER and
 # LOGNAME for a target that is not root. Everything else is kept.
+#
+# The target's home comes from the passwd entry, the way the real
+# helpers get it: the tilde only knows the accounts the HOST knows, and
+# the sandbox's runner user is synthetic.
 TARGET_IDENTITY_ENV = r"""
 target_home=""
-case "$user" in
-  "" | *[!A-Za-z0-9._-]*) ;;
-  *) target_home="$(eval "printf '%s' ~$user")" ;;
+entry="$(getent passwd -- "$user" 2>/dev/null)" || entry=""
+case "$entry" in
+  "$user":*)
+    rest="${entry#"$user":}"
+    for _ in 1 2 3 4; do rest="${rest#*:}"; done
+    target_home="${rest%%:*}"
+    ;;
 esac
+if [ -z "$target_home" ]; then
+  case "$user" in
+    "" | *[!A-Za-z0-9._-]*) ;;
+    *) target_home="$(eval "printf '%s' ~$user")" ;;
+  esac
+fi
 case "$target_home" in "~"*) target_home="" ;; esac
 export HOME="$target_home" SHELL=/bin/sh
 if [ "$user" != "root" ]; then
@@ -861,9 +1019,12 @@ exit 0
 def _node_sandbox(tmp_path: Path, *, as_root: bool, with_sudo: bool) -> dict[str, str]:
     """Environment for driving `ensure_node_linux` without touching the host.
 
-    `as_root` fakes `id -u` so the script derives an empty escalation
-    command — the way `gh-runners provision` is normally run. `with_sudo`
-    installs a `sudo` stub that records what it was asked to run.
+    When `as_root` is true, `ID_STUB` and `GETENT_STUB` are configured
+    via `_set_invoking_user` and `_register_user` to report `root` (uid 0)
+    so the script derives an empty escalation command — the way
+    `gh-runners provision` is normally run; otherwise they report the
+    synthetic `INVOKING_USER`. `with_sudo` installs a `sudo` stub that
+    records what it was asked to run.
     `RUNNER_HOMES` is pinned to a path that does not exist, for the same
     reason `_sandbox` pins it: the script default names the live fleet,
     and a test that leaves it unset answers differently on the runners
@@ -881,31 +1042,50 @@ def _node_sandbox(tmp_path: Path, *, as_root: bool, with_sudo: bool) -> dict[str
     _stub("apt-get", NOOP_STUB)
     _stub("npm", NOOP_STUB)
     _stub("chown", CHOWN_STUB)
-    if as_root:
-        _stub("id", _id_stub())
     if with_sudo:
         _stub("sudo", SUDO_STUB)
+    real_stat = shutil.which("stat", path=os.environ.get("PATH", ""))
+    assert real_stat is not None, "the sandbox needs stat and this host does not have it"
+    _stub("stat", SANDBOX_STAT_STUB.replace("{real_stat}", real_stat))
 
     sysbin = _curated_bin(tmp_path)
+
+    home = tmp_path / "home"
+    home.mkdir(exist_ok=True)
+    passwd = tmp_path / "passwd"
+    passwd.write_text("")
 
     env = os.environ.copy()
     env.update(
         {
             "PATH": f"{stub_dir}{os.pathsep}{sysbin}",
-            "HOME": str(tmp_path / "home"),
+            "HOME": str(home),
             "NPM_PREFIX": str(tmp_path / "npm-prefix"),
             "RUNNER_HOMES": str(tmp_path / "no-such-runner-home"),
             "RUNNER_HOME_PARENTS": "",
             "STUB_SUDO_LOG": str(tmp_path / "sudo-calls.log"),
             "STUB_CHOWN_LOG": str(tmp_path / "chown-calls.log"),
             "STUB_DIR": str(stub_dir),
+            "STUB_PASSWD_FILE": str(passwd),
         }
     )
     env.pop("PROVISION_SUDO", None)
-    (tmp_path / "home").mkdir(exist_ok=True)
+    # The identity the script runs as decides what it does: a root host
+    # needs no escalation at all, and an ordinary one does. The sandbox
+    # answers with a synthetic user, so the two flows are the same on a
+    # laptop and on a runner whose jobs run as root.
+    _identity_stubs(env)
+    if as_root:
+        _set_invoking_user(env, ROOT_USER, uid=ROOT_UID, gid=ROOT_UID, group="root")
+        _register_user(env, ROOT_USER, uid=ROOT_UID, gid=ROOT_UID, home="/root", group="root")
+        env["STUB_RUNNER_OWNER"] = ROOT_USER
+    else:
+        _set_invoking_user(env, INVOKING_USER, uid=USER_UID)
+        _register_user(env, INVOKING_USER, uid=USER_UID, gid=USER_UID, home=str(home))
+        env["STUB_RUNNER_OWNER"] = INVOKING_USER
     _assert_sandbox_shape(
         env,
-        stubbed=("curl", "apt-get", "npm", "chown"),
+        stubbed=("curl", "apt-get", "npm", "chown", "stat", "id", "getent"),
         absent=("node", "gh", "uv", "python3"),
     )
     return env
@@ -948,7 +1128,11 @@ def _gh_dir(env: dict[str, str], *, mode: int = 0o755) -> Path:
 # The interpreter is spelled out: the check runs the binary under the
 # default job PATH, and that PATH does not carry the sandbox's bash.
 GH_STUB = """#!{bash}
-who="${{STUB_SUDO_USER:-$(id -un)}}"
+who="${{STUB_SUDO_USER:-${{STUB_INVOKING_USER:-}}}}"
+if [ -z "$who" ]; then
+  printf '%s: sandbox identity not set\\n' "$0" >&2
+  exit 2
+fi
 if [ -n "${{STUB_GH_IDENTITY_FILE:-}}" ]; then
   printf '%s\\n' "$who" > "$STUB_GH_IDENTITY_FILE"
 fi
@@ -1015,7 +1199,9 @@ def _verify_script(env: dict[str, str], *, job_path: str | None = None) -> str:
     return f'source "{SCRIPT}"; uname_s=Linux; DEFAULT_JOB_PATH="{path}"; verify_gh_runnable'
 
 
-def _root_host_with_runner_home(tmp_path: Path, env: dict[str, str], owner: str) -> Path:
+def _root_host_with_runner_home(
+    tmp_path: Path, env: dict[str, str], owner: str, *, resolvable: bool = True
+) -> Path:
     """Make the sandbox look like a root host that has a runner home.
 
     `id` reports root — provisioning runs as root — and `stat` reports
@@ -1027,13 +1213,17 @@ def _root_host_with_runner_home(tmp_path: Path, env: dict[str, str], owner: str)
     root — which is exactly the case the check has to get right. The
     runner home is named through the RUNNER_HOMES knob instead, with the
     absolute path the fleet really uses.
+
+    The owner is a SYNTHETIC identity: it is registered in the sandbox's
+    own passwd database, so the home the provisioning hands it is the
+    same on every host. `resolvable=False` leaves the name out of the
+    database — that is what a user the passwd database does not hold
+    looks like, and the script has to cope with one.
     """
-    stub_dir = Path(env["STUB_DIR"])
-    for name, body in (("id", _root_id_stub()), ("stat", _stat_stub())):
-        path = stub_dir / name
-        path.write_text(body)
-        path.chmod(0o755)
+    _set_invoking_user(env, ROOT_USER, uid=ROOT_UID, gid=ROOT_UID, group="root")
     env["STUB_RUNNER_OWNER"] = owner
+    if resolvable:
+        _register_runner_user(tmp_path, env, owner)
 
     runner_home = tmp_path / "runner-homes" / "actions-runner-linux"
     runner_home.mkdir(parents=True)
@@ -1041,17 +1231,32 @@ def _root_host_with_runner_home(tmp_path: Path, env: dict[str, str], owner: str)
     return runner_home
 
 
+def _register_runner_user(tmp_path: Path, env: dict[str, str], user: str) -> Path:
+    """Give the sandbox a passwd entry for a runner user, with a home.
+
+    The home is a directory of the sandbox and it exists: the command
+    the script switches to starts IN the target's home, and a home that
+    is not there is a command that starts in / instead.
+    """
+    home = tmp_path / "homes" / user
+    home.mkdir(parents=True, exist_ok=True)
+    _register_user(env, user, uid=USER_UID, gid=USER_UID, home=str(home))
+    return home
+
+
 def _two_runner_homes(
     tmp_path: Path, env: dict[str, str], owner_a: str, owner_b: str
 ) -> tuple[Path, Path]:
     """A host with two runner homes that belong to DIFFERENT users."""
     stub_dir = Path(env["STUB_DIR"])
-    for name, body in (("id", _root_id_stub()), ("stat", _stat_stub_per_home())):
-        path = stub_dir / name
-        path.write_text(body)
-        path.chmod(0o755)
+    stat = stub_dir / "stat"
+    stat.write_text(_stat_stub_per_home())
+    stat.chmod(0o755)
+    _set_invoking_user(env, ROOT_USER, uid=ROOT_UID, gid=ROOT_UID, group="root")
     env["STUB_OWNER_A"] = owner_a
     env["STUB_OWNER_B"] = owner_b
+    _register_runner_user(tmp_path, env, owner_a)
+    _register_runner_user(tmp_path, env, owner_b)
 
     home_a = tmp_path / "runner-homes" / "runner-a"
     home_b = tmp_path / "runner-homes" / "runner-b"
@@ -2006,19 +2211,24 @@ class TestInstallOwnership:
         )
 
     def test_the_repair_never_chowns_the_binary_to_the_invoking_user(self, tmp_path: Path) -> None:
-        """The regression: the repair used to chown to whoever ran it."""
+        """The regression: the repair used to chown to whoever ran it.
+
+        The invoking user is a SYNTHETIC identity and NOT root: on a
+        host where the tests run as root the real invoking user IS root,
+        and root is exactly the owner the repair has to set — so the
+        assertion was vacuous there, and it could not have caught the
+        regression it was written for.
+        """
         env = _sandbox(tmp_path)
         _fake_gh(Path(env["GH_INSTALL_PATH"]), VERSION)
-        invoking = subprocess.run(
-            ["id", "-un"], capture_output=True, text=True, check=True
-        ).stdout.strip()
+        invoking = INVOKING_USER
 
         result = _run(_install_script(env), env)
 
         assert result.returncode == 0, result.stdout + result.stderr
         calls = self._chown_calls(env)
-        owners = [call.split()[1] for call in calls if len(call.split()) > 1]
-        assert invoking not in " ".join(owners), (
+        assert calls, "the repair did not set an owner at all"
+        assert invoking not in _chown_users(calls), (
             f"the binary must not belong to the invoking user {invoking}, recorded: {calls}"
         )
 
@@ -2251,13 +2461,21 @@ class TestGhInstallDirProtection:
         runner home is named explicitly: the script's default points at
         the live fleet, and a test that left it unset would answer
         differently on the runners than on a laptop.
+
+        The runner user is a SYNTHETIC identity with a home of its own.
+        The owner of a directory the sandbox creates is the user that
+        runs the test, and on a host where the tests run as root that
+        user is root — which the provisioning DELIBERATELY does not treat
+        as a runner user, because a check that ran as root would prove
+        nothing.
         """
         env = _node_sandbox(tmp_path, as_root=True, with_sudo=False)
         env.pop("NPM_PREFIX", None)
         runner_home = tmp_path / "runner-homes" / "actions-runner-linux"
         runner_home.mkdir(parents=True)
         env["RUNNER_HOMES"] = str(runner_home)
-        owner = pwd.getpwuid(runner_home.stat().st_uid)
+        env["STUB_RUNNER_OWNER"] = RUNNER_USER
+        runner_home_dir = _register_runner_user(tmp_path, env, RUNNER_USER)
         script = (
             f'source "{SCRIPT}"; resolve_tool_dirs; '
             'printf "%s\\n%s\\n%s\\n" "$TOOL_USER" "$TOOL_HOME" "$NPM_PREFIX"'
@@ -2267,13 +2485,13 @@ class TestGhInstallDirProtection:
 
         assert result.returncode == 0, result.stderr
         tool_user, tool_home, prefix = result.stdout.split("\n")[:3]
-        assert tool_user == owner.pw_name, (
+        assert tool_user == RUNNER_USER, (
             f"the tool user is the owner of the runner home, got {tool_user}"
         )
-        assert tool_home == owner.pw_dir, (
+        assert tool_home == str(runner_home_dir), (
             f"the tool home is the runner user's home, got {tool_home}"
         )
-        assert prefix == str(Path(owner.pw_dir) / ".npm"), (
+        assert prefix == str(runner_home_dir / ".npm"), (
             f"the npm prefix belongs to the runner user, got {prefix}"
         )
         assert prefix != str(Path(env["HOME"]) / ".npm"), (
@@ -2415,12 +2633,14 @@ class TestEscalation:
         """The check presents the runner user's HOME, whichever helper switches.
 
         setpriv keeps the invoker's HOME; runuser and su set it
-        themselves. The passwd database the sandbox can reach only knows
-        the REAL users of the host, so the test uses the current user as
-        the runner user: the one name `user_home` can resolve.
+        themselves. The runner user is a SYNTHETIC identity with a home
+        in the sandbox's own passwd database, so the home the check
+        presents is the same on every host — the passwd database of the
+        host the test happens to run on knows nobody but its own
+        accounts.
         """
         env = _sandbox(tmp_path)
-        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         _switch_helper(env, helper)
         home_file = tmp_path / "gh-home"
         env["STUB_GH_HOME_FILE"] = str(home_file)
@@ -2431,7 +2651,7 @@ class TestEscalation:
 
         assert result.returncode == 0, result.stdout + result.stderr
         assert Path(env[f"STUB_{helper.upper()}_LOG"]).exists(), f"{helper} was not used"
-        expected_home = pwd.getpwuid(os.getuid()).pw_dir
+        expected_home = str(tmp_path / "homes" / RUNNER_USER)
         assert home_file.read_text().strip() == expected_home, (
             "gh must run with the runner user's HOME, not the invoker's"
         )
@@ -2449,7 +2669,7 @@ class TestEscalation:
         that switch without sudo have to be given a clean environment.
         """
         env = _sandbox(tmp_path)
-        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         _switch_helper(env, helper)
         env.update(
             {
@@ -2470,8 +2690,8 @@ class TestEscalation:
         seen = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
         assert "XDG_CONFIG_HOME" not in seen, "the invoker's XDG_CONFIG_HOME leaked"
         assert "GH_CONFIG_DIR" not in seen, "the invoker's GH_CONFIG_DIR leaked"
-        assert seen.get("USER") == _current_user()
-        assert seen.get("LOGNAME") == _current_user()
+        assert seen.get("USER") == RUNNER_USER
+        assert seen.get("LOGNAME") == RUNNER_USER
 
     @pytest.mark.parametrize("helper", SWITCH_HELPERS)
     def test_proxy_and_ca_settings_reach_the_runner_user(self, tmp_path: Path, helper: str) -> None:
@@ -2483,7 +2703,7 @@ class TestEscalation:
         dirs gh reads still do not.
         """
         env = _sandbox(tmp_path)
-        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         _switch_helper(env, helper)
         kept = {name: f"value-of-{name}" for name in PROXY_AND_CA_VARIABLES}
         env.update(kept)
@@ -2511,7 +2731,7 @@ class TestEscalation:
         usable HOME.
         """
         env = _sandbox(tmp_path)
-        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         _switch_helper(env, helper)
         env_file = tmp_path / "gh-env"
         env["STUB_GH_ENV_FILE"] = str(env_file)
@@ -2524,7 +2744,7 @@ class TestEscalation:
 
         assert result.returncode == 0, result.stdout + result.stderr
         seen = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
-        assert seen.get("PWD") == pwd.getpwuid(os.getuid()).pw_dir
+        assert seen.get("PWD") == str(tmp_path / "homes" / RUNNER_USER)
 
     def test_an_unknown_runner_user_gets_no_home_at_all(self, tmp_path: Path) -> None:
         """A user passwd cannot resolve must not inherit the invoker's HOME.
@@ -2534,14 +2754,13 @@ class TestEscalation:
         to start somewhere neutral: /, not the invoker's directory.
         """
         user = "nosuch-runner-user-x7q9"
-        try:
-            pwd.getpwnam(user)
-        except KeyError:
-            pass
-        else:
-            pytest.skip(f"{user} exists on this host")
         env = _sandbox(tmp_path)
-        _root_host_with_runner_home(tmp_path, env, user)
+        # The name is NOT in the sandbox's passwd database: that is what a
+        # user the database does not hold looks like. The host's own
+        # accounts cannot leak in — the sandbox answers from its own
+        # database only — so the test does not have to care whether the
+        # host happens to have an account with that name.
+        _root_host_with_runner_home(tmp_path, env, user, resolvable=False)
         _privilege_stub(env, "setpriv", SETPRIV_STUB, "setpriv-calls.log")
         env_file = tmp_path / "gh-env"
         env["STUB_GH_ENV_FILE"] = str(env_file)
@@ -2837,17 +3056,18 @@ class TestToolDirs:
 
     def test_the_tool_dirs_come_from_the_runner_user_not_from_home(self, tmp_path: Path) -> None:
         env = _sandbox(tmp_path)
-        # The runner home belongs to the user that runs the test, so the
-        # home that the script has to use is the one of that user.
-        _root_host_with_runner_home(tmp_path, env, _current_user())
+        # The runner home belongs to the runner user, and the runner user
+        # is a synthetic identity with a home of its own — so the home
+        # the script has to use is the same on every host.
+        _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         script = f'source "{SCRIPT}"; resolve_tool_dirs; printf "%s\\n" "$TOOL_HOME" "$TOOL_USER"'
 
         result = _run(script, env)
 
         assert result.returncode == 0, result.stderr
         tool_home, tool_user = result.stdout.split("\n")[:2]
-        assert tool_user == _current_user()
-        assert tool_home == str(Path.home()), (
+        assert tool_user == RUNNER_USER
+        assert tool_home == str(tmp_path / "homes" / RUNNER_USER), (
             f"the tool dirs have to come from the runner user's home, got {tool_home}"
         )
         assert tool_home != env["HOME"], "the invoking user's home must not decide"
@@ -2861,7 +3081,7 @@ class TestToolDirs:
         run as that user, not as whoever ran the provisioning.
         """
         env = _sandbox(tmp_path)
-        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         _privilege_stub(env, "setpriv", SETPRIV_STUB, "setpriv-calls.log")
         identity = tmp_path / "tool-identity"
         script = (
@@ -2873,7 +3093,7 @@ class TestToolDirs:
         result = _run(script, env)
 
         assert result.returncode == 0, result.stdout + result.stderr
-        assert identity.read_text().strip() == _current_user(), (
+        assert identity.read_text().strip() == RUNNER_USER, (
             "the tool install did not run as the runner user"
         )
 
@@ -2886,7 +3106,7 @@ class TestToolDirs:
         it needs.
         """
         env = _sandbox(tmp_path)
-        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         script = f'source "{SCRIPT}"; resolve_tool_dirs; tool_tmpdir'
 
         result = _run(script, env)
@@ -2894,7 +3114,7 @@ class TestToolDirs:
         assert result.returncode == 0, result.stdout + result.stderr
         assert result.stdout.strip(), "no temp dir was created"
         calls = Path(env["STUB_CHOWN_LOG"]).read_text().splitlines()
-        assert any(_current_user() in call for call in calls), (
+        assert RUNNER_USER in _chown_users(calls), (
             f"the temp dir was not given to the tool user: {calls}"
         )
 
@@ -2952,17 +3172,17 @@ class TestRunnerPathFile:
 
     The runner reads the file when it starts a job: a half-written file
     breaks the next job, and a root-owned one breaks it as well. The
-    disk-cleanup installer has always written it that way — one PATH
-    entry per line, written as the runner user and renamed into place —
-    and the provisioning has to write the same thing, or the two
-    disagree about the file they both own.
+    disk-cleanup installer has always written it that way — ONE line of
+    colon-joined PATH fragments, written as the runner user and renamed
+    into place — and the provisioning has to write the same thing, or
+    the two disagree about the file they both own.
     """
 
     def test_the_path_file_is_replaced_with_a_rename_as_the_runner_user(
         self, tmp_path: Path
     ) -> None:
         env = _sandbox(tmp_path)
-        runner_home = _root_host_with_runner_home(tmp_path, env, _current_user())
+        runner_home = _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         path_file = runner_home / ".path"
         path_file.write_text("/usr/local/bin\n")
         _privilege_stub(env, "setpriv", SETPRIV_STUB, "setpriv-calls.log")
@@ -2977,27 +3197,43 @@ class TestRunnerPathFile:
             f"the path file was not replaced with a rename: {mv_calls}"
         )
         setpriv_calls = Path(env["STUB_SETPRIV_LOG"]).read_text().splitlines()
-        assert any(f"--reuid={_current_user()}" in call for call in setpriv_calls), (
+        assert any(f"--reuid={RUNNER_USER}" in call for call in setpriv_calls), (
             f"the path file was not written as the runner user: {setpriv_calls}"
         )
 
-    def test_the_path_file_holds_one_entry_per_line(self, tmp_path: Path) -> None:
+    def test_the_path_file_holds_one_colon_joined_line(self, tmp_path: Path) -> None:
+        """The file is ONE line of colon-joined PATH fragments.
+
+        `runsvc.sh` does `export PATH=$(cat .path)`: a newline is not a
+        separator. A file that holds one entry per line hands the runner
+        a PATH whose first fragment is the whole first line — every
+        entry after the first is lost.
+
+        This test used to assert "one entry per line", and it PASSED for
+        the wrong reason: the write runs as the runner user, and on a
+        host where the test could not switch users the write failed, so
+        the file kept the content it started with and the assertion held
+        vacuously. It now writes the file and reads back what the
+        runner would read.
+        """
         env = _sandbox(tmp_path)
-        runner_home = _root_host_with_runner_home(tmp_path, env, _current_user())
+        runner_home = _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         path_file = runner_home / ".path"
         path_file.write_text("/usr/local/bin\n")
+        _privilege_stub(env, "setpriv", SETPRIV_STUB, "setpriv-calls.log")
         script = f'source "{SCRIPT}"; resolve_tool_dirs; ensure_user_path_in_runner'
 
         result = _run(script, env)
 
         assert result.returncode == 0, result.stdout + result.stderr
         lines = path_file.read_text().splitlines()
-        assert lines, "the path file is empty"
-        assert not any(":" in line for line in lines), (
-            f"the path file has to hold one PATH entry per line: {lines}"
+        assert len(lines) == 1, f"the path file has to hold ONE line: {lines}"
+        fragments = lines[0].split(":")
+        assert "/usr/local/bin" in fragments, (
+            f"the entries that were there have to survive: {fragments}"
         )
-        assert lines[-1] == "/usr/local/bin", (
-            f"the entries that were there have to survive: {lines}"
+        assert any(fragment.endswith("/.local/bin") for fragment in fragments), (
+            f"the tool dirs are missing: {fragments}"
         )
 
     def test_a_relative_runner_home_is_written_where_it_is(self, tmp_path: Path) -> None:
@@ -3009,7 +3245,7 @@ class TestRunnerPathFile:
         absolute first.
         """
         env = _sandbox(tmp_path)
-        runner_home = _root_host_with_runner_home(tmp_path, env, _current_user())
+        runner_home = _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         env["RUNNER_HOMES"] = str(runner_home.relative_to(tmp_path))
         path_file = runner_home / ".path"
         path_file.write_text("/usr/local/bin\n")
@@ -3092,7 +3328,7 @@ class TestHomebrew:
 
     def test_the_github_cli_is_installed_as_the_tool_user(self, tmp_path: Path) -> None:
         env = _sandbox(tmp_path)
-        _root_host_with_runner_home(tmp_path, env, _current_user())
+        _root_host_with_runner_home(tmp_path, env, RUNNER_USER)
         _privilege_stub(env, "setpriv", SETPRIV_STUB, "setpriv-calls.log")
         _brew_stub(env)
         # The Homebrew prefix is pinned to a directory of the sandbox: the
