@@ -711,19 +711,185 @@ dir_group() {
   printf '%s' "$group"
 }
 
-# Run a command as another user. Root uses sudo directly; a non-root
-# installer uses non-interactive sudo so a missing password fails the
-# install instead of hanging on a prompt.
+# A string as a single-quoted shell argument.
+quote_for_shell() {
+  local q="'" e="'\\''"
+  printf "'%s'" "${1//$q/$e}"
+}
+
+# The home directory of a user, when it can be read.
+#
+# getent is not on macOS, and a user whose entry cannot be read is not a
+# failure here: the installer's commands use absolute paths, so HOME is
+# then left out of the command's environment instead of being root's.
+target_home() {
+  local user="$1" entry=""
+  local -a fields
+  case "$user" in
+    "" | - | +) return 1 ;;
+  esac
+  if command -v getent >/dev/null 2>&1; then
+    entry="$(getent passwd -- "$user" 2>/dev/null)" || entry=""
+    entry="${entry%%$'\n'*}"
+    if [ -n "$entry" ] && [ "${entry%%:*}" = "$user" ]; then
+      IFS=: read -r -a fields <<<"$entry"
+      if [ "${#fields[@]}" -ge 6 ] && [ -n "${fields[5]:-}" ]; then
+        printf '%s' "${fields[5]}"
+        return 0
+      fi
+      return 1
+    fi
+  fi
+  # A user name is a passwd entry, not a shell fragment: only the
+  # characters a passwd name can hold are accepted before eval.
+  # Reject leading "-"/"+" and purely numeric strings so bash never
+  # treats ~<num> or ~-<num> as a DIRSTACK expansion to $PWD.
+  case "$user" in
+    "" | -* | +* | *[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  case "$user" in
+    *[!0-9]*) ;;
+    *) return 1 ;;
+  esac
+  # The shell expands ~user through the same database. The name is
+  # restricted above, so the expansion is never a shell fragment, and an
+  # unknown user leaves the tilde unexpanded — which is how the failure
+  # is detected.
+  entry="$(eval "printf '%s' ~${user}" 2>/dev/null || true)"
+  case "$entry" in
+    "" | "~" | "~"*) return 1 ;;
+  esac
+  printf '%s' "$entry"
+}
+
+# Run a command as another user.
+#
+# Root does not need an escalation command to reach another account:
+# setpriv, runuser and su all drop privileges. They are tried in that
+# order, and sudo comes LAST — a root host does not always have sudo
+# installed (a minimal container image has none), and requiring it fails
+# a perfectly good host over a missing helper.
+#
+# The installer needs the switch for exactly one reason: the runner's
+# work tree has to be created, and VERIFIED, as the user the runner
+# service runs as. That user is often not the invoking one — a
+# root-owned runner home is exactly the case the installer repairs — so
+# a host that could not switch could not verify anything, and the
+# install aborted on a perfectly healthy runner.
+#
+# The command runs under `env -i` with an allowlist, so it sees the same
+# environment whichever helper was used: PATH, USER, LOGNAME and the
+# target's HOME. sudo's env_reset does that too, but setpriv keeps the
+# WHOLE invoking environment (HOME=/root included) and runuser/su fix
+# only HOME and SHELL — so the same command would act on a different
+# identity depending on which helper the host happened to have.
+#
+# The command starts in a directory the target can reach: its home, else
+# /. setpriv keeps the invoker's working directory (/root, typically),
+# and an unset HOME does NOT make programs fall back to passwd — Go's
+# os.UserHomeDir() reads $HOME and nothing else.
+#
+# A failed SWITCH is reported as 2 and not as the status of the command:
+# the command never ran, so its status says nothing about what happened,
+# and the caller has to be able to tell the two apart. The probe that
+# tells them apart runs `env` and not `true`: `true` is a shell builtin,
+# and a switch helper EXECS the command it was given.
 as_user() {
   local user="$1"
   shift
-  if [ "$(id -un)" = "$user" ]; then
-    "$@"
-  elif [ "$(id -u)" -eq 0 ]; then
-    sudo -u "$user" -- "$@"
-  else
-    sudo -n -u "$user" -- "$@"
+  local invoking status=0 home="" dir="/" gid arg quoted
+  local -a clean=(env -i "PATH=${PATH:-/usr/bin:/bin}" "USER=$user" "LOGNAME=$user")
+  local -a run priv
+
+  invoking="$(id -un)"
+  if [ "$invoking" = "$user" ]; then
+    status=0
+    "$@" || status=$?
+    return "$status"
   fi
+
+  if home="$(target_home "$user")"; then
+    clean+=("HOME=$home")
+    case "$home" in
+      /*) dir="$home" ;;
+    esac
+  fi
+  # shellcheck disable=SC2016
+  run=("${clean[@]}" /bin/sh -c 'cd "$1" 2>/dev/null || cd /; shift; exec "$@"' sh "$dir" "$@")
+
+  if [ "$(id -u)" -eq 0 ]; then
+    if command -v setpriv >/dev/null 2>&1; then
+      if ! gid="$(id -g "$user" 2>/dev/null)"; then
+        gid=""
+      fi
+      case "$gid" in
+        "" | *[!0-9]*)
+          log_stderr "WARN: could not resolve numeric gid for $user; skipping setpriv"
+          ;;
+        *)
+          priv=(--reuid="$user" --regid="$gid" --init-groups --)
+          status=0
+          setpriv "${priv[@]}" "${run[@]}" || status=$?
+          if [ "$status" = "0" ]; then
+            return 0
+          fi
+          if setpriv "${priv[@]}" env >/dev/null 2>&1; then
+            return "$status"
+          fi
+          log_stderr "WARN: setpriv could not switch to $user; trying the next helper"
+          ;;
+      esac
+    fi
+    if command -v runuser >/dev/null 2>&1; then
+      status=0
+      runuser -u "$user" -- "${run[@]}" || status=$?
+      if [ "$status" = "0" ]; then
+        return 0
+      fi
+      if runuser -u "$user" -- env >/dev/null 2>&1; then
+        return "$status"
+      fi
+      log_stderr "WARN: runuser could not switch to $user; trying the next helper"
+    fi
+    if command -v su >/dev/null 2>&1; then
+      # su takes the command as ONE string, so the arguments are quoted
+      # into it.
+      quoted=""
+      for arg in "${run[@]}"; do
+        quoted="$quoted $(quote_for_shell "$arg")"
+      done
+      status=0
+      su -s /bin/sh -c "exec$quoted" "$user" || status=$?
+      if [ "$status" = "0" ]; then
+        return 0
+      fi
+      if su -s /bin/sh -c "exec env" "$user" >/dev/null 2>&1; then
+        return "$status"
+      fi
+      log_stderr "WARN: su could not switch to $user; trying the next helper"
+    fi
+  fi
+
+  # sudo is the last helper: it is the one that can ask for a password,
+  # and a host with none of the others may still have it. Both root and
+  # non-root callers use the non-interactive form so a misconfigured PAM
+  # or sudoers entry fails instead of hanging on a prompt.
+  if command -v sudo >/dev/null 2>&1; then
+    status=0
+    sudo -n -u "$user" -- "${run[@]}" || status=$?
+    if [ "$status" = "0" ]; then
+      return 0
+    fi
+    if sudo -n -u "$user" -- env >/dev/null 2>&1; then
+      return "$status"
+    fi
+    log_stderr "ERROR: could not switch to $user"
+    return 2
+  fi
+
+  log_stderr "ERROR: cannot run a command as $user"
+  log_stderr "ERROR: this host has no setpriv, runuser, su or sudo that can switch users"
+  return 2
 }
 
 # The user the runner service actually runs as, taken from its systemd unit.
@@ -999,7 +1165,7 @@ fix_runner_ownership() {
 # runner is assigned, the job dies in three seconds with zero steps, and
 # nothing in the runner's own health check reports a problem.
 verify_runner_writable() {
-  local runner_dir owner rc=0 owner_group
+  local runner_dir owner rc=0 status=0 owner_group
   for runner_dir in "${RUNNER_HOME_LIST[@]:-}"; do
     [ -n "$runner_dir" ] || continue
     if [ ! -d "$runner_dir" ]; then
@@ -1026,8 +1192,9 @@ verify_runner_writable() {
     # the worker logs go) produces exactly the same "assigned, zero steps"
     # failure as a root-owned _work, and a check that only looks at _work
     # reports success while the runner is still broken.
+    status=0
     # shellcheck disable=SC2016
-    if as_user "$owner" sh -c '
+    as_user "$owner" sh -c '
         set -e
         home="$1"
         for target in "$home" "$home/_work" "$home/_work/_tool" "$home/_work/_temp" "$home/_work/_actions" "$home/_diag"; do
@@ -1036,12 +1203,18 @@ verify_runner_writable() {
           touch "$probe"
           rm -f "$probe"
         done
-      ' sh "$runner_dir"; then
+      ' sh "$runner_dir" || status=$?
+    if [ "$status" = "0" ]; then
       log "verified: $owner can write $runner_dir and its work tree"
+    elif [ "$status" = "2" ]; then
+      log "ERROR: could not switch to $owner so write permissions on $runner_dir could not be verified"
+      rc=2
     else
       log "ERROR: $owner cannot write $runner_dir or its work tree"
       log "ERROR: the runner service would fail every job with a permission error"
-      rc=1
+      if [ "$rc" = "0" ]; then
+        rc=1
+      fi
     fi
   done
   return "$rc"
@@ -1271,9 +1444,15 @@ run_install() {
   install_script
   install_units
   fix_runner_ownership
-  # Fail closed: a runner that cannot write its work directory is worse
-  # than no install at all, so this must not report success.
-  if ! verify_runner_writable; then
+  # Fail closed: a runner that cannot write its work directory (or whose
+  # user cannot be switched to so the check could not run) is worse than
+  # no install at all, so this must not report success.
+  local verify_rc=0
+  verify_runner_writable || verify_rc=$?
+  if [ "$verify_rc" = "2" ]; then
+    log "ERROR: install aborted — could not switch to the runner user to verify write permissions"
+    exit 1
+  elif [ "$verify_rc" -ne 0 ]; then
     log "ERROR: install aborted — the runner user cannot write its work directory"
     exit 1
   fi

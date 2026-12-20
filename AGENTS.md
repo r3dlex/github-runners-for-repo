@@ -685,7 +685,28 @@ service cannot rewrite itself.
 that answer a question (`runner_owner_and_group`, `runner_service_user`)
 print their answer on stdout, and the caller captures it with `$(...)`; a
 message on the same stream is captured with it, and the answer is then read
-out of the middle of a log line.
+out of the middle of a log line. `as_user` also routes all warnings and
+errors to stderr so callers capturing command output (such as `mktemp`)
+never ingest a diagnostic line.
+
+**The installer switches users the way the provisioning does.** The write
+check — the one that makes the install trustworthy — can only be run as
+the runner user, and that user is often not the invoking one: a
+root-owned runner home is exactly the case the installer repairs. The
+switch used to be `sudo` and nothing else, so a root host **without**
+sudo (a minimal container image has none) could not verify anything: the
+check failed, the install aborted with "the runner user cannot write its
+work directory", and the host was perfectly capable of switching users.
+The installer now tries `setpriv`, `runuser` and `su` before `sudo -n`,
+requires a resolved numeric gid before calling `setpriv` (never dropping
+UID alone with root's GID and supplementary groups), runs the command
+under `env -i` with an allowlist (PATH, USER, LOGNAME and the target's
+HOME from `getent` first with an exact username match, falling back to
+the character-whitelisted `~user` expansion) so the identity does not
+depend on which helper the host happened to have, and tells a failed
+**switch** (status 2) apart from a failed **command** (the command's
+own status) all the way through `verify_runner_writable` and
+`run_install`. **Do not reduce it back to sudo alone.**
 
 The installer's `chmod -R u+rwX` never removes group/other write, so the
 install tightens `.credentials` and `.credentials_rsaparams` to `0600`

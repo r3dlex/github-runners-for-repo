@@ -3329,3 +3329,682 @@ class TestInstallerIdentity:
             "symlink target permissions must not be modified, "
             f"got {oct(outside_target.stat().st_mode & 0o777)}"
         )
+
+
+# --------------------------------------------------------------- user switch
+#
+# The installer has to run commands as the user the runner service runs
+# as: it creates the runner's work tree, writes the runner's .path file,
+# and — above all — VERIFIES that the runner user can write into that
+# tree. The verification is what makes the install trustworthy, and it
+# can only be run as the runner user.
+#
+# The switch used to be sudo and nothing else. A root host without sudo
+# — a minimal container image has none — could therefore not switch at
+# all: the verification failed, the install aborted with "the runner user
+# cannot write its work directory", and the host was perfectly capable
+# of switching users with setpriv, runuser or su.
+
+# The `id` of the sandbox. The installer asks it who is running (the
+# invoking user), whether a user exists, and what the target's group is.
+ID_STUB = """#!/usr/bin/env bash
+case "$1" in
+  -u)
+    [ "$#" -eq 1 ] || exit 1
+    printf '%s\\n' "$STUB_ID_UID"
+    ;;
+  -un)
+    [ "$#" -eq 1 ] || exit 1
+    printf '%s\\n' "$STUB_ID_NAME"
+    ;;
+  -g)
+    [ "$#" -eq 2 ] || exit 1
+    [ "$2" = "$STUB_PASSWD_NAME" ] || exit 1
+    printf '%s\\n' "$STUB_ID_GID"
+    ;;
+  -gn)
+    [ "$#" -eq 2 ] || exit 1
+    [ "$2" = "$STUB_PASSWD_NAME" ] || exit 1
+    printf '%s\\n' "$STUB_ID_GROUP"
+    ;;
+  *)
+    if [ "$#" -eq 1 ] && [ "$1" = "$STUB_PASSWD_NAME" ]; then
+      exit 0
+    fi
+    exit 1
+    ;;
+esac
+"""
+
+# A passwd database of the sandbox's own: `getent passwd -- <name>`
+# answers from it by username OR numeric uid (matching real getent),
+# and any other key exits 2.
+GETENT_STUB = """#!/usr/bin/env bash
+if [ "$1" != "passwd" ]; then exit 2; fi
+name=""
+for arg in "$@"; do
+  case "$arg" in
+    -*) continue ;;
+  esac
+  name="$arg"
+done
+[ -n "$name" ] || exit 2
+if [ "$name" = "$STUB_PASSWD_NAME" ] || [ "$name" = "$STUB_PASSWD_UID" ]; then
+  printf '%s:x:%s:%s::%s:/bin/sh\\n' "$STUB_PASSWD_NAME" "$STUB_PASSWD_UID" "$STUB_PASSWD_GID" "$STUB_PASSWD_HOME"
+  exit 0
+fi
+exit 2
+"""
+
+# setpriv: record the switch and run the command.
+SETPRIV_STUB = """#!/usr/bin/env bash
+printf 'setpriv %s\\n' "$*" >> "$STUB_CALLS"
+user=""
+cmd=()
+after=0
+for arg in "$@"; do
+  if [ "$after" = "1" ]; then cmd+=("$arg"); continue; fi
+  case "$arg" in
+    --reuid=*) user="${arg#--reuid=}" ;;
+    --) after=1 ;;
+    -*) ;;
+    *) cmd+=("$arg"); after=1 ;;
+  esac
+done
+printf 'switched:%s\\n' "$user" >> "$STUB_CALLS"
+exec "${cmd[@]}"
+"""
+
+# A setpriv that cannot switch: the account does not exist, or the
+# helper is not allowed to change the uid.
+SETPRIV_STUB_THAT_CANNOT_SWITCH = """#!/usr/bin/env bash
+printf 'setpriv %s\\n' "$*" >> "$STUB_CALLS"
+printf 'setpriv: failed to set uid\\n' >&2
+exit 1
+"""
+
+# runuser: `runuser -u <user> -- <cmd...>`
+RUNUSER_STUB = """#!/usr/bin/env bash
+printf 'runuser %s\\n' "$*" >> "$STUB_CALLS"
+user=""
+args=()
+after=0
+expect_user=0
+for arg in "$@"; do
+  if [ "$after" = "1" ]; then args+=("$arg"); continue; fi
+  if [ "$expect_user" = "1" ]; then user="$arg"; expect_user=0; continue; fi
+  case "$arg" in
+    -u) expect_user=1 ;;
+    --) after=1 ;;
+  esac
+done
+printf 'switched:%s\\n' "$user" >> "$STUB_CALLS"
+exec "${args[@]}"
+"""
+
+# A runuser that cannot switch.
+RUNUSER_STUB_THAT_CANNOT_SWITCH = """#!/usr/bin/env bash
+printf 'runuser %s\\n' "$*" >> "$STUB_CALLS"
+printf 'runuser: failed to switch user\\n' >&2
+exit 1
+"""
+
+# su: `su -s /bin/sh -c "<command>" <user>`
+SU_STUB = """#!/usr/bin/env bash
+printf 'su %s\\n' "$*" >> "$STUB_CALLS"
+cmd=""
+user=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -s) shift 2 ;;
+    -c) cmd="$2"; shift 2 ;;
+    *) user="$1"; shift ;;
+  esac
+done
+printf 'switched:%s\\n' "$user" >> "$STUB_CALLS"
+exec /bin/sh -c "$cmd"
+"""
+
+# A su that cannot switch.
+SU_STUB_THAT_CANNOT_SWITCH = """#!/usr/bin/env bash
+printf 'su %s\\n' "$*" >> "$STUB_CALLS"
+printf 'su: failed to switch user\\n' >&2
+exit 1
+"""
+
+# sudo: `sudo [-n] -u <user> -- <cmd...>`
+SUDO_STUB = """#!/usr/bin/env bash
+printf 'sudo %s\\n' "$*" >> "$STUB_CALLS"
+user=""
+args=()
+after=0
+expect_user=0
+for arg in "$@"; do
+  if [ "$after" = "1" ]; then args+=("$arg"); continue; fi
+  if [ "$expect_user" = "1" ]; then user="$arg"; expect_user=0; continue; fi
+  case "$arg" in
+    -u) expect_user=1 ;;
+    -n) ;;
+    --) after=1 ;;
+  esac
+done
+printf 'switched:%s\\n' "$user" >> "$STUB_CALLS"
+exec "${args[@]}"
+"""
+
+# The owner of a directory, as the sandbox says it is.
+#
+# The owner is SYNTHETIC on purpose. The installer treats a ROOT-owned
+# runner home specially — it looks for the runner service's unit and
+# refuses when there is none — so a fixture built out of "whoever runs
+# the test" asks a different question on a host where the tests run as
+# root than on a laptop.
+STAT_STUB = """#!/usr/bin/env bash
+case "$1" in
+  -c)
+    case "$2" in
+      %U) printf '%s\\n' "$STUB_DIR_OWNER" ;;
+      %u) printf '%s\\n' "$STUB_DIR_UID" ;;
+      %G) printf '%s\\n' "$STUB_DIR_GROUP" ;;
+      %g) printf '%s\\n' "$STUB_DIR_GID" ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  -f)
+    case "$2" in
+      %Su) printf '%s\\n' "$STUB_DIR_OWNER" ;;
+      %u) printf '%s\\n' "$STUB_DIR_UID" ;;
+      %Sg) printf '%s\\n' "$STUB_DIR_GROUP" ;;
+      %g) printf '%s\\n' "$STUB_DIR_GID" ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"""
+
+
+def _installer_function_source(*names: str) -> str:
+    """Extract the named shell functions from install-disk-cleanup.sh.
+
+    The functions are copied verbatim out of the script, so the test
+    drives the shipped code and not a copy of it. A function the script
+    does not have is emitted as an empty definition instead of raising:
+    a test written against a newer script then still RUNS against an
+    older one and fails on the BEHAVIOUR it is about.
+    """
+    lines = INSTALLER.read_text().splitlines()
+    chunks = []
+    for name in names:
+        start = next(
+            (i for i, line in enumerate(lines) if line.startswith(f"{name}() {{")),
+            None,
+        )
+        if start is None:
+            chunks.append(f"{name}() {{ :; }}")
+            continue
+        end = next(i for i in range(start, len(lines)) if lines[i] == "}")
+        chunks.append("\n".join(lines[start : end + 1]))
+    return "\n".join(chunks)
+
+
+def _switch_sandbox(
+    tmp_path: Path,
+    helpers: tuple[str, ...] = (),
+    *,
+    root: bool = True,
+    target: str = "runneruser",
+    home: str = "/home/runneruser",
+) -> dict[str, str]:
+    """A PATH that holds the tools a user switch needs, and nothing else.
+
+    The host's own /usr/bin is NOT on the PATH: a host with sudo
+    installed would answer differently from a host without it, and the
+    question the test asks is exactly "what happens when sudo is
+    missing". A minimal container image has no sudo at all.
+    """
+    bin_dir = tmp_path / "switch-bin"
+    bin_dir.mkdir(parents=True)
+    # bash is in the sandbox because the stubs carry a `#!/usr/bin/env
+    # bash` shebang, and `env` resolves the interpreter through the
+    # PATH it is given. The rest are the tools the commands under test
+    # shell out to — the sandbox PATH is the only PATH they get.
+    for tool in (
+        "bash",
+        "cat",
+        "chmod",
+        "chown",
+        "cut",
+        "dirname",
+        "env",
+        "head",
+        "install",
+        "mkdir",
+        "mv",
+        "readlink",
+        "rm",
+        "sed",
+        "sh",
+        "tee",
+        "touch",
+        "tr",
+        "uname",
+    ):
+        real = shutil.which(tool)
+        assert real is not None, f"{tool} is not on this host"
+        (bin_dir / tool).symlink_to(real)
+
+    for name, body in (
+        ("id", ID_STUB),
+        ("getent", GETENT_STUB),
+        ("stat", STAT_STUB),
+        ("setpriv", SETPRIV_STUB),
+        ("runuser", RUNUSER_STUB),
+        ("su", SU_STUB),
+        ("sudo", SUDO_STUB),
+    ):
+        if name not in helpers and name not in ("id", "getent", "stat"):
+            continue
+        path = bin_dir / name
+        path.write_text(body)
+        path.chmod(0o755)
+
+    return {
+        "PATH": str(bin_dir),
+        "STUB_CALLS": str(tmp_path / "switch-calls.log"),
+        "STUB_ID_UID": "0" if root else "1000",
+        "STUB_ID_NAME": "root" if root else "invoker",
+        "STUB_ID_GID": "1000",
+        "STUB_ID_GROUP": "runnergroup",
+        "STUB_PASSWD_NAME": target,
+        "STUB_PASSWD_UID": "1000",
+        "STUB_PASSWD_GID": "1000",
+        "STUB_PASSWD_HOME": home,
+        "STUB_DIR_OWNER": target,
+        "STUB_DIR_UID": "1000",
+        "STUB_DIR_GROUP": "runnergroup",
+        "STUB_DIR_GID": "1000",
+    }
+
+
+def _run_installer_function(
+    env: dict[str, str], command: str, *functions: str
+) -> subprocess.CompletedProcess[str]:
+    """Drive the named installer functions in the sandbox PATH."""
+    script = "\n".join(
+        [
+            "log() { printf '[install-disk-cleanup] %s\\n' \"$*\"; }",
+            "log_stderr() { printf '[install-disk-cleanup] %s\\n' \"$*\" >&2; }",
+            # The installer builds this list at the top level; the
+            # extracted functions read it.
+            'RUNNER_HOME_LIST=("${RUNNER_HOMES:-}")',
+            _installer_function_source(
+                "target_home",
+                "quote_for_shell",
+                "dir_owner",
+                "dir_group",
+                "runner_service_user",
+                "runner_owner_and_group",
+                "as_user",
+                "verify_runner_writable",
+                *functions,
+            ),
+            command,
+        ]
+    )
+    return subprocess.run(
+        # The bash is resolved from the HOST's PATH: the sandbox PATH is
+        # the point of the test, and it holds no shell.
+        [shutil.which("bash") or "/bin/bash", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class TestInstallerUserSwitch:
+    """The installer has to be able to become the runner user.
+
+    The verification that makes the install trustworthy — "the runner
+    user can write into its own work tree" — can only be run as the
+    runner user. The switch used to be sudo and nothing else, so a root
+    host without sudo could not verify anything and the install aborted
+    on a host that could switch users perfectly well with setpriv,
+    runuser or su.
+    """
+
+    def test_a_root_host_without_sudo_can_still_switch_users(self, tmp_path: Path) -> None:
+        env = _switch_sandbox(tmp_path, helpers=("setpriv",))
+
+        result = _run_installer_function(env, 'as_user runneruser sh -c "echo SWITCHED"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "SWITCHED" in result.stdout, (
+            f"the command has to run as the target user, got {result.stdout!r}"
+        )
+
+    def test_the_switch_helpers_are_tried_in_order(self, tmp_path: Path) -> None:
+        """setpriv, then runuser, then su, and sudo last.
+
+        sudo comes last because it is the one that can ask for a
+        password; the other three cannot, and a root host does not need
+        one.
+        """
+        env = _switch_sandbox(tmp_path, helpers=("setpriv", "runuser", "su", "sudo"))
+
+        result = _run_installer_function(env, 'as_user runneruser sh -c "true"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        calls = Path(env["STUB_CALLS"]).read_text().splitlines()
+        assert calls[0].startswith("setpriv"), f"setpriv is the first helper, got {calls}"
+
+    def test_a_helper_that_cannot_switch_falls_through_to_the_next_one(
+        self, tmp_path: Path
+    ) -> None:
+        env = _switch_sandbox(tmp_path, helpers=("setpriv", "runuser"))
+        # The first helper cannot change the uid at all.
+        (Path(env["PATH"]) / "setpriv").write_text(SETPRIV_STUB_THAT_CANNOT_SWITCH)
+        (Path(env["PATH"]) / "setpriv").chmod(0o755)
+
+        result = _run_installer_function(env, 'as_user runneruser sh -c "echo SWITCHED"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "SWITCHED" in result.stdout
+        calls = Path(env["STUB_CALLS"]).read_text().splitlines()
+        assert any(call.startswith("runuser") for call in calls), (
+            f"the next helper has to be tried, got {calls}"
+        )
+
+    def test_the_command_gets_the_target_identity(self, tmp_path: Path) -> None:
+        """The environment is the target's, not the invoking user's.
+
+        setpriv keeps the WHOLE invoking environment (HOME=/root
+        included), so a command that runs as the runner user and reads
+        its home would act on root's files.
+        """
+        target_home = (tmp_path / "home" / "runneruser").resolve()
+        target_home.mkdir(parents=True)
+        env = _switch_sandbox(tmp_path, helpers=("setpriv",), home=str(target_home))
+        env.update(
+            {
+                "HOME": "/root",
+                "USER": "root",
+                "LOGNAME": "root",
+                "XDG_CONFIG_HOME": "/root/.config",
+            }
+        )
+        probe = tmp_path / "identity.sh"
+        probe.write_text(
+            'printf "%s|%s|%s|%s|%s\\n" "$HOME" "$USER" "$LOGNAME" "${XDG_CONFIG_HOME-UNSET}" "$PWD"\n'
+        )
+
+        result = _run_installer_function(env, f'as_user runneruser sh "{probe}"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (
+            result.stdout.strip() == f"{target_home}|runneruser|runneruser|UNSET|{target_home}"
+        ), f"the command has to run with the target identity and cwd, got {result.stdout!r}"
+
+    def test_a_failed_command_is_not_reported_as_a_failed_switch(self, tmp_path: Path) -> None:
+        """The two failures are different and the caller has to tell them apart.
+
+        The command ran and failed; the switch worked. Reporting a failed
+        switch for a failed command sends the operator looking at the
+        wrong thing.
+        """
+        env = _switch_sandbox(tmp_path, helpers=("setpriv",))
+
+        result = _run_installer_function(env, "as_user runneruser sh -c 'exit 42'")
+
+        assert result.returncode == 42, (
+            f"the status of the command has to survive the switch, got {result.returncode}"
+        )
+
+    def test_a_host_with_no_way_to_switch_users_fails_closed(self, tmp_path: Path) -> None:
+        env = _switch_sandbox(tmp_path, helpers=())
+
+        result = _run_installer_function(env, 'as_user runneruser sh -c "echo SWITCHED"')
+
+        assert result.returncode == 2, (
+            f"a host that cannot switch users has to say so, got {result.returncode}"
+        )
+        assert "ERROR" in result.stderr, result.stderr
+        assert "ERROR" not in result.stdout, result.stdout
+        assert result.stdout == "", f"diagnostics must stay off stdout, got {result.stdout!r}"
+
+    def test_the_write_check_does_not_need_sudo(self, tmp_path: Path) -> None:
+        """The verification the install fails on must not depend on sudo.
+
+        This is the check that makes the install trustworthy: the runner
+        user has to be able to write into its own work tree. It is also
+        the check that aborts the install, so a host whose switch needs
+        sudo alone aborts on a perfectly healthy runner.
+        """
+        runner_home = tmp_path / "runner"
+        runner_home.mkdir()
+        env = _switch_sandbox(tmp_path, helpers=("setpriv",))
+        env.update(
+            {
+                "RUNNER_HOMES": str(runner_home),
+                "UNIT_DIR": str(tmp_path / "units"),
+            }
+        )
+
+        result = _run_installer_function(env, "verify_runner_writable")
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "verified" in result.stdout, result.stdout
+
+    def test_runuser_execution_path(self, tmp_path: Path) -> None:
+        env = _switch_sandbox(tmp_path, helpers=("runuser",))
+
+        result = _run_installer_function(env, 'as_user runneruser sh -c "echo VIA_RUNUSER"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == "VIA_RUNUSER"
+        calls = Path(env["STUB_CALLS"]).read_text().splitlines()
+        assert calls[0].startswith("runuser -u runneruser -- ")
+
+    def test_su_execution_path(self, tmp_path: Path) -> None:
+        env = _switch_sandbox(tmp_path, helpers=("su",))
+
+        result = _run_installer_function(env, 'as_user runneruser sh -c "echo VIA_SU"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == "VIA_SU"
+        calls = Path(env["STUB_CALLS"]).read_text().splitlines()
+        assert calls[0].startswith("su -s /bin/sh -c ")
+
+    def test_quote_for_shell_and_su_roundtrip_single_quotes(self, tmp_path: Path) -> None:
+        env = _switch_sandbox(tmp_path, helpers=("su",))
+
+        quoted = _run_installer_function(env, 'quote_for_shell "it\'s a test"')
+        assert quoted.returncode == 0, quoted.stdout + quoted.stderr
+        assert quoted.stdout == "'it'\\''s a test'", quoted.stdout
+
+        su_result = _run_installer_function(
+            env,
+            'as_user runneruser sh -c \'printf "%s" "$1"\' _ "it\'s a test"',
+        )
+        assert su_result.returncode == 0, su_result.stdout + su_result.stderr
+        assert su_result.stdout == "it's a test", su_result.stdout
+
+    def test_sudo_execution_path_when_root_uses_non_interactive(self, tmp_path: Path) -> None:
+        env = _switch_sandbox(tmp_path, helpers=("sudo",), root=True)
+
+        result = _run_installer_function(env, 'as_user runneruser sh -c "echo VIA_SUDO"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == "VIA_SUDO"
+        calls = Path(env["STUB_CALLS"]).read_text().splitlines()
+        assert calls[0].startswith("sudo -n -u runneruser -- "), calls
+
+    def test_full_fallback_chain_setpriv_runuser_su_sudo(self, tmp_path: Path) -> None:
+        env = _switch_sandbox(tmp_path, helpers=("setpriv", "runuser", "su", "sudo"))
+        bin_dir = Path(env["PATH"])
+        for name, stub in (
+            ("setpriv", SETPRIV_STUB_THAT_CANNOT_SWITCH),
+            ("runuser", RUNUSER_STUB_THAT_CANNOT_SWITCH),
+            ("su", SU_STUB_THAT_CANNOT_SWITCH),
+        ):
+            path = bin_dir / name
+            path.write_text(stub)
+            path.chmod(0o755)
+
+        result = _run_installer_function(env, 'as_user runneruser sh -c "echo FALLBACK_OK"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == "FALLBACK_OK"
+        calls = Path(env["STUB_CALLS"]).read_text().splitlines()
+        invoked_helpers = []
+        for line in calls:
+            if line.startswith("switched:"):
+                continue
+            helper = line.split()[0]
+            if not invoked_helpers or invoked_helpers[-1] != helper:
+                invoked_helpers.append(helper)
+        assert invoked_helpers == ["setpriv", "runuser", "su", "sudo"], calls
+        assert any(line.startswith("sudo -n -u runneruser -- ") for line in calls), calls
+        assert result.stderr.count("WARN:") == 3, result.stderr
+        assert "WARN:" not in result.stdout, result.stdout
+
+    def test_non_root_uses_sudo_n_and_skips_root_helpers(self, tmp_path: Path) -> None:
+        env = _switch_sandbox(
+            tmp_path,
+            helpers=("setpriv", "runuser", "su", "sudo"),
+            root=False,
+        )
+
+        result = _run_installer_function(env, 'as_user runneruser sh -c "echo NON_ROOT_OK"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == "NON_ROOT_OK"
+        calls = Path(env["STUB_CALLS"]).read_text().splitlines()
+        assert all(not c.startswith(("setpriv", "runuser", "su ")) for c in calls), calls
+        assert calls[0].startswith("sudo -n -u runneruser -- "), calls
+
+    def test_unknown_target_user_runs_in_root_dir_with_home_unset(self, tmp_path: Path) -> None:
+        env = _switch_sandbox(tmp_path, helpers=("runuser",))
+        probe = tmp_path / "unknown.sh"
+        probe.write_text('printf "%s|%s|%s|%s\\n" "${HOME-UNSET}" "$USER" "$LOGNAME" "$PWD"\n')
+
+        result = _run_installer_function(env, f'as_user ghostuser sh "{probe}"')
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == "UNSET|ghostuser|ghostuser|/", result.stdout
+
+    def test_setpriv_is_skipped_when_id_g_is_empty_or_non_numeric(self, tmp_path: Path) -> None:
+        for label, bad_gid in (("empty", ""), ("non-numeric", "not-a-gid")):
+            case_dir = tmp_path / label
+            case_dir.mkdir()
+            env_fallback = _switch_sandbox(case_dir / "fb", helpers=("setpriv", "runuser"))
+            env_fallback["STUB_ID_GID"] = bad_gid
+            fb_result = _run_installer_function(
+                env_fallback, 'as_user runneruser sh -c "echo FALLBACK"'
+            )
+            assert fb_result.returncode == 0, fb_result.stdout + fb_result.stderr
+            assert fb_result.stdout.strip() == "FALLBACK"
+            assert "WARN:" in fb_result.stderr and "setpriv" in fb_result.stderr
+            assert "WARN:" not in fb_result.stdout
+            fb_calls = Path(env_fallback["STUB_CALLS"]).read_text().splitlines()
+            assert not any(c.startswith("setpriv") for c in fb_calls), fb_calls
+            assert any(c.startswith("runuser -u runneruser -- ") for c in fb_calls), fb_calls
+
+            env_only = _switch_sandbox(case_dir / "only", helpers=("setpriv",))
+            env_only["STUB_ID_GID"] = bad_gid
+            only_result = _run_installer_function(env_only, 'as_user runneruser sh -c "echo NEVER"')
+            assert only_result.returncode == 2, only_result.stdout + only_result.stderr
+            assert not Path(env_only["STUB_CALLS"]).exists(), (
+                "setpriv must never be invoked without a resolved numeric gid"
+            )
+            assert "ERROR:" in only_result.stderr
+            assert only_result.stdout == ""
+
+        fail_env = _switch_sandbox(tmp_path / "exit-nonzero", helpers=("setpriv",))
+        id_path = Path(fail_env["PATH"]) / "id"
+        updated_id = ID_STUB.replace(
+            "printf '%s\\n' \"$STUB_ID_GID\"",
+            'printf "1000\\n"; exit 1',
+        )
+        assert updated_id != ID_STUB
+        id_path.write_text(updated_id)
+        id_path.chmod(0o755)
+        fail_result = _run_installer_function(fail_env, 'as_user runneruser sh -c "echo NEVER"')
+        assert fail_result.returncode == 2, fail_result.stdout + fail_result.stderr
+        assert not Path(fail_env["STUB_CALLS"]).exists(), (
+            "setpriv must never be invoked when id -g exits non-zero"
+        )
+        assert "WARN:" in fail_result.stderr and "setpriv" in fail_result.stderr
+        assert fail_result.stdout == ""
+
+    def test_target_home_allows_sssd_user_and_rejects_numeric_uid(self, tmp_path: Path) -> None:
+        sssd_env = _switch_sandbox(
+            tmp_path / "sssd",
+            target="runner@example.com",
+            home="/home/runner@example.com",
+        )
+        sssd_result = _run_installer_function(sssd_env, 'target_home "runner@example.com"')
+        assert sssd_result.returncode == 0, sssd_result.stdout + sssd_result.stderr
+        assert sssd_result.stdout == "/home/runner@example.com"
+
+        uid_env = _switch_sandbox(tmp_path / "uid", target="runneruser", home="/home/runneruser")
+        for candidate in ("1000", "0", "-0"):
+            uid_result = _run_installer_function(uid_env, f'target_home "{candidate}"')
+            assert uid_result.returncode != 0, (
+                f"numeric/dirstack token {candidate!r} must not resolve to a home, "
+                f"got {uid_result.stdout!r}"
+            )
+
+        unknown_sssd = _run_installer_function(uid_env, 'target_home "other@example.com"')
+        assert unknown_sssd.returncode != 0
+
+    def test_verify_runner_writable_reports_switch_failure_distinctly(self, tmp_path: Path) -> None:
+        runner_home = tmp_path / "runner"
+        runner_home.mkdir()
+        env = _switch_sandbox(tmp_path, helpers=())
+        env.update(
+            {
+                "RUNNER_HOMES": str(runner_home),
+                "UNIT_DIR": str(tmp_path / "units"),
+            }
+        )
+
+        result = _run_installer_function(env, "verify_runner_writable")
+
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert "could not switch to runneruser" in result.stdout
+        assert "cannot write" not in result.stdout
+        assert "ERROR:" in result.stderr
+
+    def test_run_install_reports_switch_failure_distinctly(self, tmp_path: Path) -> None:
+        runner_home = tmp_path / "runner"
+        runner_home.mkdir()
+        env = _switch_sandbox(tmp_path, helpers=())
+        env.update(
+            {
+                "RUNNER_HOMES": str(runner_home),
+                "UNIT_DIR": str(tmp_path / "units"),
+                "SANDBOX": "0",
+            }
+        )
+        command = "\n".join(
+            [
+                "sandbox_prepare() { :; }",
+                "install_script() { :; }",
+                "install_units() { :; }",
+                "fix_runner_ownership() { :; }",
+                'ensure_runner_path() { printf "SHOULD_NOT_RUN\\n"; exit 99; }',
+                "run_install",
+            ]
+        )
+
+        result = _run_installer_function(env, command, "run_install")
+
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "could not switch to the runner user to verify write permissions" in result.stdout
+        assert "cannot write its work directory" not in result.stdout
+        assert "SHOULD_NOT_RUN" not in result.stdout
+        assert "ERROR:" in result.stderr
