@@ -103,7 +103,7 @@ User runs `gh-runners start --target-dir ./runners/mac-1`  (no --service)
         The runner runs until the user hits Ctrl-C.
 ```
 
-### Stop / status / remove
+### Stop / status / labels / remove
 
 ```
 User runs `gh-runners stop --target-dir ./runners/mac-1`
@@ -198,9 +198,10 @@ constraint deliberately.
   truncate it).
 - Registration tokens are short-lived (1 hour) and single-use.
 - The `.env` file is gitignored — only `.env.example` is committed.
-- Service-mode runners persist as `launchd` jobs (macOS) or
-  `systemd` units (Linux) under the current user — the install
-  command does not require root on macOS.
+- Service-mode runners persist as `launchd` jobs (macOS, installed under the
+  current non-root user) or `systemd` units (Linux, where `svc.sh install
+  <user>` runs as root to write the unit and drops to a verified non-root
+  service user).
 
 ## References
 

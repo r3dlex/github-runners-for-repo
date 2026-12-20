@@ -74,7 +74,7 @@ uv run gh-runners --help
 uv run gh-runners provision
 uv run gh-runners install
 uv run gh-runners configure --name <NAME>
-uv run gh-runners start --service
+uv run gh-runners start --service [--service-user <USER>]
 uv run gh-runners stop
 uv run gh-runners status
 uv run gh-runners remove --name <NAME>

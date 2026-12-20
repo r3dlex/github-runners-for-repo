@@ -596,19 +596,59 @@ class TestNonRootGuard:
         assert mock_run.call_args_list[0][0][0][-1] == "runner"
 
     @patch("github_runners_for_repo.runner_manager.subprocess.run")
-    def test_start_service_non_root_forwards_service_user(
+    def test_start_service_non_root_forwards_validated_service_user(
         self, mock_run, monkeypatch, config, installed_runner
     ):
+        fake_pwd = MagicMock()
+        fake_pwd.getpwnam.return_value = MagicMock(pw_uid=1001, pw_name="runner")
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", fake_pwd)
         monkeypatch.setattr(
             "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1000, raising=False
         )
         monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
-        start(config, installed_runner, as_service=True, service_user="runner")
+        start(config, installed_runner, as_service=True, service_user=" runner ")
         assert mock_run.call_args_list[0][0][0] == [
             str(installed_runner / "svc.sh"),
             "install",
             "runner",
         ]
+
+    @patch(
+        "github_runners_for_repo.runner_manager.detect_platform", return_value=("Linux", "x86_64")
+    )
+    def test_start_service_explicit_blank_service_user_does_not_fallback(
+        self, _mock_plat, monkeypatch, config, installed_runner
+    ):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 0, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        monkeypatch.setenv("SUDO_USER", "andre")
+        with pytest.raises(RunnerError, match="must not be empty"):
+            start(config, installed_runner, as_service=True, service_user="")
+        with pytest.raises(RunnerError, match="must not be empty"):
+            start(config, installed_runner, as_service=True, service_user="   ")
+
+    def test_start_foreground_rejects_service_user(self, monkeypatch, config, installed_runner):
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1000, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        with pytest.raises(RunnerError, match="only be used with --service"):
+            start(config, installed_runner, as_service=False, service_user="runner")
+
+    def test_start_service_non_root_rejects_root_service_user(
+        self, monkeypatch, config, installed_runner
+    ):
+        fake_pwd = MagicMock()
+        fake_pwd.getpwnam.return_value = MagicMock(pw_uid=0, pw_name="root")
+        monkeypatch.setattr("github_runners_for_repo.runner_manager._pwd", fake_pwd)
+        monkeypatch.setattr(
+            "github_runners_for_repo.runner_manager.os.geteuid", lambda: 1000, raising=False
+        )
+        monkeypatch.delenv("RUNNER_ALLOW_RUNASROOT", raising=False)
+        with pytest.raises(RunnerError, match="uid=0"):
+            start(config, installed_runner, as_service=True, service_user="root")
 
 
 class TestLabels:

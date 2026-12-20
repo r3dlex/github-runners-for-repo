@@ -174,9 +174,29 @@ def _assert_not_root(action: str) -> None:
         )
 
 
+def _validate_non_root_service_user(candidate: str) -> str:
+    """Validate that a service username is non-empty and resolves to a non-root UID."""
+    name = candidate.strip()
+    if not name:
+        raise RunnerError("Service user must not be empty or whitespace-only.")
+    if _pwd is not None:
+        try:
+            pw_entry = _pwd.getpwnam(name)
+        except KeyError as exc:
+            raise RunnerError(f"Service user '{name}' does not exist.") from exc
+        if pw_entry.pw_uid == 0:
+            raise RunnerError(f"Refusing to install runner service for root user '{name}' (uid=0).")
+    elif name == "root":
+        raise RunnerError("Refusing to install runner service for root user 'root'.")
+    return name
+
+
 def _resolve_linux_service_user(target_dir: Path, service_user: str | None) -> str:
     """Resolve and validate a non-root user for Linux ``svc.sh install``."""
-    candidate = service_user or os.environ.get("SUDO_USER", "").strip()
+    if service_user is not None:
+        return _validate_non_root_service_user(service_user)
+
+    candidate = os.environ.get("SUDO_USER", "").strip()
     if not candidate and _pwd is not None:
         owner_uid = target_dir.stat().st_uid
         if owner_uid != 0:
@@ -190,18 +210,7 @@ def _resolve_linux_service_user(target_dir: Path, service_user: str | None) -> s
             "pass --service-user <user>, invoke via sudo as a non-root user, or chown "
             f"{target_dir} to the non-root runner user."
         )
-    if _pwd is not None:
-        try:
-            pw_entry = _pwd.getpwnam(candidate)
-        except KeyError as exc:
-            raise RunnerError(f"Service user '{candidate}' does not exist.") from exc
-        if pw_entry.pw_uid == 0:
-            raise RunnerError(
-                f"Refusing to install Linux runner service for root user '{candidate}' (uid=0)."
-            )
-    elif candidate == "root":
-        raise RunnerError("Refusing to install Linux runner service for root user 'root'.")
-    return candidate
+    return _validate_non_root_service_user(candidate)
 
 
 def _require_config_sh(target_dir: Path) -> Path:
@@ -288,6 +297,8 @@ def start(
     """
     del config  # scope is captured at configure time
     _assert_no_run_as_root_env("start")
+    if service_user is not None and not as_service:
+        raise RunnerError("--service-user can only be used with --service.")
     target_dir = target_dir.expanduser().resolve()
     config_sh = _require_config_sh(target_dir)
     _ = config_sh
@@ -303,9 +314,11 @@ def start(
             install_cmd = [str(svc), "install", resolved_user]
         else:
             _assert_not_root("start")
-            install_cmd = (
-                [str(svc), "install", service_user] if service_user else [str(svc), "install"]
-            )
+            if service_user is not None:
+                validated_user = _validate_non_root_service_user(service_user)
+                install_cmd = [str(svc), "install", validated_user]
+            else:
+                install_cmd = [str(svc), "install"]
         print(f"Installing runner service from {target_dir}...")
         subprocess.run(install_cmd, cwd=target_dir, check=True)  # noqa: S603
         subprocess.run([str(svc), "start"], cwd=target_dir, check=True)  # noqa: S603
