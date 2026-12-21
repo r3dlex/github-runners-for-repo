@@ -1,0 +1,70 @@
+# Non-root GitHub Actions runner image for the container fleet (x64).
+#
+# The non-root part is the whole point of this file: the previous image ran
+# the runner as root (RUNNER_ALLOW_RUNASROOT=1) and the main CI suite
+# failed on it (42 failures on the root image vs 0 on this one), while the
+# heartbeat's isolation probe (tools/check_runner_isolation.py) went red
+# across the tier. Never re-add RUNNER_ALLOW_RUNASROOT or drop the USER
+# directive; the fleet depends on it.
+FROM ubuntu:24.04
+
+ARG RUNNER_VERSION=2.338.2
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git gnupg jq lsb-release software-properties-common \
+    unzip zip xz-utils tar bzip2 \
+    build-essential pkg-config sudo procps psmisc rsync openssh-client \
+    file less vim tree iproute2 netcat-openbsd dnsutils time bc gettext \
+    python3 python3-venv python3-dev python3-pip pipx \
+    libicu-dev libssl-dev libkrb5-3 zlib1g \
+    libffi-dev libsqlite3-dev libyaml-dev libxml2-dev libxslt1-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Node.js 22 + npm (matches the repo's NODE_MAJOR default)
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# GitHub CLI
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+      -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gh \
+    && rm -rf /var/lib/apt/lists/*
+
+# uv
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+
+# Dedicated non-root runner account (uid 1001 matches upstream tarball and mac-mini/gcp-control)
+RUN useradd --create-home --uid 1001 --shell /bin/bash runner
+
+# Official actions/runner
+RUN mkdir -p /opt/runner-template \
+    && curl -fsSL -o /tmp/runner.tar.gz \
+       "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
+    && tar -xzf /tmp/runner.tar.gz -C /opt/runner-template \
+    && rm /tmp/runner.tar.gz \
+    && cd /opt/runner-template && ./bin/installdependencies.sh \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /home/runner/actions-runner /home/runner/.local/bin /home/runner/.npm/bin \
+    && cp -a /opt/runner-template/. /home/runner/actions-runner/ \
+    && rm -rf /opt/runner-template \
+    && chown -R runner:runner /home/runner
+
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh
+
+USER runner
+ENV HOME=/home/runner \
+    NPM_CONFIG_PREFIX=/home/runner/.npm \
+    PATH=/home/runner/.local/bin:/home/runner/.npm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+WORKDIR /home/runner/actions-runner
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
