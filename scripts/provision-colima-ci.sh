@@ -29,7 +29,11 @@
 #   RUNNER_NAME_PREFIX     container and runner name prefix              (r3dlex-linux-x64-)
 #   RUNNER_START_INDEX     first suffix; number CONTINUES the org's     (required)
 #                          existing runners so names stay unique
-#   RUNNER_LABELS          custom labels at registration                (r3dlex-org,ubuntu-latest)
+#   RUNNER_LABELS          custom labels at registration                (ubuntu-latest)
+#                          NOTE: leave r3dlex-org OFF until André says
+#                          otherwise — superman's merge-ready gates route
+#                          on that label, and container nodes are kept out
+#                          of the approved set on purpose (12-22 decision).
 #   RUNNER_TOKEN           org registration token (required only when
 #                          a container does not exist yet)
 #   CONTAINER_MEMORY / _SWAP per-container caps                        (6g / 8g)
@@ -46,7 +50,7 @@ COLIMA_DISK="${COLIMA_DISK:-100}"
 RUNNER_COUNT="${RUNNER_COUNT:-4}"
 RUNNER_NAME_PREFIX="${RUNNER_NAME_PREFIX:-r3dlex-linux-x64-}"
 RUNNER_START_INDEX="${RUNNER_START_INDEX:?RUNNER_START_INDEX is required — the org-wide runner number of this host}"
-RUNNER_LABELS="${RUNNER_LABELS:-r3dlex-org,ubuntu-latest}"
+RUNNER_LABELS="${RUNNER_LABELS:-ubuntu-latest}"
 RUNNER_TOKEN="${RUNNER_TOKEN:-}"
 CONTAINER_MEMORY="${CONTAINER_MEMORY:-6g}"
 CONTAINER_MEMORY_SWAP="${CONTAINER_MEMORY_SWAP:-8g}"
