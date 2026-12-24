@@ -3,7 +3,7 @@
 
 GitHub's scheduler picks at random among the runners that match a job's
 `runs-on` labels; there is no "prefer self-hosted" switch. The CI therefore
-runs three lanes (see AGENTS.md, issue #47):
+runs three lanes (see AGENTS.md, "Hybrid lanes"; ARCH-006; issue #47):
 
 - the PRIMARY on `[self-hosted, Linux]` — the whole Linux fleet, preferred;
 - a tiny hosted PROBE (this script) that starts in parallel with the
@@ -25,20 +25,29 @@ did the fleet serve it?
 - watched work step concluded `success`   -> the fleet PROVED the leg:
   the canonical skips its work and the fleet's result is the check.
 - watched step failed, was skipped or the
-  leg finished without it                 -> failure fallback: an earlier
+  leg finished without it                  -> failure fallback: an earlier
   step died on the fleet (setup, infra, a real failure), so the work
   reruns hosted. Sequential bash steps mean every earlier failure shows
   up as the watched step being skipped or never running.
-- leg never appeared, watcher budget
-  (`--watch`) exhausted, API unreachable
-  all window, run identity missing        -> hosted takes over (fail open).
+- the leg was still unseen, or the API
+  unreachable, when `--grace` ran out      -> hosted takes over: nothing
+  showed the fleet serving the leg in time.
+- a STARTED leg outlived the watcher
+  budget (`--watch`), or the run identity
+  is missing                              -> hosted takes over.
 
-The decision polarity is the safety pin. The canonical's work steps run
+Every unknown converges on a hosted takeover: the probe fails CLOSED. The
+decision polarity is the safety pin. The canonical's work steps run
 UNLESS the probe output is exactly `false` (`needs.*.outputs.overflow_* !=
 'false'`), so a missing, stale or garbage probe output can only ever cost
 a hosted rerun of the work — never a vacuous green check over a suite
 that did not run. Only an observed `success` on the watched step produces
 `false`, and only then may the canonical skip.
+
+A takeover is not a cancellation: GitHub offers no per-job cancel here, so
+the queued primary still runs when a runner frees and the fleet executes
+the leg again. Overflow therefore adds fleet load, and it never hides a
+failure — the probe answers only "did the fleet serve the leg in time".
 
 The probe itself always exits 0 and writes one decision per leg to
 $GITHUB_OUTPUT as `overflow_<KEY>=true|false`. A probe job must not fail:
@@ -66,6 +75,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from typing import NamedTuple
 
 API_ROOT = "https://api.github.com"
@@ -81,6 +91,9 @@ DEFAULT_WATCH_SECONDS = 1800
 DEFAULT_POLL_SECONDS = 10
 PER_PAGE = 100
 MAX_PAGES = 5
+# One socket read must not be allowed to eat the whole budget: a hung
+# connection is an outage, and the poll loop below owns the waiting.
+HTTP_TIMEOUT_SECONDS = 15
 # How often one poll cycle retries a failed API call, and how long it backs
 # off between attempts. Poll cycles repeat until a deadline is hit, so a
 # short outage rides out several of them.
@@ -102,6 +115,10 @@ class Leg(NamedTuple):
 
     key: str
     name: str
+
+
+class JobsApiUnreachable(RuntimeError):
+    """The jobs API could not be read for a whole poll cycle."""
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -150,7 +167,14 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default=DEFAULT_POLL_SECONDS,
         help="seconds between polls (default %(default)s)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    keys = [leg.key for leg in args.leg]
+    repeated = sorted({key for key in keys if keys.count(key) > 1})
+    if repeated:
+        # Decisions are keyed by KEY, so a repeat would silently fold two
+        # legs into one answer.
+        parser.error(f"--leg KEY must be unique; repeated: {', '.join(repeated)}")
+    return args
 
 
 def _parse_leg(raw: str) -> Leg:
@@ -185,7 +209,7 @@ def _fetch_run_jobs(repo: str, run_id: str, token: str) -> list[dict]:
                 "X-GitHub-Api-Version": API_VERSION,
             },
         )
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             payload = json.load(response)
         jobs.extend(payload.get("jobs", []))
         total = int(payload.get("total_count", len(jobs)))
@@ -195,6 +219,11 @@ def _fetch_run_jobs(repo: str, run_id: str, token: str) -> list[dict]:
 
 
 def _fetch_run_jobs_with_retries(repo: str, run_id: str, token: str) -> list[dict]:
+    """Read the run's jobs, riding out a blip; raise JobsApiUnreachable otherwise.
+
+    An unreachable API is reported, not returned as "no jobs": the two mean
+    different things to a leg the fleet has already started.
+    """
     last_error: BaseException | None = None
     for attempt in range(RETRIES_PER_POLL):
         try:
@@ -204,7 +233,7 @@ def _fetch_run_jobs_with_retries(repo: str, run_id: str, token: str) -> list[dic
             if attempt < RETRIES_PER_POLL - 1:
                 time.sleep(RETRY_BACKOFF_SECONDS)
     print(f"::warning::jobs API unreachable after {RETRIES_PER_POLL} attempts: {last_error}")
-    return []
+    raise JobsApiUnreachable(str(last_error))
 
 
 def _find_leg(jobs: list[dict], display_name: str) -> dict | None:
@@ -250,14 +279,16 @@ def _decide_leg(
 ) -> str | None:
     """Return _SERVED, _TAKEOVER or None (= keep watching) for one leg.
 
-    `takeover_at` only applies to legs observed QUEUED: a leg that the
-    fleet STARTED within the grace period is watched to completion rather
-    than overtaken at the grace deadline.
+    `takeover_at` is the grace deadline and applies to every leg the fleet
+    has not been seen STARTING: one observed QUEUED, and one the API has
+    not shown at all (`job is None`). A leg the fleet started within the
+    grace period is watched to completion instead, up to `watch_until`.
     """
     if job is None:
-        # A leg the API does not mention could still appear (payload lag at
-        # run start); it gets the full budget before the fail-open takeover.
-        return _TAKEOVER if now >= watch_until else None
+        # Nothing showed this leg: a run the API never listed, or a fetch
+        # that stayed silent past the grace. Either way the fleet was not
+        # seen serving it in time, so the answer is the same as "queued".
+        return _TAKEOVER if now >= takeover_at else None
     if str(job.get("status", "queued")) == "queued":
         return _TAKEOVER if now >= takeover_at else None
     conclusion = _watched_step_conclusion(job, step_name)
@@ -276,7 +307,7 @@ def run_probe(
     fetch=None,
     clock=time.monotonic,
     sleep=time.sleep,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Poll the run until every leg can be decided; never raises, never fails.
 
@@ -299,27 +330,33 @@ def run_probe(
     ]
     if missing:
         # Without the run identity the question cannot even be asked; a
-        # hosted takeover is the fail-open answer, as for a dead API.
+        # hosted takeover is the fail-closed answer, as for a dead API.
         print(f"::warning::{', '.join(missing)} missing — hosted takes over for every leg")
         return {leg.key: "true" for leg in legs}
 
     decisions: dict[str, str | None] = {leg.key: None for leg in legs}
+    # The last job the API reported for each leg. During an outage a leg the
+    # fleet was seen running is judged on that snapshot — still running,
+    # still within its watch budget — rather than taken over at the grace
+    # deadline as if it had never started.
+    last_seen: dict[str, dict] = {}
     start = clock()
     takeover_at = start + args.grace
     watch_until = start + args.grace + args.watch
     while True:
         now = clock()
         try:
-            jobs = fetch(repo, run_id, token)
+            jobs: list[dict] | None = fetch(repo, run_id, token)
         except Exception as error:  # the probe never fails; treat as outage
             print(f"::warning::jobs fetch raised, treating as an API outage: {error}")
-            jobs = []
+            jobs = None
         for leg in legs:
             if decisions[leg.key] is not None:
                 continue
-            decision = _decide_leg(
-                _find_leg(jobs, leg.name), args.step, takeover_at, watch_until, now
-            )
+            job = _find_leg(jobs, leg.name) if jobs is not None else last_seen.get(leg.key)
+            if jobs is not None and job is not None:
+                last_seen[leg.key] = job
+            decision = _decide_leg(job, args.step, takeover_at, watch_until, now)
             if decision is None:
                 continue
             decisions[leg.key] = "false" if decision == _SERVED else "true"

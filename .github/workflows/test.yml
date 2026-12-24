@@ -12,10 +12,10 @@ jobs:
     runs-on: [self-hosted, Linux]
     timeout-minutes: 30
     # This is the preferred lane and it matches EVERY self-hosted Linux
-    # runner in the fleet — the four X64 runners, the four
-    # ARM64-standard runners and the two arm64 minis — so all ten drain the
-    # queue in parallel. (`[self-hosted, ubuntu-latest]` — carried by the
-    # X64 and ARM64-standard runners — would exclude the minis deliberately;
+    # runner in the fleet — X64, ARM64-standard and the arm64 minis alike —
+    # so the whole Linux fleet drains the queue in parallel.
+    # (`[self-hosted, ubuntu-latest]` — carried by the X64 and
+    # ARM64-standard runners — would exclude the minis deliberately;
     # `[self-hosted, Linux]` never leaves a Linux tier out.)
     #
     # The arm64 minis ship no host Python. That is fine: the steps below
@@ -76,11 +76,11 @@ jobs:
   # counts as successful, and skipping the canonical would be exactly the
   # vacuous green this lane exists to make impossible.
   #
-  # `ubuntu-24.04` is deliberate. Eight fleet runners (the X64 and
-  # ARM64-standard pools) carry `ubuntu-latest`, so anything routed on that
-  # label can bounce back onto self-hosted; no self-hosted runner carries
-  # `ubuntu-24.04`, which keeps this lane — and the canonical below —
-  # hosted-only, with the hosted minutes predictable. `timeout-minutes` covers the primary's own 30m
+  # `ubuntu-24.04` is deliberate. The X64 and ARM64-standard pools carry
+  # `ubuntu-latest`, so anything routed on that label can bounce back onto
+  # self-hosted; no self-hosted runner carries `ubuntu-24.04`, which keeps
+  # this lane — and the canonical below — hosted-only, with the hosted
+  # minutes predictable. `timeout-minutes` covers the primary's own 30m
   # lifetime plus the grace, because the probe watches a served leg to
   # completion.
   _test-overflow-probe:

@@ -5,10 +5,16 @@ overflow PROBE, and the CANONICAL required check — and the safety of the
 whole arrangement rests on a handful of textual invariants (see AGENTS.md,
 "Hybrid lanes", and tools/ci_queue_probe.py):
 
-- the probe watches the primary's LAST work step: only its `success`
-  proves the fleet served the leg, so the canonical's conditions are
-  inverted (`!= 'false'`) — a missing, failed or silent probe can only
-  ever cost a hosted rerun of the work, never a vacuous green check;
+- the probe watches the primary's LAST step — named or not: only its
+  `success` proves the fleet served the leg, so a step after it would be
+  invisible to the probe, and the canonical's conditions are inverted
+  (`!= 'false'`) — a missing, failed or silent probe can only ever cost
+  a hosted rerun of the work, never a vacuous green check;
+- every canonical step after `Route` carries that inverted condition (an
+  ungated step would run hosted even when the fleet served the leg), and
+  the `--leg` keys, the probe's declared `outputs:` and the canonical's
+  consumed outputs are the same set (a typo would resolve empty and
+  silently rerun everything hosted);
 - the canonical `needs` ONLY the probe (never the primary: a queued
   primary must not be able to wedge the required check) and runs
   `if: ${{ !cancelled() }}`, so a dead probe still cannot skip the
@@ -54,10 +60,17 @@ TEST_LEGS = ["3.11", "3.12", "3.13"]
 
 _JOB_KEY = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*):$", re.MULTILINE)
 _JOB_NAME = re.compile(r"^    name: (.+)$", re.MULTILINE)
-_STEP_NAME = re.compile(r"^      - name: (.+)$", re.MULTILINE)
+_STEP_START = re.compile(r"^      -(?: |$)", re.MULTILINE)
 _IF_LINE = re.compile(r"^ {6,8}(?:- )?if: (.+)$", re.MULTILINE)
 _RUNS_ON = re.compile(r"^    runs-on: (.+)$", re.MULTILINE)
 _NEEDS = re.compile(r"^    needs: (.+)$", re.MULTILINE)
+_LEG_KEY = re.compile(r'--leg "([^=]+)=')
+_PROBE_OUTPUT = re.compile(
+    r"^      (overflow_[A-Za-z0-9_-]+): \$\{\{ steps\.queue\.outputs\.\1 \}\}$", re.MULTILINE
+)
+_CANONICAL_OUTPUT = re.compile(
+    r"needs\._[A-Za-z0-9_-]+-overflow-probe\.outputs\.(overflow_[A-Za-z0-9_-]+)"
+)
 
 
 def _workflow_text(filename: str) -> str:
@@ -89,8 +102,17 @@ def _job_blocks(text: str) -> dict[str, str]:
     return blocks
 
 
-def _step_names(block: str) -> list[str]:
-    return [match.group(1) for match in _STEP_NAME.finditer(block)]
+def _step_blocks(block: str) -> list[str]:
+    """Split a job block into its step blocks, named or not.
+
+    Steps start at exactly six spaces with a list dash. A step that has no
+    `name:` (a bare `uses:`/`run:`) is still a step, and the probe's view
+    of the primary ends at its last one.
+    """
+    lines = block.splitlines()
+    starts = [index for index, line in enumerate(lines) if _STEP_START.match(line)]
+    bounds = [*starts[1:], len(lines)]
+    return ["\n".join(lines[start:end]) for start, end in zip(starts, bounds, strict=True)]
 
 
 def _job_name(block: str) -> str:
@@ -144,19 +166,25 @@ def test_probe_is_hosted_only_and_watches_the_primary_last_work_step() -> None:
         assert "timeout-minutes: 35" in probe, f"{filename}: probe watcher budget"
         for permission in ("contents: read", "actions: read"):
             assert permission in probe, f"{filename}: probe permissions lack {permission}"
+        assert "continue-on-error" not in probe, f"{filename}: the probe must never be absorbed"
 
-        last_step = _step_names(primary)[-1]
         step_match = re.search(r'--step "([^"]+)"', probe)
         assert step_match is not None, f"{filename}: probe has no --step"
-        assert step_match.group(1) == last_step, (
-            f"{filename}: probe watches '{step_match.group(1)}', "
-            f"but the primary's last work step is '{last_step}'"
+        steps = _step_blocks(primary)
+        assert steps, f"{filename}: primary has no steps"
+        last_step = steps[-1].splitlines()[0]
+        last_name = re.match(r"^      - name: (.+)$", last_step)
+        assert last_name is not None and last_name.group(1).strip('"') == step_match.group(1), (
+            f"{filename}: the probe watches '{step_match.group(1)}' but the primary's last "
+            f"step is {last_step.strip()!r} — a step after the watched one is invisible "
+            f"to the probe, and a failure in it would never reach the canonical"
         )
 
-        leg_matches = re.findall(r'--leg "([^=]+)=([^"]+)"', probe)
-        assert leg_matches, f"{filename}: probe has no --leg"
+        leg_keys = _LEG_KEY.findall(probe)
+        assert leg_keys, f"{filename}: probe has no --leg"
+        assert len(set(leg_keys)) == len(leg_keys), f"{filename}: repeated --leg key"
         display_name = _job_name(primary)
-        for _key, leg_name in leg_matches:
+        for leg_name in re.findall(r'--leg "[^=]+=([^"]+)"', probe):
             assert leg_name == display_name or leg_name.startswith(f"{display_name} ("), (
                 f"{filename}: leg '{leg_name}' does not match the primary "
                 f"display name '{display_name}'"
@@ -164,7 +192,7 @@ def test_probe_is_hosted_only_and_watches_the_primary_last_work_step() -> None:
 
 
 def test_canonical_needs_only_the_probe_and_runs_unless_cancelled() -> None:
-    for filename in NON_MATRIX_CI:
+    for filename in [*NON_MATRIX_CI, "test.yml"]:
         base = Path(filename).stem
         blocks = _job_blocks(_workflow_text(filename))
         canonical = blocks[base]
@@ -181,12 +209,12 @@ def test_canonical_needs_only_the_probe_and_runs_unless_cancelled() -> None:
             f"probe must never skip the required check"
         )
         _assert_every_condition_is_inverted(filename, canonical)
+        _assert_every_step_after_route_is_gated(filename, canonical)
 
-    canonical = _job_blocks(_workflow_text("test.yml"))["test"]
-    assert _single_runs_on(canonical) == "ubuntu-24.04", "test.yml: canonical must stay hosted"
-    assert _NEEDS.findall(canonical) == ["_test-overflow-probe"], "test.yml: canonical needs"
-    assert "if: ${{ !cancelled() }}" in canonical, "test.yml: canonical must run on !cancelled()"
-    _assert_every_condition_is_inverted("test.yml", canonical)
+    for filename, (_display, canonical_name) in NON_MATRIX_CI.items():
+        assert _job_name(_job_blocks(_workflow_text(filename))[Path(filename).stem]) == (
+            canonical_name
+        ), filename
 
 
 def _assert_every_condition_is_inverted(filename: str, canonical: str) -> None:
@@ -206,6 +234,22 @@ def _assert_every_condition_is_inverted(filename: str, canonical: str) -> None:
         )
 
 
+def _assert_every_step_after_route_is_gated(filename: str, canonical: str) -> None:
+    """Every canonical step after `Route` carries a condition.
+
+    `Route` only echoes the probe's answer. Each later step is the work,
+    and a step added without an `if:` would run hosted even when the fleet
+    served the leg — the duplicate the whole arrangement exists to avoid.
+    """
+    steps = _step_blocks(canonical)
+    assert steps and "- name: Route" in steps[0], f"{filename}: canonical must start with Route"
+    for step in steps[1:]:
+        assert _IF_LINE.search(step), (
+            f"{filename}: ungated canonical step — runs hosted even when the fleet "
+            f"served the leg:\n{step.splitlines()[0].strip()}"
+        )
+
+
 def test_canonical_display_names_keep_the_required_contexts() -> None:
     for filename, (_display, canonical_name) in NON_MATRIX_CI.items():
         block = _job_blocks(_workflow_text(filename))[Path(filename).stem]
@@ -220,13 +264,22 @@ def test_test_matrix_legs_and_required_contexts() -> None:
 
     legs = dict(re.findall(r'--leg "([^=]+)=([^"]+)"', probe))
     assert sorted(legs) == ["311", "312", "313"]
-    for key, version in zip(["311", "312", "313"], TEST_LEGS):
+    for key, version in zip(["311", "312", "313"], TEST_LEGS, strict=True):
         assert legs[key] == f"Test (self-hosted) ({version})", "test.yml leg name"
     # The canonical reports per matrix leg under the required contexts
     # "test (3.11)" etc.; there is no bare "test" check to require.
     assert _job_name(canonical) == "test (${{ matrix.python-version }})"
     for version in TEST_LEGS:
         assert f'python-version: "{version}"' in canonical, version
+    # Each canonical leg is gated on its own probe output, addressed by the
+    # matrix key — which must be exactly the probe's --leg key.
+    matrix_keys = re.findall(r'^            key: "([^"]+)"$', canonical, re.MULTILINE)
+    assert matrix_keys == ["311", "312", "313"], canonical
+    address = "needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)]"
+    conditions = _IF_LINE.findall(canonical)
+    assert conditions and all(condition == f"{address} != 'false'" for condition in conditions), (
+        conditions
+    )
 
 
 def test_probe_job_publishes_the_overflow_outputs() -> None:
@@ -244,20 +297,26 @@ def test_probe_job_publishes_the_overflow_outputs() -> None:
         text = _workflow_text(filename)
         base = Path(filename).stem
         probe = _job_blocks(text)[f"_{base}-overflow-probe"]
-        keys = ["311", "312", "313"] if filename == "test.yml" else [base]
         outputs = re.search(r"^    outputs:\n((?:      .+\n)+)", probe, re.MULTILINE)
         assert outputs is not None, f"{filename}: probe job publishes no outputs"
-        for key in keys:
-            mapping = "      overflow_%s: ${{ steps.queue.outputs.overflow_%s }}" % (
-                key,
-                key,
-            )
-            assert mapping in outputs.group(1), (
-                f"{filename}: job output overflow_{key} is not mapped to the queue step"
-            )
+
+        # Declared == the keys the probe is asked to decide ...
+        declared = [match.group(1) for match in _PROBE_OUTPUT.finditer(outputs.group(1))]
+        assert sorted(declared) == sorted(f"overflow_{key}" for key in _LEG_KEY.findall(probe)), (
+            f"{filename}: probe outputs {declared} do not match its --leg keys"
+        )
         assert re.search(r"^      - name: Queue probe\n        id: queue$", probe, re.MULTILINE), (
             f"{filename}: the queue step has no id: queue"
         )
+
+        # ... and, outside the matrix, == the keys the canonical consumes.
+        if filename in NON_MATRIX_CI:
+            consumed = set(_CANONICAL_OUTPUT.findall(_job_blocks(text)[base]))
+            assert consumed == set(declared), (
+                f"{filename}: canonical reads {sorted(consumed)} but the probe "
+                f"declares {sorted(declared)} — an unmatched key resolves empty and "
+                f"silently reruns the work hosted"
+            )
 
 
 def test_health_heartbeat_stays_self_hosted_only() -> None:

@@ -128,4 +128,5 @@ the payload is the canonical recovery.
 
 - `.archgate/adrs/ARCH-002-main-branch-protection.md`
 - `.archgate/adrs/ARCH-005-stacked-pr-phasing.md`
+- `.archgate/adrs/ARCH-006-hybrid-lane-overflow.md` (the canonical jobs named above stay the required contexts when a lane is served by the fleet or overflowed to hosted)
 - `.github/protection-payload-phase-a.json`

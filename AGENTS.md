@@ -108,7 +108,8 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── check_pr_link.py         # AC-21: pr-issue-link CI script
 │   ├── check_cov_threshold_drift.py  # AC-22: coverage drift guard
 │   ├── check_runner_tiers.py    # Fleet heartbeat tier-starvation check
-│   └── check_runner_isolation.py  # Fleet heartbeat non-root & POSIX chmod probe
+│   ├── check_runner_isolation.py  # Fleet heartbeat non-root & POSIX chmod probe
+│   └── ci_queue_probe.py        # Hybrid lanes: hosted overflow probe (ARCH-006)
 ├── tests/                       # Test suite
 │   ├── test_cli.py
 │   ├── test_config.py
@@ -119,7 +120,9 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── test_check_cov_threshold_drift.py
 │   ├── test_check_runner_tiers.py
 │   ├── test_check_runner_isolation.py
-│   └── test_colima_ci_entrypoint.py  # Sandbox tests for the container fleet entrypoint
+│   ├── test_colima_ci_entrypoint.py  # Sandbox tests for the container fleet entrypoint
+│   ├── test_ci_queue_probe.py   # The overflow probe's decision table
+│   └── test_workflow_overflow.py  # The three-lane contract, as text invariants
 ├── specs/                       # Documentation
 │   ├── architecture.md
 │   └── PIPELINES.md
@@ -633,13 +636,13 @@ a served primary's own 30m lifetime plus the grace), 5 for the health heartbeat
 and the verdict gate. GitHub's default is 360 minutes, and with only two Linux
 runners one hung job can occupy a runner for six hours.
 
-**Hybrid lanes: self-hosted preferred, hosted minutes as timed overflow.**
-The Linux CI workflows each run three lanes (test.yml runs one full leg set
-per matrix entry):
+**Hybrid lanes: self-hosted preferred, hosted minutes as timed overflow**
+(ARCH-006). The Linux CI workflows each run three lanes (test.yml runs one
+full leg set per matrix entry):
 
 - The PRIMARY `_X-self-hosted` on `[self-hosted, Linux]` — every Linux
   runner in the fleet (X64, ARM64-standard, arm64 minis) is eligible, so
-  all ten drain the queue. `continue-on-error: true` keeps a fleet failure
+  the whole Linux fleet drains the queue. `continue-on-error: true` keeps a fleet failure
   from failing the run; nothing may trust the job result the flag produces,
   which is why the probe reads STEP conclusions from the jobs API instead.
 - The PROBE `_X-overflow-probe` on `ubuntu-24.04` — a tiny hosted job
@@ -649,8 +652,9 @@ per matrix entry):
   the run's own jobs API. Per leg: queued past the 60s grace → hosted takes
   over; the primary's LAST work step concluded success → the fleet served the
   leg (`overflow_<key>=false`); that step failed/skipped/missing on a completed
-  leg, the leg never appeared, the 30m watcher budget ran out, or the API
-  stayed unreachable → `overflow_<key>=true`. It always exits 0.
+  leg, the leg still unseen or the API still unreachable when the grace ran
+  out, or a started leg past the 30m watcher budget → `overflow_<key>=true`.
+  It always exits 0.
   Its step (`id: queue`) writes the decisions into `$GITHUB_OUTPUT` and
   the probe JOB must publish each one as a job output
   (`outputs: overflow_<key>: ${{ steps.queue.outputs.overflow_<key> }}`) —
@@ -683,9 +687,23 @@ ship no host Python, but the workflow steps self-provision via uv. A healthy
 fleet picks jobs up in seconds (median 2s, p95 4s measured over 300
 dispatches) — 60 seconds of queue silence is a wedged fleet, not a hiccup, and
 a queue is NOT bounded by `timeout-minutes`, because the clock only starts
-when the job STARTS. A late fleet pickup can duplicate an execution; it can
-never hide a failure — the probe answers only "did the fleet serve the leg in
-time".
+when the job STARTS. A takeover is not a cancellation: GitHub offers no
+per-job cancel, so the queued primary still runs when a runner frees and the
+leg is executed twice — overflow **adds** fleet load. It never hides a
+failure: the probe answers only "did the fleet serve the leg in time".
+
+What the lanes cost, so nobody is surprised by the bill or the queue:
+
+- **Hosted minutes on every push, even when the fleet serves everything.**
+  The probe watches for the primary's full runtime (≈3 min for `test`) and
+  each of the 11 canonical jobs boots a hosted runner just to evaluate
+  `Route`: ≈9 hosted wall-clock minutes, ≈23 billable minutes per push
+  with zero hosted work. Free here (public repository); in a private repo it
+  counts against the included minutes.
+- **Hosted is a hard dependency.** No fleet runner carries `ubuntu-24.04`,
+  so if hosted cannot start, every required check goes red with a healthy
+  fleet. Adopting the pattern in a private repo (#38, #21) must choose that
+  consciously. The trade-offs are recorded in ARCH-006.
 
 GitHub-hosted runners are available again for private repositories in
 this org — the Actions spending limit that once failed every hosted job
@@ -799,8 +817,8 @@ workflow or a hidden flag. The pattern is:
 4. **Update docs.** Reflect the new check in `AGENTS.md` and
    `docs/branch-protection.md`, and reference the new ADR.
 
-The 5 ADRs currently in force are: `ARCH-001-pr-only-and-issue-link`,
+The 6 ADRs currently in force are: `ARCH-001-pr-only-and-issue-link`,
 `ARCH-002-main-branch-protection` (single-maintainer caveat included),
 `ARCH-003-uv-only-toolchain`, `ARCH-004-coverage-floor-95`,
-`ARCH-005-stacked-pr-phasing`. See [`docs/branch-protection.md`](docs/branch-protection.md)
+`ARCH-005-stacked-pr-phasing`, `ARCH-006-hybrid-lane-overflow`. See [`docs/branch-protection.md`](docs/branch-protection.md)
 for the live policy, the rollback snippet, and the audit log.
