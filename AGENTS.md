@@ -100,6 +100,10 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │       ├── provision-host.sh    # Idempotent host toolchain provisioning (Node/npm, pipx, gh)
 │       ├── cleanup-host-disk.sh # Pressure-adaptive disk reclaim routine (timer-driven)
 │       └── install-disk-cleanup.sh  # Installs the routine + its two systemd units
+├── scripts/                     # Container-fleet node provisioning (host-side, not shipped)
+│   ├── colima-ci/Dockerfile     # Fixed NON-ROOT x64 runner image (uid 1001, digest-pinned)
+│   ├── colima-ci/entrypoint.sh  # Bin recovery + unattended registration, then exec run.sh
+│   └── provision-colima-ci.sh   # Colima VM, image build, N capped containers, autostart unit
 ├── tools/
 │   ├── check_pr_link.py         # AC-21: pr-issue-link CI script
 │   ├── check_cov_threshold_drift.py  # AC-22: coverage drift guard

@@ -6,9 +6,15 @@
 # heartbeat's isolation probe (tools/check_runner_isolation.py) went red
 # across the tier. Never re-add RUNNER_ALLOW_RUNASROOT or drop the USER
 # directive; the fleet depends on it.
-FROM ubuntu:24.04
+# Base pinned by digest (the multi-arch index, 2026-12-20) so a rebuild is the
+# same image; bump the digest deliberately together with the runner version.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
 
 ARG RUNNER_VERSION=2.338.2
+# SHA-256 of the tarball below, from the v2.338.2 release notes. Bumping the
+# version without bumping the hash fails the build instead of shipping an
+# unverified runner.
+ARG RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
@@ -48,6 +54,7 @@ RUN useradd --create-home --uid 1001 --shell /bin/bash runner
 RUN mkdir -p /opt/runner-template \
     && curl -fsSL -o /tmp/runner.tar.gz \
        "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
+    && echo "${RUNNER_SHA256}  /tmp/runner.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/runner.tar.gz -C /opt/runner-template \
     && rm /tmp/runner.tar.gz \
     && cd /opt/runner-template && ./bin/installdependencies.sh \

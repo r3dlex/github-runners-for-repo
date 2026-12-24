@@ -6,20 +6,21 @@
 # work, the fixed NON-ROOT runner image (see colima-ci/Dockerfile), and
 # N containers with memory caps and autostart. Idempotent: safe to re-run
 # on a live node — existing containers are only brought up to the desired
-# caps, never recreated.
+# caps, never recreated or restarted (one that is stopped is reported).
 #
 # The non-root contract is load-bearing and must not be weakened:
 #   - the image's USER is the dedicated runner account (uid 1001);
 #   - no RUNNER_ALLOW_RUNASROOT is ever set — the heartbeat's isolation
 #     probe (tools/check_runner_isolation.py) fails any runner whose
 #     environment carries a non-empty value, and the main CI suite fails
-#     on root (the 42-failure root-image incident, see issue #47);
+#     on root (the 42-failure root-image incident, see issue #58);
 #   - memory caps keep one container's mutation storm from OOM-killing
 #     the whole VM (the 2026-12-19 Stryker OOM on the Precision host).
 #
-# Usage (mint a registration token first — one token registers all N):
-#   gh api -X POST /orgs/r3dlex/actions/runners/registration-token --jq .token
-#   RUNNER_TOKEN=<token> RUNNER_START_INDEX=9 ./scripts/provision-colima-ci.sh
+# Usage (mint a registration token first — one token registers all N; the
+# command substitution keeps it out of the shell history and the process list):
+#   RUNNER_TOKEN="$(gh api -X POST /orgs/r3dlex/actions/runners/registration-token --jq .token)" \
+#   RUNNER_START_INDEX=9 ./scripts/provision-colima-ci.sh
 #
 # Knobs (environment):
 #   GITHUB_ORG             org slug the runners register into        (default r3dlex)
@@ -66,41 +67,56 @@ command -v colima >/dev/null 2>&1 || die "colima is not installed (https://githu
 command -v docker >/dev/null 2>&1 || die "docker CLI is not installed"
 command -v systemctl >/dev/null 2>&1 || die "systemd is required for the autostart unit"
 
-COLLIMA_DIR="$HOME/.colima/default"
-COLLIMA_YAML="$COLLIMA_DIR/colima.yaml"
+COLIMA_DIR="$HOME/.colima/default"
+COLIMA_YAML="$COLIMA_DIR/colima.yaml"
 
 # --- 1. VM profile -----------------------------------------------------------
 # Write a minimal config; colima merges it with its defaults. These keys
 # take effect at creation time (disk/arch/runtime) or on restart
 # (cpu/memory/mountType). virtiofs matters: sshfs is the classic small-file
 # I/O bottleneck for git/node/deno workloads.
-mkdir -p "$COLLIMA_DIR"
-if [[ ! -f "$COLLIMA_YAML" ]]; then
-  cat > "$COLLIMA_YAML" <<EOF
+mkdir -p "$COLIMA_DIR"
+if [[ ! -f "$COLIMA_YAML" ]]; then
+  cat > "$COLIMA_YAML" <<EOF
 cpu: $COLIMA_CPU
 memory: $COLIMA_MEMORY
 disk: $COLIMA_DISK
 mountType: virtiofs
 EOF
-  echo "wrote fresh $COLLIMA_YAML"
+  echo "wrote fresh $COLIMA_YAML"
 else
-  grep -q "^mountType: virtiofs" "$COLLIMA_YAML" || echo "note: $COLLIMA_YAML exists but has no virtiofs mountType — adjust and restart colima"
-  grep -q "^cpu: $COLIMA_CPU" "$COLLIMA_YAML" || echo "note: $COLLIMA_YAML exists with a different cpu value — adjust and restart colima"
+  grep -q "^mountType: virtiofs" "$COLIMA_YAML" || echo "note: $COLIMA_YAML exists but has no virtiofs mountType — adjust and restart colima"
+  grep -q "^cpu: $COLIMA_CPU" "$COLIMA_YAML" || echo "note: $COLIMA_YAML exists with a different cpu value — adjust and restart colima"
 fi
 
-colima start 2>&1 | tail -3 || die "colima start failed"
+# The start is the one step whose failure output matters most (VM sizing,
+# runtime, mounts), so it is captured whole and only trimmed when it worked.
+if ! colima_output="$(colima start 2>&1)"; then
+  printf '%s\n' "$colima_output" >&2
+  die "colima start failed"
+fi
+printf '%s\n' "$colima_output" | tail -3
 
 # --- 2. Image ----------------------------------------------------------------
 docker build -t "$IMAGE_TAG" "$SCRIPT_DIR/colima-ci"
 
 # --- 3. Containers -----------------------------------------------------------
+# The name list is read once and matched here-string, not through a pipe: under
+# pipefail a `docker ps | grep -q` that matches early can report docker's
+# SIGPIPE instead of the match, and a container would be taken for missing.
+existing="$(docker ps -a --format '{{.Names}}')"
+has_container() { grep -qx "$1" <<<"$existing"; }
+
 needs_token=0
 for ((i = 0; i < RUNNER_COUNT; i++)); do
   idx=$((RUNNER_START_INDEX + i))
   name="${RUNNER_NAME_PREFIX}${idx}"
-  if docker ps -a --format '{{.Names}}' | grep -qx "$name"; then
+  if has_container "$name"; then
     echo "container $name exists — bringing memory caps to $CONTAINER_MEMORY/$CONTAINER_MEMORY_SWAP"
     docker update --memory "$CONTAINER_MEMORY" --memory-swap "$CONTAINER_MEMORY_SWAP" "$name"
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$name")" != "true" ]]; then
+      echo "note: $name exists but is not running — start it with: docker start $name"
+    fi
     continue
   fi
   needs_token=1
@@ -113,9 +129,13 @@ fi
 for ((i = 0; i < RUNNER_COUNT; i++)); do
   idx=$((RUNNER_START_INDEX + i))
   name="${RUNNER_NAME_PREFIX}${idx}"
-  docker ps -a --format '{{.Names}}' | grep -qx "$name" && continue
+  has_container "$name" && continue
   echo "launching container $name ($IMAGE_TAG)"
-  docker run -d --name "$name" --restart unless-stopped \
+  # --init: a PID 1 that forwards SIGTERM and reaps the zombies jobs leave
+  # behind. The token lives on in the container config (`docker inspect`),
+  # which only the docker socket can read — the entrypoint keeps it out of
+  # the runner's own environment, which is the part jobs can see.
+  docker run -d --name "$name" --restart unless-stopped --init \
     --memory "$CONTAINER_MEMORY" --memory-swap "$CONTAINER_MEMORY_SWAP" \
     -e RUNNER_URL="https://github.com/$GITHUB_ORG" \
     -e RUNNER_TOKEN="$RUNNER_TOKEN" \
@@ -125,14 +145,18 @@ for ((i = 0; i < RUNNER_COUNT; i++)); do
 done
 
 # --- 4. Autostart after host reboot ------------------------------------------
+# A user manager only exists once the user logs in — or always, when
+# lingering is on for the account. Without it this unit never runs at boot,
+# so the script says so instead of reporting an autostart that is not there.
 UNIT="$HOME/.config/systemd/user/colima.service"
 if [[ ! -f "$UNIT" ]]; then
   mkdir -p "$(dirname "$UNIT")"
+  # No After=/Wants= on network-online.target: that is a system target, and
+  # a user unit cannot depend on it. colima start waits for the network
+  # itself.
   cat > "$UNIT" <<EOF
 [Unit]
 Description=Colima container runtime for the CI runner fleet
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=oneshot
@@ -140,10 +164,15 @@ RemainAfterExit=yes
 ExecStart=$(command -v colima) start
 
 [Install]
-WantedBy=Default.target
+WantedBy=default.target
 EOF
 fi
-systemctl --user enable --now colima.service 2>/dev/null || true
+if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)" != "yes" ]]; then
+  echo "note: lingering is off for $USER, so the unit will not start at boot until you run:"
+  echo "      sudo loginctl enable-linger $USER"
+fi
+systemctl --user enable --now colima.service ||
+  die "could not enable the colima user unit (systemctl --user needs an active session for $USER)"
 
 echo "---- fleet on this host ----"
 docker ps --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
