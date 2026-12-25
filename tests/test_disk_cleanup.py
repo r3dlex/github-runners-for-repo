@@ -2982,23 +2982,75 @@ class TestUnitFileWrite:
 
 
 class TestSystemdUnitResolution:
-    """Enabling the timer must enable the unit file that was just written.
+    """Systemd unit operations must work on real systemd and refuse shadowing.
 
-    `systemctl enable runner-disk-cleanup.timer` resolves the name.
-    systemd's search path then decides which file that name is, and
-    /etc/systemd/system wins over /run and /usr/lib. A run whose units
-    went to another systemd directory would enable the live timer.
+    `systemctl enable --now` accepts a unit file path, whereas `systemctl start`
+    accepts only a unit NAME (passing a path starting with `/` makes real
+    systemd escape it as a `.mount` unit and fail). Because name resolution
+    walks systemd's search path (`/etc/systemd/system` before `/run` and
+    `/usr/lib`), both `enable_timer` and `run_once` verify `FragmentPath`
+    first and fail closed when systemd loaded a different file.
     """
 
-    def test_enable_and_start_name_the_unit_file(self, tmp_path: Path) -> None:
-        """The command names the file in UNIT_DIR, not the bare unit name."""
+    @staticmethod
+    def _make_systemctl_stub(
+        tmp_path: Path,
+        *,
+        fragment_dir: str | None = None,
+        fragment_override: str | None = None,
+        show_exit: int = 0,
+    ) -> tuple[Path, Path]:
+        """Build a realistic systemctl stub that rejects `start /...` paths."""
         stub_dir = tmp_path / "bin"
-        stub_dir.mkdir()
+        stub_dir.mkdir(exist_ok=True)
         log = tmp_path / "systemctl.log"
         stub = stub_dir / "systemctl"
-        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_SYSTEMCTL_LOG"\nexit 0\n')
+        stub.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "$STUB_SYSTEMCTL_LOG"\n'
+            'if [ "$1" = "show" ]; then\n'
+            '  unit=""\n'
+            '  for arg in "$@"; do unit="$arg"; done\n'
+            f"  if [ {show_exit} -ne 0 ]; then exit {show_exit}; fi\n"
+            '  if [ -n "${STUB_FRAGMENT_OVERRIDE+x}" ]; then\n'
+            '    printf "%s\\n" "$STUB_FRAGMENT_OVERRIDE"\n'
+            "    exit 0\n"
+            "  fi\n"
+            '  if [ -n "${STUB_FRAGMENT_DIR:-}" ]; then\n'
+            '    printf "%s/%s\\n" "$STUB_FRAGMENT_DIR" "$unit"\n'
+            "  fi\n"
+            "  exit 0\n"
+            "fi\n"
+            'if [ "$1" = "start" ]; then\n'
+            '  case "$2" in\n'
+            "    /*)\n"
+            '      printf "Failed to start %s.mount: Unit not found.\\n" "$2" >&2\n'
+            "      exit 5\n"
+            "      ;;\n"
+            "  esac\n"
+            "fi\n"
+            "exit 0\n"
+        )
         stub.chmod(0o755)
-        unit_dir = "/run/systemd/system"
+        return stub_dir, log
+
+    def _run_installer_snippet(
+        self,
+        tmp_path: Path,
+        snippet: str,
+        *,
+        unit_dir: str = "/run/systemd/system",
+        fragment_dir: str | None = None,
+        fragment_override: str | None = None,
+        show_exit: int = 0,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        stub_dir, log = self._make_systemctl_stub(
+            tmp_path,
+            fragment_dir=fragment_dir,
+            fragment_override=fragment_override,
+            show_exit=show_exit,
+        )
         env = os.environ.copy()
         env.update(
             {
@@ -3008,26 +3060,135 @@ class TestSystemdUnitResolution:
                 "INSTALLER": str(INSTALLER),
             }
         )
+        if extra_env:
+            env.update(extra_env)
+        if fragment_dir is not None:
+            env["STUB_FRAGMENT_DIR"] = fragment_dir
+        else:
+            env.pop("STUB_FRAGMENT_DIR", None)
+        if fragment_override is not None:
+            env["STUB_FRAGMENT_OVERRIDE"] = fragment_override
+        else:
+            env.pop("STUB_FRAGMENT_OVERRIDE", None)
         result = subprocess.run(
-            [
-                "bash",
-                "-c",
-                'source "$INSTALLER"; SUDO=""; enable_timer; run_once',
-            ],
+            ["bash", "-c", snippet],
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
+        calls = log.read_text().splitlines() if log.exists() else []
+        return result, calls
+
+    def test_enable_names_unit_file_and_start_uses_unit_name_after_fragment_check(
+        self, tmp_path: Path
+    ) -> None:
+        """enable --now names the timer file; start uses the service name after FragmentPath verification."""
+        unit_dir = "/run/systemd/system"
+        result, calls = self._run_installer_snippet(
+            tmp_path,
+            'source "$INSTALLER"; SUDO=""; enable_timer; run_once',
+            unit_dir=unit_dir,
+            fragment_dir=unit_dir,
+        )
 
         assert result.returncode == 0, result.stdout + result.stderr
-        calls = log.read_text().splitlines()
-        assert f"enable --now {unit_dir}/runner-disk-cleanup.timer" in calls, (
-            f"enable must name the timer file that was written, got {calls}"
+        expected_timer_show = "show -p FragmentPath --value -- runner-disk-cleanup.timer"
+        expected_enable = f"enable --now {unit_dir}/runner-disk-cleanup.timer"
+        expected_service_show = "show -p FragmentPath --value -- runner-disk-cleanup.service"
+        expected_start = "start runner-disk-cleanup.service"
+
+        assert calls == [
+            "daemon-reload",
+            expected_timer_show,
+            expected_enable,
+            expected_service_show,
+            expected_start,
+        ], f"unexpected systemctl sequence: {calls}"
+
+    def test_run_once_refuses_when_shadowed_by_higher_priority_unit_dir(
+        self, tmp_path: Path
+    ) -> None:
+        """If systemd resolves the service name to /etc/systemd/system instead of UNIT_DIR, fail closed."""
+        result, calls = self._run_installer_snippet(
+            tmp_path,
+            'source "$INSTALLER"; SUDO=""; run_once',
+            unit_dir="/run/systemd/system",
+            fragment_dir="/etc/systemd/system",
         )
-        assert f"start {unit_dir}/runner-disk-cleanup.service" in calls, (
-            f"start must name the service file that was written, got {calls}"
+
+        assert result.returncode != 0
+        assert "shadowing" in result.stdout
+        assert not any(call.startswith("start ") for call in calls), calls
+
+    def test_enable_timer_refuses_when_shadowed_by_higher_priority_unit_dir(
+        self, tmp_path: Path
+    ) -> None:
+        """If systemd resolves the timer name to a higher-priority dir, refuse before enable --now."""
+        result, calls = self._run_installer_snippet(
+            tmp_path,
+            'source "$INSTALLER"; SUDO=""; enable_timer',
+            unit_dir="/run/systemd/system",
+            fragment_dir="/etc/systemd/system",
         )
+
+        assert result.returncode != 0
+        assert "shadowing" in result.stdout
+        assert not any(call.startswith("enable ") for call in calls), calls
+
+    @pytest.mark.parametrize(
+        ("fragment_override", "show_exit"),
+        [
+            ("", 0),
+            ("runner-disk-cleanup.service", 0),
+            ("/run/systemd/system/runner-disk-cleanup.service", 1),
+        ],
+    )
+    def test_run_once_fails_closed_on_missing_relative_or_failing_fragment_path(
+        self,
+        tmp_path: Path,
+        fragment_override: str,
+        show_exit: int,
+    ) -> None:
+        """Empty, relative, or failing FragmentPath lookups must refuse to start the service."""
+        result, calls = self._run_installer_snippet(
+            tmp_path,
+            'source "$INSTALLER"; SUDO=""; run_once',
+            unit_dir="/run/systemd/system",
+            fragment_override=fragment_override,
+            show_exit=show_exit,
+        )
+
+        assert result.returncode != 0
+        assert not any(call.startswith("start ") for call in calls), calls
+
+    def test_assert_systemd_unit_path_accepts_symlink_aliased_unit_dir(
+        self, tmp_path: Path
+    ) -> None:
+        """Symlinked unit directories (like /lib -> /usr/lib) resolve to the same physical path."""
+        real_dir = tmp_path / "usr" / "lib" / "systemd" / "system"
+        real_dir.mkdir(parents=True)
+        link_parent = tmp_path / "lib" / "systemd"
+        link_parent.mkdir(parents=True)
+        alias_dir = link_parent / "system"
+        alias_dir.symlink_to(real_dir)
+
+        result, calls = self._run_installer_snippet(
+            tmp_path,
+            (
+                'source "$INSTALLER"; SUDO=""; '
+                f'assert_systemd_unit_path "{alias_dir}/runner-disk-cleanup.service"'
+            ),
+            unit_dir=str(alias_dir),
+            fragment_dir=str(real_dir),
+            extra_env={
+                "INSTALL_PATH": str(tmp_path / "verify" / "runner-disk-cleanup.sh"),
+                "RUNNER_HOMES": str(tmp_path / "runner"),
+            },
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert calls == ["show -p FragmentPath --value -- runner-disk-cleanup.service"]
 
 
 class TestInstallerIdentity:

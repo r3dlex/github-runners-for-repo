@@ -1220,6 +1220,44 @@ verify_runner_writable() {
   return "$rc"
 }
 
+# Verify that systemd resolved a unit NAME to the exact file this run wrote
+# into UNIT_DIR.
+#
+# `systemctl start` accepts only a unit NAME — passing a filesystem path
+# makes systemd escape it as a `.mount` unit (`etc-systemd-system-....mount`)
+# and fail on every live host. Because name resolution walks systemd's search
+# path (/etc/systemd/system before /run and /usr/lib), starting or enabling
+# `--now` without checking `FragmentPath` could touch a higher-priority unit
+# that shadows UNIT_DIR. Failing closed when `FragmentPath` is missing,
+# non-absolute, or resolves elsewhere keeps both invariants intact.
+assert_systemd_unit_path() {
+  local unit_file="$1" unit_name expected actual
+  unit_name="$(basename -- "$unit_file")"
+  expected="$(resolve_path "$unit_file")"
+  if ! actual="$($SUDO systemctl show -p FragmentPath --value -- "$unit_name" 2>/dev/null)"; then
+    log "ERROR: could not query systemd FragmentPath for $unit_name"
+    exit 1
+  fi
+  actual="${actual%%$'\n'*}"
+  if [ -z "$actual" ]; then
+    log "ERROR: systemd did not resolve a FragmentPath for $unit_name (expected $expected)"
+    log "ERROR: refusing to operate on $unit_name without confirming which unit file systemd loaded"
+    exit 1
+  fi
+  case "$actual" in
+    /*) ;;
+    *)
+      log "ERROR: systemd returned a non-absolute FragmentPath for $unit_name ('$actual')"
+      exit 1
+      ;;
+  esac
+  if [ "$(resolve_path "$actual")" != "$expected" ]; then
+    log "ERROR: systemd resolved $unit_name to $actual, not $expected"
+    log "ERROR: a higher-priority unit directory is shadowing $UNIT_DIR; refusing to touch the shadowed unit"
+    exit 1
+  fi
+}
+
 enable_timer() {
   # A unit that systemd does not read cannot be enabled — and
   # `systemctl enable runner-disk-cleanup.timer` resolves the NAME, so it
@@ -1231,10 +1269,10 @@ enable_timer() {
     return 0
   fi
   $SUDO systemctl daemon-reload
-  # The path, not the name. `systemctl enable runner-disk-cleanup.timer`
-  # resolves the name through systemd's search path, and
-  # /etc/systemd/system wins over /run and /usr/lib. A run whose units
-  # went to another systemd directory would enable the live timer.
+  # Verify systemd loaded the unit file from UNIT_DIR before enabling --now:
+  # `systemctl enable` takes the path, while `--now` starts the resolved unit
+  # name, so checking FragmentPath first catches shadowing by /etc/systemd/system.
+  assert_systemd_unit_path "$TIMER_UNIT"
   $SUDO systemctl enable --now "$TIMER_UNIT"
   log "enabled $TIMER_UNIT (every 15 minutes)"
 }
@@ -1254,10 +1292,14 @@ run_once() {
     fi
     return 0
   fi
-  # The path, not the name, for the same reason as enable_timer: a
-  # name resolves to whichever unit systemd finds first, which may not
-  # be the file this run just wrote.
-  if $SUDO systemctl start "$SERVICE_UNIT"; then
+  # `systemctl start` takes a unit NAME, never a filesystem path (a path is
+  # escaped by systemd as a `.mount` unit and fails on live hosts). Verify
+  # FragmentPath matches SERVICE_UNIT first so a higher-priority directory
+  # cannot silently shadow UNIT_DIR.
+  local service_name
+  service_name="$(basename -- "$SERVICE_UNIT")"
+  assert_systemd_unit_path "$SERVICE_UNIT"
+  if $SUDO systemctl start "$service_name"; then
     log "ran the cleanup routine once"
   else
     log "ERROR: the cleanup routine failed; inspect it with:"
