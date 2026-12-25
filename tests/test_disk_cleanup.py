@@ -2104,14 +2104,23 @@ class TestProcCollector:
     """
 
     @staticmethod
-    def _collect(home: Path, tmp_path: Path, function: str) -> list[str]:
+    def _collect(
+        home: Path,
+        tmp_path: Path,
+        function: str,
+        *,
+        proc_root: Path | None = None,
+    ) -> list[str]:
         env = _env(home, tmp_path)
         env.update({"CLEANUP_SCRIPT": str(SCRIPT), "COLLECTOR": function})
+        if proc_root is not None:
+            env["PROC_ROOT"] = str(proc_root)
         script = (
             'source "$CLEANUP_SCRIPT"; '
             "INUSE_PATHS=(); "
+            "EXEC_PATHS=(); "
             '"$COLLECTOR"; '
-            'printf "%s\\n" "${INUSE_PATHS[@]}"'
+            'printf "%s\\n" "${INUSE_PATHS[@]:-}"'
         )
         result = subprocess.run(
             ["bash", "-c", script],
@@ -2133,21 +2142,111 @@ class TestProcCollector:
         target.write_text("build output")
 
         holder = subprocess.Popen(
-            ["bash", "-c", 'exec 9<"$1"; sleep 30', "_", str(target)],
+            [
+                "bash",
+                "-c",
+                'exec 9<"$1" && printf "ready\\n" && exec sleep 300',
+                "_",
+                str(target),
+            ],
             cwd=tmp_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
         try:
-            time.sleep(0.5)
+            assert holder.stdout is not None and holder.stderr is not None
+            ready_fds, _, _ = select.select([holder.stdout], [], [], 10.0)
+            ready_line = holder.stdout.readline().strip() if ready_fds else ""
+            if ready_line != "ready" or holder.poll() is not None:
+                pre_exit = holder.poll()
+                holder.terminate()
+                try:
+                    _out, err = holder.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    holder.kill()
+                    _out, err = holder.communicate()
+                pytest.fail(
+                    "holder subprocess did not open target descriptor before scan "
+                    f"(exit={pre_exit}, ready={ready_line!r}, stderr={err!r})"
+                )
             fast = self._collect(runner_home, tmp_path, "collect_inuse_proc_ls")
             slow = self._collect(runner_home, tmp_path, "collect_inuse_proc_readlink")
+            assert holder.poll() is None, (
+                "holder subprocess exited before both /proc scans completed "
+                f"(returncode={holder.returncode})"
+            )
         finally:
             holder.terminate()
-            holder.wait()
+            try:
+                holder.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait()
+            if holder.stdout is not None:
+                holder.stdout.close()
+            if holder.stderr is not None:
+                holder.stderr.close()
 
+        resolved_target = str(target.resolve())
+        resolved_cwd = str(tmp_path.resolve())
         assert fast == slow, f"the two collectors must return the same paths: {fast} != {slow}"
-        assert any(str(target) in path for path in fast), (
+        assert any(resolved_target in path for path in fast), (
             f"the open descriptor must be found: {fast}"
         )
+        assert resolved_cwd in fast, f"the holder working directory must be found: {fast}"
+
+    def test_both_collectors_return_the_same_paths_against_synthetic_proc(
+        self, runner_home: Path, tmp_path: Path
+    ) -> None:
+        checkout = runner_home / "_work" / "live-repo"
+        checkout.mkdir(parents=True)
+        target = checkout / "artifact.bin"
+        target.write_text("build output")
+        watched_exe = tmp_path / "toolchain" / "bin" / "worker"
+        watched_exe.parent.mkdir(parents=True)
+        watched_exe.write_text("")
+        deleted_exe = tmp_path / "toolchain" / "bin" / "old-worker"
+        watched_lib = tmp_path / "toolchain" / "lib" / "libworker.so"
+        watched_lib.parent.mkdir(parents=True)
+        watched_lib.write_text("")
+        deleted_lib = tmp_path / "toolchain" / "lib" / "libold.so"
+
+        proc = _fake_proc(tmp_path)
+        pid1 = _fake_pid(proc, "101")
+        (pid1 / "cwd").symlink_to(checkout.resolve())
+        (pid1 / "exe").symlink_to(watched_exe.resolve())
+        (pid1 / "fd").mkdir()
+        (pid1 / "fd" / "3").symlink_to(target.resolve())
+        (pid1 / "fd" / "4").symlink_to("/dev/null")
+        (pid1 / "fd" / "5").symlink_to("socket:[4242]")
+        (pid1 / "maps").write_text(
+            f"7f000000-7f001000 r-xp 00000000 08:01 123 {watched_lib.resolve()}\n"
+            f"7f001000-7f002000 r-xp 00000000 08:01 124 {deleted_lib.resolve()} (deleted)\n"
+            "7f002000-7f003000 r-xp 00000000 08:01 125 /lib/libc.so.6\n"
+        )
+
+        pid2 = _fake_pid(proc, "202")
+        (pid2 / "cwd").symlink_to("/usr")
+        (pid2 / "exe").symlink_to(f"{deleted_exe.resolve()} (deleted)")
+        (pid2 / "fd").mkdir()
+        (pid2 / "fd" / "0").symlink_to("/dev/null")
+
+        fast = self._collect(runner_home, tmp_path, "collect_inuse_proc_ls", proc_root=proc)
+        slow = self._collect(runner_home, tmp_path, "collect_inuse_proc_readlink", proc_root=proc)
+
+        expected = sorted(
+            [
+                str(checkout.resolve()),
+                str(target.resolve()),
+                str(watched_exe.resolve()),
+                str(deleted_exe.resolve()),
+                str(watched_lib.resolve()),
+                str(deleted_lib.resolve()),
+            ]
+        )
+        assert fast == slow, f"the two collectors must return the same paths: {fast} != {slow}"
+        assert fast == expected, f"unexpected watched paths collected: {fast} != {expected}"
 
 
 def _fake_proc(tmp_path: Path) -> Path:

@@ -15,10 +15,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests python-dotenv
       - name: Determine referenced issue state
         id: state
         env:
@@ -55,7 +51,7 @@ jobs:
   # Hosted overflow probe — see tools/ci_queue_probe.py for the full
   # contract. Watches the primary leg below: `Run check_pr_link.py` is the
   # primary's LAST work step, so any earlier failure (issue-state lookup,
-  # setup-python, installs) shows up as the watched step being skipped or
+  # setup-python) shows up as the watched step being skipped or
   # never running, and only a `success` on it proves the fleet served the
   # leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner in this
   # org carries that label. `timeout-minutes` covers the primary's own 30m
@@ -102,12 +98,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Install dependencies
-        if: needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false'
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests python-dotenv
 
       - name: Determine referenced issue state
         if: needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false'

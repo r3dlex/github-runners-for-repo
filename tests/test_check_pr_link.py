@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 from tools.check_pr_link import check, find_issue_number
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CHECK_PR_LINK_SCRIPT = REPO_ROOT / "tools" / "check_pr_link.py"
+PR_ISSUE_LINK_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-issue-link.yml"
 
 
 class TestFindIssueNumber:
@@ -70,3 +77,30 @@ def test_docstring_contains_ac21_phrases():
     assert "current issue state, not state at PR-open time" in doc
     assert "valid at open time" in doc
     assert re.search(r"current.*state at job run time", doc) is not None
+
+
+def test_check_pr_link_runs_stdlib_only_without_site_packages() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-S",
+            str(CHECK_PR_LINK_SCRIPT),
+            "--pr-body",
+            "Closes #42",
+            "--issue-state",
+            "open",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "referenced issue #42 is open" in result.stdout
+
+
+def test_pr_issue_link_workflow_uses_stdlib_without_pip_install() -> None:
+    workflow = PR_ISSUE_LINK_WORKFLOW.read_text()
+    assert "pip install" not in workflow
+    assert "-m pip" not in workflow
+    assert workflow.count("run: python tools/check_pr_link.py") == 2
+    assert workflow.count("name: Determine referenced issue state") == 2
