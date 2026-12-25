@@ -912,6 +912,12 @@ prune_caches() {
         [ -d "$c" ] || continue
         case "$c" in
           */pip/ | */uv/ | */pre-commit/) continue ;;
+          # Poetry keeps its virtualenvs under ~/.cache, and a virtualenv
+          # is INSTALLED state, not a download: deleting it costs a full
+          # dependency resolution and install. The poetry tree is swept
+          # below, one directory at a time, so that the virtualenvs can
+          # be kept and the downloads around them can be reclaimed.
+          */pypoetry/) continue ;;
           # The Playwright browsers are NOT a cache: the E2E leg needs the
           # exact binaries that were downloaded, and re-downloading them
           # costs ~929 MB and a network round trip on the runner. Freshness
@@ -919,6 +925,20 @@ prune_caches() {
           # the next E2E job would fail with "Executable doesn't exist at
           # ~/.cache/ms-playwright/chromium-1208/...".
           */ms-playwright/) continue ;;
+        esac
+        try_remove "$c" "${cache_d} days" "cache"
+      done
+    fi
+
+    # Poetry's own download caches: the wheels and the metadata it keeps
+    # next to the virtualenvs. A miss costs one fetch, so they get the
+    # short window. The virtualenvs are installed state and are swept
+    # with the toolchain window below.
+    if [ -d "$owner_home/.cache/pypoetry" ]; then
+      for c in "$owner_home/.cache/pypoetry"/*/; do
+        [ -d "$c" ] || continue
+        case "$c" in
+          */virtualenvs/) continue ;;
         esac
         try_remove "$c" "${cache_d} days" "cache"
       done
@@ -936,6 +956,22 @@ prune_caches() {
     # costs a re-download of the whole toolchain, and the routine is meant
     # to cost almost nothing while the disk is still fine.
     #
+    # Two more trees belong to this class and used to be classified wrongly,
+    # in both directions:
+    #
+    #   ~/.proto/tools/<language>/<version> holds the INSTALLED proto
+    #   toolchains (go, node, pnpm, python). Only ~/.proto/cache - the
+    #   download cache - was swept, so the installed ones grew without
+    #   bound: 1.4 GB on the host that runs this repo's own tooling.
+    #   proto ships a `proto clean` command that does the same thing, and
+    #   its shims re-install a tool that is missing, so a reclaimed tree
+    #   costs a re-install, not a broken job.
+    #
+    #   ~/.cache/pypoetry/virtualenvs holds the INSTALLED virtualenvs.
+    #   They live under a download cache, so the generic sweep took them
+    #   with the three-day download window - and the next job that used
+    #   the project had to resolve and install every dependency again.
+    #
     # The window is scaled by the tier like every other one: half at the
     # elevated tier, and the one-unit floor at the critical tier, where the
     # disk has to reclaim something.
@@ -951,7 +987,9 @@ prune_caches() {
     if [ "$tier" -ge 2 ]; then
       for c in "$owner_home"/.local/share/uv/python/cpython-* \
                "$owner_home"/.local/share/mise/installs/*/* \
-               "$owner_home"/.rustup/toolchains/*; do
+               "$owner_home"/.rustup/toolchains/* \
+               "$owner_home"/.proto/tools/*/* \
+               "$owner_home"/.cache/pypoetry/virtualenvs/*; do
         [ -d "$c" ] || continue
         # A tree that a live process is EXECUTING is never removed. The
         # generic in-use check cannot see it: the executable image of a
@@ -991,14 +1029,15 @@ prune_caches() {
       done
     fi
   done
+  return 0
 }
 
 # The system-level prune.
 #
-# $1 is the tier of the ROOT filesystem (journal, apt, /tmp live there) and
-# $2 is the tier of the DATA filesystem (docker's storage lives there). The
-# two are kept apart on purpose: root pressure must not make the sweep
-# aggressive with the data disk that holds the checkouts, and vice versa.
+# $1 is the tier of the ROOT filesystem (the apt package index and /tmp live
+# there). The data filesystem has its own tier for `_work` checkouts, kept
+# separate so neither filesystem's pressure drives the other; docker's
+# storage is neither filesystem, so neither tier applies to it (see below).
 #
 # Every destructive step is behind the dry-run guard. "docker image prune
 # -af" removes EVERY unused image, so an unguarded call in a routine that
@@ -1010,7 +1049,7 @@ prune_caches() {
 # manager is running, and the crash dumps only while no coredump is being
 # written.
 prune_system() {
-  local root_tier="$1" data_tier="$2" tmp_d
+  local root_tier="$1" tmp_d
   tmp_d="$(scaled_age "$BASE_TMP_DAYS" "$root_tier")"
 
   # These are always safe and always worth doing: they are bounded and cheap.
@@ -1065,8 +1104,11 @@ prune_system() {
     done < <(find "$TMP_DIR" -maxdepth 1 -type f -mtime "+${tmp_d}" -print0 2>/dev/null)
   fi
 
-  # Docker's storage lives on the data disk, so docker is pruned at the DATA
-  # tier: a full root filesystem must not wipe every unused image.
+  # Docker is pruned at EVERY tier, and that is deliberate: neither
+  # filesystem's tier applies to it, because docker's storage is neither
+  # the checkout disk nor the root filesystem's caches. What keeps the
+  # prune safe is its SCOPE - dangling objects only, and only the ones
+  # older than DOCKER_AGE - and not a tier.
   #
   # The scope is deliberately narrow, because this daemon also hosts the
   # user's own long-lived containers and their state is not this routine's to
@@ -1167,7 +1209,7 @@ sweep_once() {
     prune_caches "$root_tier"
   fi
 
-  prune_system "$root_tier" "$data_tier"
+  prune_system "$root_tier"
 }
 
 # ---------------------------------------------------------- interpreter repair

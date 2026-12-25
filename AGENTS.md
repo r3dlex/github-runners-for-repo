@@ -458,13 +458,42 @@ the rustup downloads, the protobuf download cache, and everything else
 cold under `~/.cache`) are pure downloads: a miss costs one fetch, so
 they get the short window (`BASE_CACHE_DAYS`, default 3 days). The
 *installed toolchain trees* (`~/.local/share/uv/python/cpython-*`, the
-mise installs, `~/.rustup/toolchains/*`) are installed state: a miss costs
-a re-download of the whole toolchain, so they get their own, much longer
-window (`BASE_TOOLCHAIN_DAYS`, default 30 days) and are only reclaimed
-from the **elevated tier up**. The tier logic scales that window like every
-other one — 15 days at the elevated tier, the one-unit floor at the critical
-tier, where the disk has to reclaim something. The user's `site-packages` is
-deliberately never swept — the `~/.local/bin` shims are installed into it.
+mise installs, `~/.rustup/toolchains/*`, `~/.proto/tools/*/*`, and the
+poetry virtualenvs under `~/.cache/pypoetry/virtualenvs`) are installed
+state: a miss costs a re-download of the whole toolchain, so they get
+their own, much longer window (`BASE_TOOLCHAIN_DAYS`, default 30 days) and
+are only reclaimed from the **elevated tier up**. The tier logic scales
+that window like every other one — 15 days at the elevated tier, the
+one-unit floor at the critical tier, where the disk has to reclaim
+something. The user's `site-packages` is deliberately never swept — the
+`~/.local/bin` shims are installed into it.
+
+**A tree is classified by what a miss costs, not by where it lives.**
+Two trees used to be classified wrongly, in both directions, and the
+routine reported green while it got both wrong:
+
+- `~/.proto/tools/<language>/<version>` holds the **installed** proto
+  toolchains (go, node, pnpm, python). Only `~/.proto/cache` — the
+  download cache — was swept, so the installed ones grew without bound
+  (1.4 GB on the host that runs this repo's own tooling). They are
+  installed state and get the toolchain window. proto ships a
+  `proto clean` command that does the same thing, and its shims
+  re-install a tool that is missing, so a reclaimed tree costs a
+  re-install and not a broken job.
+- `~/.cache/pypoetry/virtualenvs` holds the **installed** virtualenvs.
+  They live under a download cache, so the generic `~/.cache` sweep took
+  them with the three-day download window, and the next job that used
+  the project had to resolve and install every dependency again. The
+  poetry tree is now swept one directory at a time: the downloads around
+  the virtualenvs keep the short window, the virtualenvs get the
+  toolchain window.
+
+**The docker prune is not tier-gated, on purpose.** Docker's storage is
+neither the checkout disk nor the root filesystem's caches, so neither
+tier's rules apply to it. What keeps the prune safe is its **scope** —
+dangling objects only, and only the ones older than `DOCKER_AGE` — and
+not a tier. The routine used to take the data tier as a second argument
+and never read it, while the comment promised a gate that was not there.
 
 **Every owner home is swept, not just the first one.** `RUNNER_HOMES` takes
 a list, and the owner home of every entry — the directory above each
@@ -476,7 +505,7 @@ themselves are made absolute before use: a relative one would make every
 path derived from it relative as well, and the sweep would then delete
 paths relative to the unit's working directory (`/`).
 
-**Docker is pruned on the data disk, and only within limits:** dangling
+**Docker is pruned, and only within limits:** dangling
 images and dangling build cache only, never a tagged image, and never a
 stopped container. The Docker daemon on the runner host also serves the
 user's own long-lived containers, and their state is not the routine's to

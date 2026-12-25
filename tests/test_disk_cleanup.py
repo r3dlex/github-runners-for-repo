@@ -1662,6 +1662,194 @@ class TestCacheExclusions:
         assert not cache.exists(), "a cold cache entry has to be reclaimed"
 
 
+def _proto_tool(home: Path, lang: str = "node", version: str = "26.5.0") -> Path:
+    """An installed proto tool, the shape proto puts on disk.
+
+    proto installs its tools under ~/.proto/tools/<language>/<version>,
+    and ~/.proto/bin holds symlinks into them.
+    """
+    tool = home / ".proto" / "tools" / lang / version
+    (tool / "bin").mkdir(parents=True)
+    (tool / "bin" / lang).write_text("binary")
+    return tool
+
+
+def _poetry_virtualenv(home: Path, name: str = "project-abc123") -> Path:
+    """A poetry virtualenv, the shape poetry puts on disk.
+
+    poetry keeps the virtualenvs it builds under
+    ~/.cache/pypoetry/virtualenvs, next to the download caches.
+    """
+    venv = home / ".cache" / "pypoetry" / "virtualenvs" / name
+    venv.mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr\n")
+    return venv
+
+
+def _poetry_download_cache(home: Path) -> Path:
+    """The download cache poetry keeps next to its virtualenvs."""
+    artifacts = home / ".cache" / "pypoetry" / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "entry").write_text("cache entry")
+    return artifacts
+
+
+class TestInstalledState:
+    """What is installed state is not a download cache.
+
+    A download cache is a pure download: a miss costs one fetch. An
+    installed tree is not: a miss costs the whole tree again. The two
+    used to be classified wrongly, in both directions.
+
+    - ~/.proto/tools holds the INSTALLED proto toolchains (go, node,
+      pnpm, python), and the sweep never touched them at all: 1.4 GB
+      of installed state on the fleet host, growing without bound while
+      the routine reported green. Only ~/.proto/cache - the download
+      cache - was swept.
+
+    - a poetry virtualenv is installed state too, but it lives under
+      ~/.cache, so the generic download-cache sweep took it with the
+      three-day window. The next job that used the project then had to
+      resolve and install every dependency again.
+
+    The installed trees get the toolchain window (a month by default,
+    and only from the elevated tier up), the download caches keep the
+    short one.
+    """
+
+    def test_a_stale_proto_tool_is_pruned(self, runner_home: Path, tmp_path: Path) -> None:
+        """The installed proto tools are what fills the home directory."""
+        tool = _proto_tool(tmp_path)
+        _age(tool, 60)
+
+        _sweep_caches(runner_home, tmp_path, tier=3)
+
+        assert not tool.exists(), (
+            "an installed proto tool nobody has touched for months has to "
+            "be reclaimed: it is installed state, not a download"
+        )
+
+    def test_the_proto_tools_wait_for_real_pressure(
+        self, runner_home: Path, tmp_path: Path
+    ) -> None:
+        """The watch tier must not touch the installed state.
+
+        A miss costs a re-install of the whole toolchain, and the routine
+        is meant to cost almost nothing while the disk is still fine.
+        """
+        tool = _proto_tool(tmp_path)
+        _age(tool, 60)
+
+        _sweep_caches(runner_home, tmp_path, tier=1)
+
+        assert tool.exists(), (
+            "the watch tier must not touch the installed toolchains: only a "
+            "disk under real pressure justifies a re-install"
+        )
+
+    def test_the_proto_download_cache_is_still_pruned(
+        self, runner_home: Path, tmp_path: Path
+    ) -> None:
+        """The download cache keeps the 3-day cache window, not the 30-day toolchain one."""
+        cache = tmp_path / ".proto" / "cache"
+        cache.mkdir(parents=True)
+        (cache / "descriptor.bin").write_text("cache entry")
+        _age(cache, 10)
+
+        _sweep_caches(runner_home, tmp_path, tier=1)
+
+        assert not cache.exists(), "the protobuf download cache has to be reclaimed at 10d/tier=1"
+
+    @pytest.mark.parametrize("tier", [1, 2])
+    def test_a_ten_day_old_proto_tool_survives_before_critical_pressure(
+        self, runner_home: Path, tmp_path: Path, tier: int
+    ) -> None:
+        """A 10-day-old proto tool survives both watch (30d) and elevated (15d) tiers."""
+        tool = _proto_tool(tmp_path)
+        _age(tool, 10)
+
+        _sweep_caches(runner_home, tmp_path, tier=tier)
+
+        assert tool.exists(), (
+            "a 10-day-old installed proto tool must survive at watch (30d) and elevated (15d) tiers"
+        )
+
+    def test_a_poetry_virtualenv_is_not_swept_as_a_download_cache(
+        self, runner_home: Path, tmp_path: Path
+    ) -> None:
+        """A virtualenv is installed state, even though it lives in a cache.
+
+        The generic sweep would take it with the three-day download
+        window, at the WATCH tier: the next job that used the project
+        would have to resolve and install every dependency again.
+        """
+        venv = _poetry_virtualenv(tmp_path)
+        _age(tmp_path / ".cache" / "pypoetry", 60)
+
+        _sweep_caches(runner_home, tmp_path, tier=1)
+
+        assert venv.exists(), (
+            "a poetry virtualenv is installed state, not a download: "
+            "deleting it costs a full dependency resolution and install"
+        )
+
+    def test_a_stale_poetry_virtualenv_is_pruned_under_pressure(
+        self, runner_home: Path, tmp_path: Path
+    ) -> None:
+        """Under real pressure the installed state is reclaimed too."""
+        venv = _poetry_virtualenv(tmp_path)
+        _age(tmp_path / ".cache" / "pypoetry", 60)
+
+        _sweep_caches(runner_home, tmp_path, tier=3)
+
+        assert not venv.exists(), (
+            "a poetry virtualenv nobody has touched for months has to be "
+            "reclaimed under real pressure"
+        )
+
+    def test_the_poetry_download_cache_is_still_pruned(
+        self, runner_home: Path, tmp_path: Path
+    ) -> None:
+        """The downloads poetry keeps next to the virtualenvs keep the 3-day window."""
+        artifacts = _poetry_download_cache(tmp_path)
+        _age(artifacts, 10)
+        os.utime(tmp_path / ".cache" / "pypoetry", None)
+
+        _sweep_caches(runner_home, tmp_path, tier=1)
+
+        assert not artifacts.exists(), (
+            "the poetry download cache has to be reclaimed at 10d/tier=1 even when "
+            "~/.cache/pypoetry itself is fresh: a miss costs one fetch"
+        )
+
+    @pytest.mark.parametrize("tier", [1, 2])
+    def test_a_ten_day_old_poetry_virtualenv_survives_while_sibling_artifacts_are_pruned(
+        self, runner_home: Path, tmp_path: Path, tier: int
+    ) -> None:
+        """Installed virtualenvs keep the toolchain window while sibling downloads go.
+
+        Even when ~/.cache/pypoetry itself has a fresh mtime, sweeping
+        one directory at a time reclaims the 10-day-old download cache
+        at tier 1 (3d) and tier 2 (1d) while keeping the 10-day-old
+        virtualenv under the 30d/15d toolchain window.
+        """
+        venv = _poetry_virtualenv(tmp_path)
+        artifacts = _poetry_download_cache(tmp_path)
+        _age(venv, 10)
+        _age(artifacts, 10)
+        os.utime(tmp_path / ".cache" / "pypoetry", None)
+
+        _sweep_caches(runner_home, tmp_path, tier=tier)
+
+        assert venv.exists(), (
+            "a 10-day-old poetry virtualenv must survive at watch (30d) and elevated (15d) tiers"
+        )
+        assert not artifacts.exists(), (
+            "the 10-day-old poetry download cache must be reclaimed even when "
+            "~/.cache/pypoetry itself has a fresh mtime"
+        )
+
+
 def _has_all_flag(calls: list[str]) -> bool:
     """True when any of the recorded calls carries docker's "all" flag.
 
@@ -1681,15 +1869,15 @@ class TestDockerPruneScope:
     """
 
     @staticmethod
-    def _prune_system(tmp_path: Path) -> list[str]:
-        """Run prune_system with recording stand-ins for the host tools.
+    def _run_with_standins(tmp_path: Path, command: str) -> list[str]:
+        """Run a cleanup bash command with recording stand-ins for the host tools.
 
         The stand-ins for `rm`, `journalctl`, `apt-get` and `docker` record
         their arguments instead of doing anything, so the test never
         touches the machine it runs on.
         """
         fake_bin = tmp_path / "fake-bin"
-        fake_bin.mkdir()
+        fake_bin.mkdir(exist_ok=True)
         record = tmp_path / "calls.log"
         for name in ("docker", "rm", "journalctl", "apt-get"):
             stand_in = fake_bin / name
@@ -1707,16 +1895,37 @@ class TestDockerPruneScope:
             }
         )
         result = subprocess.run(
-            ["bash", "-c", 'source "$CLEANUP_SCRIPT"; prune_system 0 2'],
+            ["bash", "-c", f'source "$CLEANUP_SCRIPT"; {command}'],
             env=env,
             capture_output=True,
             text=True,
             check=False,
         )
-        assert result.returncode == 0, f"prune_system failed: {result.stderr}"
+        assert result.returncode == 0, f"{command} failed: {result.stderr}"
         if not record.exists():
             return []
         return record.read_text().splitlines()
+
+    @classmethod
+    def _prune_system(cls, tmp_path: Path, root_tier: int = 0) -> list[str]:
+        return cls._run_with_standins(tmp_path, f"prune_system {root_tier}")
+
+    @classmethod
+    def _sweep_once(cls, tmp_path: Path, data_tier: int = 0, root_tier: int = 0) -> list[str]:
+        return cls._run_with_standins(tmp_path, f"sweep_once {data_tier} {root_tier}")
+
+    @staticmethod
+    def _assert_dangling_docker_prune_only(calls: list[str]) -> None:
+        image_calls = [c for c in calls if c.startswith("docker image prune")]
+        builder_calls = [c for c in calls if c.startswith("docker builder prune")]
+        assert image_calls, f"the dangling images have to be pruned: {calls}"
+        assert not _has_all_flag(image_calls), (
+            f"a tagged image belongs to the user and must not be removed: {calls}"
+        )
+        assert builder_calls, f"the dangling build cache has to be pruned: {calls}"
+        assert not _has_all_flag(builder_calls), (
+            f"only the DANGLING build cache may be removed: {calls}"
+        )
 
     def test_only_dangling_images_are_pruned(self, tmp_path: Path) -> None:
         calls = self._prune_system(tmp_path)
@@ -1739,6 +1948,28 @@ class TestDockerPruneScope:
         assert not [c for c in calls if c.startswith("docker container prune")], (
             f"a stopped container is the user's state, not cache: {calls}"
         )
+
+    @pytest.mark.parametrize("root_tier", [0, 3])
+    def test_the_docker_prune_is_not_tier_gated(self, tmp_path: Path, root_tier: int) -> None:
+        """The prune is deliberately not tier-gated.
+
+        Docker's storage is neither the checkout disk nor the root
+        filesystem's caches, so neither tier applies to it: the routine
+        pruned it on every tick. What keeps that safe is the SCOPE -
+        dangling objects only, and only the ones older than DOCKER_AGE -
+        and not a tier. The parameter that carried the data tier was
+        never read, and the comment promised a gate that was not there.
+        """
+        calls = self._prune_system(tmp_path, root_tier=root_tier)
+        self._assert_dangling_docker_prune_only(calls)
+
+    @pytest.mark.parametrize(("data_tier", "root_tier"), [(0, 0), (3, 0), (0, 3)])
+    def test_the_docker_prune_does_not_take_the_data_tier(
+        self, tmp_path: Path, data_tier: int, root_tier: int
+    ) -> None:
+        """Neither filesystem's tier governs the docker prune in sweep_once."""
+        calls = self._sweep_once(tmp_path, data_tier=data_tier, root_tier=root_tier)
+        self._assert_dangling_docker_prune_only(calls)
 
 
 class TestProcCollector:
@@ -2232,7 +2463,7 @@ class TestSystemPruneGuards:
             coredump_dir.mkdir(parents=True, exist_ok=True)
             env["COREDUMP_DIR"] = str(coredump_dir)
         result = subprocess.run(
-            ["bash", "-c", 'source "$CLEANUP_SCRIPT"; prune_system 2 0'],
+            ["bash", "-c", 'source "$CLEANUP_SCRIPT"; prune_system 2'],
             env=env,
             capture_output=True,
             text=True,
