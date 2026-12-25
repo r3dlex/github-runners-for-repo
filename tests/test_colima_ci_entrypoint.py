@@ -168,7 +168,7 @@ def test_register_only_reads_runner_token_file(runner_root: Path, tmp_path: Path
 
     assert result.returncode == 0, result.stderr
     assert (runner_root / "config.token").read_text() == "unset"
-    assert (runner_root / "config.token_file").read_text() == str(token_file)
+    assert (runner_root / "config.token_file").read_text() == "unset"
     assert not (runner_root / "run.token").exists()
     args = _args(runner_root)
     assert args[args.index("--token") + 1] == TOKEN
@@ -216,7 +216,7 @@ def test_normal_mode_fallback_unsets_token_before_exec_run_sh(runner_root: Path)
 
     assert result.returncode == 0, result.stderr
     assert (runner_root / ".runner").exists()
-    assert (runner_root / "config.token").read_text() == TOKEN
+    assert (runner_root / "config.token").read_text() == "unset"
     assert (runner_root / "run.token").read_text() == "unset"
     assert (runner_root / "run.token_file").read_text() == "unset"
     assert TOKEN not in result.stdout + result.stderr

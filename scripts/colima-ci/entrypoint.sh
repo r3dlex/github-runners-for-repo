@@ -67,6 +67,8 @@ if [[ ! -f .runner ]]; then
     exit 1
   fi
 
+  unset RUNNER_TOKEN RUNNER_TOKEN_FILE
+
   ./config.sh \
     --url "$runner_url" \
     --token "$token" \
@@ -77,7 +79,7 @@ if [[ ! -f .runner ]]; then
     --disableupdate \
     --replace
 
-  unset token RUNNER_TOKEN RUNNER_TOKEN_FILE
+  unset token
 fi
 
 if [[ "$register_only" -eq 1 ]]; then
