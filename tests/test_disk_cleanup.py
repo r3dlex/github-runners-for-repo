@@ -48,6 +48,46 @@ INSTALLER = (
 
 DAY = 86400.0
 
+# The identity the fixtures use for a runner account.
+#
+# It is SYNTHETIC on purpose. The installer treats a ROOT-owned runner
+# home specially — it looks for the runner service's unit and refuses
+# when there is none — so a fixture built out of "the user that runs the
+# test" asks a different question on a host where the tests run as root
+# than on a laptop. The fleet's containerised runners run their jobs as
+# root, and the suite was green on a laptop and red there for exactly
+# this reason.
+RUNNER_USER = "runneruser"
+
+
+# An `id` stub for the installer.
+#
+# The installer asks `id` whether the user a runner service unit names
+# EXISTS on this host — a unit can name an account that is not there,
+# and that is not a user to chown anything to. The fixtures use a
+# synthetic account, so the answer has to come from the sandbox and not
+# from the host's passwd database: otherwise the test only passes on a
+# host that happens to have an account with that name.
+#
+# The group query is answered too: the owner the installer resolves has
+# to carry a group, and the account is not in the host's database.
+def _id_stub(*users: str) -> str:
+    """Build an `id` stub that recognizes only the given synthetic users."""
+    if not users:
+        raise ValueError("_id_stub requires at least one user")
+    names = " | ".join(f"1:{user}:" for user in users)
+    groups = " | ".join(f"2:-gn:{user}" for user in users)
+    return (
+        'id() { case "$#:${1:-}:${2:-}" in '
+        f"{names}) return 0 ;; "
+        f"{groups}) printf '%s\\n' root ;; "
+        "*) return 1 ;; "
+        "esac; }; "
+    )
+
+
+SYNTHETIC_ID_STUB = _id_stub(RUNNER_USER)
+
 
 def _make_runnable(binary: Path) -> None:
     """Make a COPIED binary executable on macOS.
@@ -340,8 +380,15 @@ class TestRunnerPathFile:
                 "UNIT_DIR": str(home.parent / "units"),
             }
         )
+        script = (
+            'source "$INSTALLER"; '
+            f"dir_owner() {{ echo {RUNNER_USER}; }}; "
+            "dir_group() { echo root; }; "
+            'as_user() { shift; "$@"; }; '
+            "ensure_runner_path"
+        )
         result = subprocess.run(
-            ["bash", "-c", 'source "$INSTALLER"; ensure_runner_path'],
+            ["bash", "-c", script],
             env={**env, "INSTALLER": str(INSTALLER)},
             capture_output=True,
             text=True,
@@ -452,8 +499,15 @@ class TestRunnerPathFile:
                 "UNIT_DIR": str(home.parent / "units"),
             }
         )
+        script = (
+            'source "$INSTALLER"; '
+            f"dir_owner() {{ echo {RUNNER_USER}; }}; "
+            "dir_group() { echo root; }; "
+            'as_user() { shift; "$@"; }; '
+            "ensure_runner_path"
+        )
         result = subprocess.run(
-            ["bash", "-c", 'source "$INSTALLER"; ensure_runner_path'],
+            ["bash", "-c", script],
             env={**env, "INSTALLER": str(INSTALLER)},
             capture_output=True,
             text=True,
@@ -1154,6 +1208,7 @@ class TestRunnerOwnerDerivation:
             'source "$INSTALLER"; '
             f"dir_owner() {{ echo {home_owner}; }}; "
             "dir_group() { echo root; }; "
+            f"{SYNTHETIC_ID_STUB}"
             'runner_owner_and_group "${RUNNER_HOME_LIST[0]}"'
         )
         return subprocess.run(
@@ -1165,15 +1220,11 @@ class TestRunnerOwnerDerivation:
         )
 
     def test_root_owned_home_uses_the_runner_service_user(self, tmp_path: Path) -> None:
-        current_user = subprocess.run(
-            ["id", "-un"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-
-        result = self._resolve(tmp_path, "root", current_user)
+        result = self._resolve(tmp_path, "root", RUNNER_USER)
 
         assert result.returncode == 0, result.stderr
         resolved = result.stdout.strip().splitlines()[-1].split()
-        assert resolved[0] == current_user, (
+        assert resolved[0] == RUNNER_USER, (
             f"a root-owned runner home must resolve to the runner service's user, got {resolved}"
         )
 
@@ -1190,26 +1241,28 @@ class TestRunnerOwnerDerivation:
         assert "root-owned" in result.stderr and "root-owned" not in result.stdout
 
     def test_normal_owner_is_used_unchanged(self, tmp_path: Path) -> None:
-        current_user = subprocess.run(
-            ["id", "-un"], capture_output=True, text=True, check=True
-        ).stdout.strip()
+        """A home that belongs to an ordinary account is left alone.
 
-        result = self._resolve(tmp_path, current_user, None)
+        The owner is a SYNTHETIC name, not the account that happens to
+        run the test: on a host where the tests run as root the real
+        account IS root, and root is the one owner the installer treats
+        specially — it looks for the runner service's unit and refuses
+        when there is none. A fixture built out of "whoever runs the
+        test" therefore asks a different question on every host.
+        """
+        result = self._resolve(tmp_path, RUNNER_USER, None)
 
         assert result.returncode == 0, result.stderr
         resolved = result.stdout.strip().splitlines()[-1].split()
-        assert resolved[0] == current_user
+        assert resolved[0] == RUNNER_USER
 
     def test_service_unit_user_is_parsed_with_spaces(self, tmp_path: Path) -> None:
         unit_dir = tmp_path / "units"
         unit_dir.mkdir()
-        current_user = subprocess.run(
-            ["id", "-un"], capture_output=True, text=True, check=True
-        ).stdout.strip()
         runner_home = tmp_path / "runner"
         runner_home.mkdir(exist_ok=True)
         (unit_dir / "actions.runner.test.service").write_text(
-            f"[Service]\nUser = {current_user}\nWorkingDirectory={runner_home}\n"
+            f"[Service]\nUser = {RUNNER_USER}\nWorkingDirectory={runner_home}\n"
         )
         env = os.environ.copy()
         env.update(
@@ -1220,7 +1273,7 @@ class TestRunnerOwnerDerivation:
                 "INSTALLER": str(INSTALLER),
             }
         )
-        script = 'source "$INSTALLER"; runner_service_user "$RUNNER_HOMES"'
+        script = f'source "$INSTALLER"; {SYNTHETIC_ID_STUB} runner_service_user "$RUNNER_HOMES"'
         result = subprocess.run(
             ["bash", "-c", script],
             env=env,
@@ -1228,7 +1281,7 @@ class TestRunnerOwnerDerivation:
             text=True,
             check=False,
         )
-        assert result.stdout.strip() == current_user
+        assert result.stdout.strip() == RUNNER_USER
 
     def test_runner_service_user_is_the_unit_for_that_home(self, tmp_path: Path) -> None:
         """The first unit on the host is not every runner's unit."""
@@ -2772,12 +2825,6 @@ class TestInstallerIdentity:
     """
 
     @staticmethod
-    def _current_user() -> str:
-        return subprocess.run(
-            ["id", "-un"], capture_output=True, text=True, check=True
-        ).stdout.strip()
-
-    @staticmethod
     def _runner_unit(unit_dir: Path, runner_home: Path, user: str | None = None) -> None:
         unit_dir.mkdir(parents=True, exist_ok=True)
         if user is None:
@@ -2816,27 +2863,33 @@ class TestInstallerIdentity:
         the owner of the runner home, which is root in exactly that
         case.
         """
-        user = self._current_user()
         runner_home = tmp_path / "runner"
         runner_home.mkdir()
         path_file = runner_home / ".path"
         path_file.write_text("/usr/bin\n")
         unit_dir = tmp_path / "units"
-        self._runner_unit(unit_dir, runner_home, user)
+        self._runner_unit(unit_dir, runner_home, RUNNER_USER)
         install_dir = tmp_path / "verify"
         install_dir.mkdir()
+        record = tmp_path / "record.txt"
+        users = tmp_path / "users.txt"
 
         env = self._env(
             tmp_path,
             RUNNER_HOMES=str(runner_home),
             UNIT_DIR=str(unit_dir),
             INSTALL_PATH=str(install_dir / "runner-disk-cleanup.sh"),
+            RECORD=str(record),
+            USERS=str(users),
         )
         script = (
             'source "$INSTALLER"; SUDO=""; '
             # The runner home is root-owned: the case the installer repairs.
             "dir_owner() { echo root; }; "
             "dir_group() { echo root; }; "
+            f"{SYNTHETIC_ID_STUB}"
+            'as_user() { printf "%s\\n" "$1" >> "$USERS"; '
+            'printf "%s\\n" "$*" >> "$RECORD"; shift; "$@"; }; '
             "ensure_runner_path"
         )
         result = subprocess.run(
@@ -2848,10 +2901,16 @@ class TestInstallerIdentity:
         )
 
         assert result.returncode == 0, result.stdout + result.stderr
-        assert path_file.stat().st_uid == os.getuid(), (
-            "the .path file has to belong to the runner service's user, "
-            f"not to uid {path_file.stat().st_uid}"
+        recorded_users = users.read_text().splitlines()
+        assert recorded_users and set(recorded_users) == {RUNNER_USER}, (
+            f"the .path file has to be written as {RUNNER_USER}, got {recorded_users!r}"
         )
+        recorded = record.read_text()
+        assert "mktemp" in recorded, recorded
+        assert "chmod -- 0644" in recorded, recorded
+        assert "mv -f --" in recorded, recorded
+        mode = path_file.stat().st_mode & 0o777
+        assert mode == 0o644, f"the .path file must preserve 0o644 permissions, got {oct(mode)}"
         assert str(install_dir) in path_file.read_text()
 
     def test_the_runner_unit_is_found_in_the_systemd_unit_directories(self, tmp_path: Path) -> None:
@@ -2861,22 +2920,23 @@ class TestInstallerIdentity:
         unit directory is elsewhere (an isolated verification) still has
         to find the unit that names the user the runner runs as.
         """
-        user = self._current_user()
         runner_home = tmp_path / "runner"
         runner_home.mkdir()
         unit_dir = tmp_path / "units"
         unit_dir.mkdir()
         live_units = tmp_path / "live-units"
-        self._runner_unit(live_units, runner_home, user)
+        self._runner_unit(live_units, runner_home, RUNNER_USER)
 
         env = self._env(
             tmp_path,
             RUNNER_HOMES=str(runner_home),
             UNIT_DIR=str(unit_dir),
+            LIVE_UNITS=str(live_units),
         )
         script = (
             'source "$INSTALLER"; SUDO=""; '
-            f'LIVE_SYSTEMD_UNIT_DIRS="{live_units}"; '
+            f"{SYNTHETIC_ID_STUB}"
+            'LIVE_SYSTEMD_UNIT_DIRS="$LIVE_UNITS"; '
             'runner_service_user "${RUNNER_HOME_LIST[0]}"'
         )
         result = subprocess.run(
@@ -2888,7 +2948,7 @@ class TestInstallerIdentity:
         )
 
         assert result.returncode == 0, result.stdout + result.stderr
-        assert result.stdout.strip() == user, (
+        assert result.stdout.strip() == RUNNER_USER, (
             f"the runner's unit has to be found where systemd reads it, got {result.stdout!r}"
         )
 
@@ -2908,6 +2968,8 @@ class TestInstallerIdentity:
         env = self._env(tmp_path, RUNNER_HOMES=str(runner_home))
         script = (
             'source "$INSTALLER"; SUDO=""; '
+            f"dir_owner() {{ echo {RUNNER_USER}; }}; "
+            "dir_group() { echo root; }; "
             # The chown is not what is under test, and the test does not
             # run as root.
             "chown() { :; }; "
@@ -2926,10 +2988,11 @@ class TestInstallerIdentity:
             check=False,
         )
 
+        output = result.stdout + result.stderr
         assert result.returncode != 0, (
-            "credentials that cannot be tightened must fail the install: " + result.stdout
+            "credentials that cannot be tightened must fail the install: " + output
         )
-        assert ".credentials" in result.stdout + result.stderr
+        assert ".credentials" in output and "could not restrict" in output
 
     def test_the_work_directories_that_cannot_be_created_are_reported(self, tmp_path: Path) -> None:
         """A swallowed mkdir is a silent "assigned, zero steps".
@@ -2945,7 +3008,14 @@ class TestInstallerIdentity:
         (runner_home / "_work" / "_tool").write_text("not a directory\n")
 
         env = self._env(tmp_path, RUNNER_HOMES=str(runner_home))
-        script = 'source "$INSTALLER"; SUDO=""; chown() { :; }; fix_runner_ownership'
+        script = (
+            'source "$INSTALLER"; SUDO=""; '
+            f"dir_owner() {{ echo {RUNNER_USER}; }}; "
+            "dir_group() { echo root; }; "
+            'as_user() { shift; "$@"; }; '
+            "chown() { :; }; "
+            "fix_runner_ownership"
+        )
         result = subprocess.run(
             ["bash", "-c", script],
             env=env,
@@ -2955,6 +3025,7 @@ class TestInstallerIdentity:
         )
 
         output = result.stdout + result.stderr
+        assert result.returncode == 0, output
         assert "WARN:" in output and "could not create" in output and "_tool" in output, (
             "a work directory that could not be created has to be reported: " + output
         )
@@ -2967,17 +3038,17 @@ class TestInstallerIdentity:
         `.path` file, so its name has to be one the installer alone
         picked.
         """
-        user = self._current_user()
         runner_home = tmp_path / "runner"
         runner_home.mkdir()
         path_file = runner_home / ".path"
         path_file.write_text("/usr/bin\n")
         path_file.chmod(0o644)
         unit_dir = tmp_path / "units"
-        self._runner_unit(unit_dir, runner_home, user)
+        self._runner_unit(unit_dir, runner_home, RUNNER_USER)
         install_dir = tmp_path / "verify"
         install_dir.mkdir()
         record = tmp_path / "record.txt"
+        users = tmp_path / "users.txt"
 
         env = self._env(
             tmp_path,
@@ -2985,12 +3056,15 @@ class TestInstallerIdentity:
             UNIT_DIR=str(unit_dir),
             INSTALL_PATH=str(install_dir / "runner-disk-cleanup.sh"),
             RECORD=str(record),
+            USERS=str(users),
         )
         script = (
             'source "$INSTALLER"; SUDO=""; '
-            # Keep the original and record what the installer asks for.
-            "eval \"$(declare -f as_user | sed '1s/^as_user/as_user_orig/')\"; "
-            'as_user() { printf "%s\\n" "$*" >> "$RECORD"; as_user_orig "$@"; }; '
+            "dir_owner() { echo root; }; "
+            "dir_group() { echo root; }; "
+            f"{SYNTHETIC_ID_STUB}"
+            'as_user() { printf "%s\\n" "$1" >> "$USERS"; '
+            'printf "%s\\n" "$*" >> "$RECORD"; shift; "$@"; }; '
             "ensure_runner_path"
         )
         result = subprocess.run(
@@ -3002,6 +3076,8 @@ class TestInstallerIdentity:
         )
 
         assert result.returncode == 0, result.stdout + result.stderr
+        recorded_users = users.read_text().splitlines()
+        assert recorded_users and set(recorded_users) == {RUNNER_USER}, recorded_users
         recorded = record.read_text()
         assert "mktemp" in recorded, (
             f"the temp file has to be created with mktemp, the installer asked for: {recorded!r}"
@@ -3017,14 +3093,13 @@ class TestInstallerIdentity:
         assert mode == 0o644, f"the .path file must preserve 0o644 permissions, got {oct(mode)}"
 
     def test_sandbox_runner_service_user_honors_systemd_unit_dirs(self, tmp_path: Path) -> None:
-        user = self._current_user()
         sandbox_root = tmp_path / "sandbox"
         runner_home = sandbox_root / "runner"
         runner_home.mkdir(parents=True)
         unit_dir = sandbox_root / "units"
         unit_dir.mkdir()
         systemd_dir = sandbox_root / "systemd"
-        self._runner_unit(systemd_dir, runner_home, user)
+        self._runner_unit(systemd_dir, runner_home, RUNNER_USER)
         live_dir = tmp_path / "live-systemd"
         self._runner_unit(live_dir, runner_home, "nobody")
 
@@ -3036,10 +3111,14 @@ class TestInstallerIdentity:
             UNIT_DIR=str(unit_dir),
             INSTALL_PATH=str(sandbox_root / "bin" / "runner-disk-cleanup.sh"),
             SYSTEMD_UNIT_DIRS=str(systemd_dir),
+            LIVE_DIR=str(live_dir),
         )
+        # Recognize `nobody` too so sub-case 2 proves LIVE_SYSTEMD_UNIT_DIRS
+        # was ignored rather than failing because `id nobody` was stubbed out.
         script = (
             'source "$INSTALLER"; '
-            f'LIVE_SYSTEMD_UNIT_DIRS="{live_dir}"; '
+            f"{_id_stub(RUNNER_USER, 'nobody')}"
+            'LIVE_SYSTEMD_UNIT_DIRS="$LIVE_DIR"; '
             'runner_service_user "${RUNNER_HOME_LIST[0]}"'
         )
         result = subprocess.run(
@@ -3051,7 +3130,7 @@ class TestInstallerIdentity:
         )
 
         assert result.returncode == 0, result.stdout + result.stderr
-        assert result.stdout.strip().splitlines()[-1] == user, (
+        assert result.stdout.strip().splitlines()[-1] == RUNNER_USER, (
             "SANDBOX=1 must scan SYSTEMD_UNIT_DIRS instead of LIVE_SYSTEMD_UNIT_DIRS, "
             f"got {result.stdout!r}"
         )
@@ -3066,6 +3145,7 @@ class TestInstallerIdentity:
             UNIT_DIR=str(unit_dir),
             INSTALL_PATH=str(sandbox_root / "bin" / "runner-disk-cleanup.sh"),
             SYSTEMD_UNIT_DIRS="",
+            LIVE_DIR=str(live_dir),
         )
         ignored_result = subprocess.run(
             ["bash", "-c", script],
@@ -3095,7 +3175,13 @@ class TestInstallerIdentity:
         (runner_home / ".credentials").symlink_to(outside_target)
 
         env = self._env(tmp_path, RUNNER_HOMES=str(runner_home))
-        script = 'source "$INSTALLER"; SUDO=""; chown() { :; }; fix_runner_ownership'
+        script = (
+            'source "$INSTALLER"; SUDO=""; '
+            f"dir_owner() {{ echo {RUNNER_USER}; }}; "
+            "dir_group() { echo root; }; "
+            "chown() { :; }; "
+            "fix_runner_ownership"
+        )
         result = subprocess.run(
             ["bash", "-c", script],
             env=env,
@@ -3104,10 +3190,9 @@ class TestInstallerIdentity:
             check=False,
         )
 
-        assert result.returncode != 0, (
-            f"symlinked .credentials must fail closed: {result.stdout + result.stderr}"
-        )
-        assert ".credentials" in result.stdout + result.stderr
+        output = result.stdout + result.stderr
+        assert result.returncode != 0, f"symlinked .credentials must fail closed: {output}"
+        assert ".credentials" in output and "refusing symlinked credential file" in output
         assert (outside_target.stat().st_mode & 0o777) == 0o644, (
             "symlink target permissions must not be modified, "
             f"got {oct(outside_target.stat().st_mode & 0o777)}"
