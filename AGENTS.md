@@ -614,10 +614,11 @@ filled up. The rules now are:
   that canonicalizes to a live systemd directory, the live install
   path, or a live runner home is refused even in a sandbox.
 - **Without `SANDBOX`**, a run is either entirely **LIVE** (the live
-  default for all three knobs) or entirely **ISOLATED** (its units go
-  to a directory systemd does not read). A **mix is refused before
-  anything is written**, and the refusal does not care whether
-  `RUNNER_HOMES` was named:
+  `INSTALL_PATH` and a live systemd `UNIT_DIR`, using either the default
+  fleet layout or an explicit `--live` host-layout override) or entirely
+  **ISOLATED** (its units go to a directory systemd does not read, and
+  both `INSTALL_PATH` and `RUNNER_HOMES` are non-default). A **mix is
+  refused before anything is written**:
   - the install *directory* changed but the runner homes did not — the
     run would write that directory into the LIVE runners' `.path` file;
   - the install *path* changed while `UNIT_DIR` is still a live systemd
@@ -626,9 +627,40 @@ filled up. The rules now are:
   - `UNIT_DIR` is not a systemd directory while the install path is
     still the live one — enabling the timer would enable the LIVE
     `runner-disk-cleanup.timer`;
-  - the runner homes changed but `INSTALL_PATH` and `UNIT_DIR` did not —
-    the run would overwrite the LIVE routine, rewrite the LIVE unit and
-    start the LIVE timer.
+  - host configuration (`RUNNER_HOMES`, `HOME_DIR`, or `DATA_MOUNT`, via
+    environment variables or `--runner-homes` / `--home-dir` /
+    `--data-mount`) changed while `INSTALL_PATH` and `UNIT_DIR` stay at
+    the live defaults **without `--live`** — an ambient or scratch
+    override would overwrite the LIVE routine, rewrite the LIVE unit and
+    start the LIVE timer. Real live hosts whose layout differs from the
+    default fleet pass `--live` explicitly (`--live` is refused with
+    `SANDBOX=1` or with a non-live `INSTALL_PATH` / `UNIT_DIR`).
+- **Host configuration is persisted into `runner-disk-cleanup.service`.**
+  When `RUNNER_HOMES`, `HOME_DIR`, or `DATA_MOUNT` is overridden,
+  `install_units` resolves relative paths to canonical absolute paths,
+  refuses unit-unsafe characters (quotes, backslashes, `%`, `$`,
+  backticks, CR/LF), and writes double-quoted
+  `Environment="KEY=VALUE"` lines directly into
+  `runner-disk-cleanup.service` so the 15-minute timer sweeps that
+  host's layout (including space-separated `RUNNER_HOMES` lists) rather
+  than falling back to the default fleet paths.
+- **Explicitly empty `RUNNER_HOMES=""` means zero native runner homes**
+  (Docker-only hosts). Both `cleanup-host-disk.sh` and
+  `install-disk-cleanup.sh` expand `${RUNNER_HOMES-$DEFAULT_RUNNER_HOMES}`
+  (no colon) so an unset `RUNNER_HOMES` uses the default fleet homes
+  while `RUNNER_HOMES=""` sweeps zero native runner directories (no
+  missing-home warnings; caches, system directories, and dangling Docker
+  images/build cache still sweep) and skips runner ownership,
+  writability, and `.path` updates during installation.
+- **`systemctl` unit commands take unit basenames, never file paths.**
+  Once `is_systemd_unit_dir "$UNIT_DIR"` passes and `systemctl
+  daemon-reload` completes, `enable_timer` and `run_once` verify via
+  `systemctl show -p FragmentPath -- <unit>` that systemd loaded the
+  exact unit file written in `UNIT_DIR` (failing closed if shadowed by a
+  higher-priority directory) and then pass `runner-disk-cleanup.timer`
+  and `runner-disk-cleanup.service` by basename: systemd 255 treats a
+  leading-slash argument to `systemctl start` as a filesystem mount path
+  (`.mount`) rather than a `.service` unit.
 - **`SYSTEMD_UNIT_DIRS` cannot retarget the live check.** The directories
   systemd reads are hard-coded. A non-sandbox run that sets the variable
   is refused: it used to be the whole answer to "is this a live unit
