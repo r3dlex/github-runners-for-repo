@@ -3,7 +3,7 @@ id: ARCH-003
 title: uv is the only Python toolchain
 domain: toolchain
 rules: true
-files: ["pyproject.toml", "uv.lock", "tools/", ".github/workflows/*.yml"]
+files: ["pyproject.toml", "uv.lock", "tools/**", ".github/workflows/*.yml", ".github/workflows/*.yaml", ".archgate/adrs/ARCH-003-*"]
 ---
 
 # ARCH-003 — uv is the only Python toolchain
@@ -24,15 +24,20 @@ lockfile. `tools/pipeline_runner/` is deleted.
 1. **No Poetry.** `[tool.poetry.*]` blocks in `pyproject.toml` are
    removed; the project uses PEP 621 `[project]` instead.
 2. **No `poetry.lock`.** It is deleted from the repo and from CI.
-3. **No `tools/pipeline_runner/`.** It is deleted. The 4 baseline
-   workflows (`lint`, `test`, `coverage`, `build`) are rewritten to
-   use `astral-sh/setup-uv@v4` + `uv run`.
+3. **No `tools/pipeline_runner/` and no workflow `pip install`.**
+   `tools/pipeline_runner/` is deleted. Python CI workflows use
+   `astral-sh/setup-uv@v4` + `uv sync --frozen` + `uv run` (or
+   stdlib-only `python`/`python3` for zero-dependency probes such as
+   `tools/check_pr_link.py` and `tools/ci_queue_probe.py`), never
+   `pip install` or `python -m pip`.
 4. **`uv.lock` is tracked.** Same reproducibility rule as `poetry.lock`
    was.
 
-The companion rule (`no-poetry-references`) greps tracked files for
-the literal string `poetry` and reports a violation if any matches
-outside this ADR's own `Context` section.
+The companion rule (`no-poetry-references`) greps scoped tracked files
+for `poetry` (excluding `.archgate/`) and scans
+`.github/workflows/*.{yml,yaml}` for `pip install` / `-m pip` so ad-hoc
+`pip` invocations cannot bypass `uv.lock` or fail on PEP 668
+externally-managed runners (#72).
 
 ## Do's and Don'ts
 
@@ -47,12 +52,15 @@ outside this ADR's own `Context` section.
 **Don't:**
 
 - Don't add `poetry` or `pipenv` to the dev environment.
+- Don't invoke `pip install` or `python -m pip` in `.github/workflows/*.yml`
+  — install dependencies via `uv sync --frozen` or keep workflow helper
+  scripts stdlib-only.
 - Don't check in a `requirements.txt` — `uv.lock` is the source of
   truth.
 
 ## Implementation Pattern
 
-Good example — `pyproject.toml` PEP 621 form:
+Good example — `pyproject.toml` PEP 621 + PEP 735 form:
 
 ```toml
 [project]
@@ -60,13 +68,16 @@ name = "github-runners-for-repo"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
-  "requests>=2.32",
-  "python-dotenv>=1.1",
-  "docker>=7.1",
+    "requests>=2.32,<3",
+    "python-dotenv>=1.1,<2",
 ]
 
-[project.optional-dependencies]
-dev = ["pytest>=8.4", "pytest-cov>=6.0", "ruff>=0.12"]
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3,<10",
+    "pytest-cov>=6.0,<7",
+    "ruff>=0.12,<1",
+]
 ```
 
 Bad example — Poetry block reintroduced:
@@ -94,10 +105,12 @@ if `uv` is not on PATH. Mitigated by the install instructions in
 
 **Automated:**
 
-- `.archgate/adrs/ARCH-003-uv-only-toolchain.rules.ts` — greps for
-  `poetry` in tracked files.
-- `tools/check_no_poetry.sh` (a future addition) — fails the build if
-  a Poetry block reappears in `pyproject.toml`.
+- `.archgate/adrs/ARCH-003-uv-only-toolchain.rules.ts` — greps scoped
+  tracked files for `poetry` and scans `.github/workflows/*.{yml,yaml}`
+  for `pip install` / `-m pip`.
+- `tests/test_check_pr_link.py` — verifies `tools/check_pr_link.py`
+  runs under `python -S` (stdlib-only) and `pr-issue-link.yml` contains
+  no `pip install` or `-m pip`.
 
 **Manual:**
 

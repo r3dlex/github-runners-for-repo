@@ -3,7 +3,7 @@ id: ARCH-002
 title: Main branch protection
 domain: governance
 rules: true
-files: [".github/CODEOWNERS", "docs/branch-protection.md"]
+files: [".github/CODEOWNERS", "docs/branch-protection.md", ".archgate/adrs/ARCH-002-*"]
 ---
 
 # ARCH-002 — Main branch protection
@@ -48,7 +48,8 @@ Branch protection on `main` enforces the following policy:
 
 The exact `gh api` payload and the rollback snippet live in
 `docs/branch-protection.md`. The companion rule asserts
-`.github/CODEOWNERS` exists.
+`.github/CODEOWNERS` and `docs/branch-protection.md` exist and are
+non-empty.
 
 **Single-maintainer caveat:** in a single-owner repo the 1-review rule
 is a trace step, not a separation-of-duties gate. Safety is provided

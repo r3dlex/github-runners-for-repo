@@ -3,7 +3,7 @@ id: ARCH-001
 title: PR-only with mandatory issue link
 domain: governance
 rules: true
-files: [".github/PULL_REQUEST_TEMPLATE.md", ".github/ISSUE_TEMPLATE/"]
+files: [".github/PULL_REQUEST_TEMPLATE.md", ".github/ISSUE_TEMPLATE/**", ".archgate/adrs/ARCH-001-*"]
 ---
 
 # ARCH-001 — PR-only with mandatory issue link
@@ -26,9 +26,11 @@ via `Closes #N`, `Fixes #N`, or `Resolves #N`.
 3. **PR template pre-populates the field.** Opening a new PR shows the
    "Linked issue" line from `.github/PULL_REQUEST_TEMPLATE.md`.
 
-The companion rule (`pr-template-and-issue-templates-exist`) asserts the
-two template files exist; the live check is performed by the
-`pr-issue-link` GH Actions workflow.
+The companion rule (`pr-template-and-issue-templates-exist`) asserts
+`.github/PULL_REQUEST_TEMPLATE.md` (with its `Linked issue` prompt) and
+`.github/ISSUE_TEMPLATE/{bug,feature}.md` exist and are populated; the
+live linkage check is performed by the `pr-issue-link` GH Actions
+workflow.
 
 ## Do's and Don'ts
 
@@ -90,8 +92,9 @@ silently break the check. Mitigated by a small unit test in
 **Automated:**
 
 - `.archgate/adrs/ARCH-001-pr-only-and-issue-link.rules.ts` —
-  asserts `.github/PULL_REQUEST_TEMPLATE.md` and
-  `.github/ISSUE_TEMPLATE/` exist.
+  asserts `.github/PULL_REQUEST_TEMPLATE.md`,
+  `.github/ISSUE_TEMPLATE/bug.md`, and
+  `.github/ISSUE_TEMPLATE/feature.md` exist and are non-empty.
 - `.github/workflows/pr-issue-link.yml` — runs
   `python tools/check_pr_link.py` on every PR push.
 

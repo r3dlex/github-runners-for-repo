@@ -3,9 +3,9 @@
 Local safety rules for this repo. Keep this file short.
 
 ## 1. Operational state stays out of git
-- Do not commit `.omc/**` except `.omc/skills/**` (the intentional committable exception per global CLAUDE.md).
+- Keep transient `.omc/` operational state out of git (`.omc/{state,sessions,handoffs}/`, `.omc/project-memory.json`, `.omc/template-version.json`, and local `.omc/wiki/` output ignored via `.gitignore` / `.omc/.gitignore`); stateless `.omc/{drafts,plans,research,specs,wiki}/` artifacts (AC-19) and `.omc/skills/**` are tracked.
 - Do not commit `.omx/**`.
-- These belong in `.gitignore` before any PR touches them.
+- Transient paths belong in `.gitignore` before any PR touches them.
 
 ## 2. No host policy mutation without explicit opt-in
 - Treat GitHub / ADO / GitLab / Jira branch and policy settings as checklist output by default.

@@ -19,7 +19,9 @@
       "required_reviews": 1,
       "required_checks": [
         "lint",
-        "test",
+        "test (3.11)",
+        "test (3.12)",
+        "test (3.13)",
         "coverage",
         "build",
         "archgate",
@@ -59,8 +61,9 @@
       "description": "Operates a self-hosted runner fleet — machines, systemd/launchd services, scheduled jobs, GH API tokens. State lives in env files, runner directories, and GitHub registration tokens.",
       "shape": "ops",
       "entry_points": [
-        "scripts/provision-host.sh",
-        "gh-runners provision|install|configure|start|stop|status|remove"
+        "github_runners_for_repo/scripts/provision-host.sh",
+        "scripts/provision-colima-ci.sh",
+        "gh-runners provision|install|configure|start|stop|status|labels|remove"
       ],
       "consumers": ["self-hosted GitHub Actions fleet", "r3dlex org runners"],
       "evidence": [

@@ -7,13 +7,11 @@ export default {
         "Main branch must have at least one required status check (per ARCH-005 stacked-PR phasing)",
       severity: "error",
       async check(ctx) {
-        // Static check: at least one GH Actions workflow defines a
-        // `pull_request` or `push` trigger on main, AND the
-        // docs/branch-protection.md file exists documenting the policy.
-        // The companion dynamic check (the live `gh api` call against
-        // the protection object) is performed in the
-        // `scripts/check_branch_protection.sh` script (out of scope for
-        // archgate which evaluates static files only).
+        // Static check: docs/branch-protection.md exists and documents
+        // `required_status_checks`. Live verification against GitHub's
+        // branch-protection endpoint uses the `gh api` commands recorded
+        // in docs/branch-protection.md (archgate evaluates static
+        // repository files only).
 
         let policyDoc: string | null = null;
         try {
@@ -32,7 +30,7 @@ export default {
             message:
               "ARCH-005 requires docs/branch-protection.md to document the required status checks policy. Add a 'Required status checks' section.",
             file: "docs/branch-protection.md",
-            fix: "Add a 'Required status checks' section to docs/branch-protection.md that names the 8 required contexts (lint, test, coverage, build, archgate, pr-issue-link, ty, deptry-pip-audit).",
+            fix: "Add a 'Required status checks' section to docs/branch-protection.md that names the 10 required contexts across the 8 logical gates (lint, test (3.11), test (3.12), test (3.13), coverage, build, archgate, pr-issue-link, ty, deptry-pip-audit).",
           });
         }
       },
