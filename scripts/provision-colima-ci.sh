@@ -18,7 +18,10 @@
 #     the whole VM (the 2026-12-19 Stryker OOM on the Precision host).
 #
 # Usage (mint a registration token first — one token registers all N; the
-# command substitution keeps it out of the shell history and the process list):
+# command substitution keeps it out of shell history and host argv, and each
+# new container is registered by a one-shot --rm --register-only container fed
+# over stdin via the bash builtin printf before starting the long-lived
+# container with no RUNNER_TOKEN in its env, args, mounts, or docker inspect):
 #   RUNNER_TOKEN="$(gh api -X POST /orgs/r3dlex/actions/runners/registration-token --jq .token)" \
 #   RUNNER_START_INDEX=9 ./scripts/provision-colima-ci.sh
 #
@@ -52,7 +55,8 @@ RUNNER_COUNT="${RUNNER_COUNT:-4}"
 RUNNER_NAME_PREFIX="${RUNNER_NAME_PREFIX:-r3dlex-linux-x64-}"
 RUNNER_START_INDEX="${RUNNER_START_INDEX:?RUNNER_START_INDEX is required — the org-wide runner number of this host}"
 RUNNER_LABELS="${RUNNER_LABELS:-ubuntu-latest}"
-RUNNER_TOKEN="${RUNNER_TOKEN:-}"
+_runner_token="${RUNNER_TOKEN:-}"
+unset RUNNER_TOKEN
 CONTAINER_MEMORY="${CONTAINER_MEMORY:-6g}"
 CONTAINER_MEMORY_SWAP="${CONTAINER_MEMORY_SWAP:-8g}"
 
@@ -62,6 +66,10 @@ die() { echo "::error::$*" >&2; exit 1; }
 # are non-root by construction, and a root shell here is a misconfiguration
 # waiting to leak into the fleet.
 [[ "$(id -u)" -ne 0 ]] || die "run as a normal user, not root"
+
+[[ "$(uname -m)" == "x86_64" ]] || die "unsupported host architecture '$(uname -m)' — this script builds an x86_64 runner image (actions-runner linux-x64 and gh linux_amd64)"
+[[ "$RUNNER_COUNT" =~ ^[0-9]+$ ]] || die "RUNNER_COUNT must be a non-negative integer (got '$RUNNER_COUNT')"
+[[ "$RUNNER_START_INDEX" =~ ^[0-9]+$ ]] || die "RUNNER_START_INDEX must be a non-negative integer (got '$RUNNER_START_INDEX')"
 
 command -v colima >/dev/null 2>&1 || die "colima is not installed (https://github.com/abiosoft/colima)"
 command -v docker >/dev/null 2>&1 || die "docker CLI is not installed"
@@ -85,8 +93,10 @@ mountType: virtiofs
 EOF
   echo "wrote fresh $COLIMA_YAML"
 else
-  grep -q "^mountType: virtiofs" "$COLIMA_YAML" || echo "note: $COLIMA_YAML exists but has no virtiofs mountType — adjust and restart colima"
-  grep -q "^cpu: $COLIMA_CPU" "$COLIMA_YAML" || echo "note: $COLIMA_YAML exists with a different cpu value — adjust and restart colima"
+  grep -qxF "mountType: virtiofs" "$COLIMA_YAML" || echo "note: $COLIMA_YAML exists but has no virtiofs mountType — adjust and restart colima"
+  grep -qxF "cpu: ${COLIMA_CPU}" "$COLIMA_YAML" || echo "note: $COLIMA_YAML exists with a different cpu value (want ${COLIMA_CPU}) — adjust and restart colima"
+  grep -qxF "memory: ${COLIMA_MEMORY}" "$COLIMA_YAML" || echo "note: $COLIMA_YAML exists with a different memory value (want ${COLIMA_MEMORY}) — adjust and restart colima"
+  grep -qxF "disk: ${COLIMA_DISK}" "$COLIMA_YAML" || echo "note: $COLIMA_YAML exists with a different disk value (want ${COLIMA_DISK}) — disk only applies at VM creation time"
 fi
 
 # The start is the one step whose failure output matters most (VM sizing,
@@ -105,11 +115,11 @@ docker build -t "$IMAGE_TAG" "$SCRIPT_DIR/colima-ci"
 # pipefail a `docker ps | grep -q` that matches early can report docker's
 # SIGPIPE instead of the match, and a container would be taken for missing.
 existing="$(docker ps -a --format '{{.Names}}')"
-has_container() { grep -qx "$1" <<<"$existing"; }
+has_container() { grep -qxF -- "$1" <<<"$existing"; }
 
-needs_token=0
-for ((i = 0; i < RUNNER_COUNT; i++)); do
-  idx=$((RUNNER_START_INDEX + i))
+missing_names=()
+for ((i = 0; i < 10#$RUNNER_COUNT; i++)); do
+  idx=$((10#$RUNNER_START_INDEX + i))
   name="${RUNNER_NAME_PREFIX}${idx}"
   if has_container "$name"; then
     echo "container $name exists — bringing memory caps to $CONTAINER_MEMORY/$CONTAINER_MEMORY_SWAP"
@@ -119,60 +129,85 @@ for ((i = 0; i < RUNNER_COUNT; i++)); do
     fi
     continue
   fi
-  needs_token=1
+  missing_names+=("$name")
 done
 
-if [[ "$needs_token" -eq 1 ]]; then
-  [[ -n "$RUNNER_TOKEN" ]] || die "RUNNER_TOKEN is required to register new containers (mint one with: gh api -X POST /orgs/$GITHUB_ORG/actions/runners/registration-token --jq .token)"
+if [[ "${#missing_names[@]}" -gt 0 ]]; then
+  [[ -n "$_runner_token" ]] || die "RUNNER_TOKEN is required to register new containers (mint one with: gh api -X POST /orgs/$GITHUB_ORG/actions/runners/registration-token --jq .token)"
+
+  for name in "${missing_names[@]}"; do
+    vol="${name}-runner"
+    echo "registering container $name ($IMAGE_TAG) via one-shot stdin container"
+    # Register in a short-lived --rm container fed over stdin (printf is a bash
+    # builtin), so RUNNER_TOKEN never enters host argv, docker inspect, or the
+    # long-lived container's /proc/1/environ where jobs could read it.
+    # To force a fresh re-registration after deleting the runner on GitHub,
+    # remove both the container and its state volume:
+    #   docker rm -f "$name" && docker volume rm "$vol"
+    printf '%s\n' "$_runner_token" | docker run --rm -i \
+      -e "RUNNER_URL=https://github.com/$GITHUB_ORG" \
+      -e "RUNNER_NAME=$name" \
+      -e "RUNNER_LABELS=$RUNNER_LABELS" \
+      -v "$vol:/home/runner/actions-runner" \
+      "$IMAGE_TAG" --register-only
+
+    echo "launching container $name ($IMAGE_TAG)"
+    # --init: a PID 1 that forwards SIGTERM and reaps the zombies jobs leave
+    # behind. No RUNNER_TOKEN is passed in env, args, mounts, or docker inspect.
+    docker run -d --name "$name" --restart unless-stopped --init \
+      --memory "$CONTAINER_MEMORY" --memory-swap "$CONTAINER_MEMORY_SWAP" \
+      -v "$vol:/home/runner/actions-runner" \
+      "$IMAGE_TAG"
+  done
 fi
-
-for ((i = 0; i < RUNNER_COUNT; i++)); do
-  idx=$((RUNNER_START_INDEX + i))
-  name="${RUNNER_NAME_PREFIX}${idx}"
-  has_container "$name" && continue
-  echo "launching container $name ($IMAGE_TAG)"
-  # --init: a PID 1 that forwards SIGTERM and reaps the zombies jobs leave
-  # behind. The token lives on in the container config (`docker inspect`),
-  # which only the docker socket can read — the entrypoint keeps it out of
-  # the runner's own environment, which is the part jobs can see.
-  docker run -d --name "$name" --restart unless-stopped --init \
-    --memory "$CONTAINER_MEMORY" --memory-swap "$CONTAINER_MEMORY_SWAP" \
-    -e RUNNER_URL="https://github.com/$GITHUB_ORG" \
-    -e RUNNER_TOKEN="$RUNNER_TOKEN" \
-    -e RUNNER_NAME="$name" \
-    -e RUNNER_LABELS="$RUNNER_LABELS" \
-    "$IMAGE_TAG"
-done
+unset _runner_token
 
 # --- 4. Autostart after host reboot ------------------------------------------
 # A user manager only exists once the user logs in — or always, when
 # lingering is on for the account. Without it this unit never runs at boot,
 # so the script says so instead of reporting an autostart that is not there.
 UNIT="$HOME/.config/systemd/user/colima.service"
-if [[ ! -f "$UNIT" ]]; then
-  mkdir -p "$(dirname "$UNIT")"
-  # No After=/Wants= on network-online.target: that is a system target, and
-  # a user unit cannot depend on it. colima start waits for the network
-  # itself.
-  cat > "$UNIT" <<EOF
+unit_dir="$(dirname "$UNIT")"
+mkdir -p "$unit_dir"
+colima_bin="$(command -v colima)"
+unit_tmp="$(mktemp "$unit_dir/.colima.service.XXXXXX")"
+cleanup_unit_tmp() { [[ -n "${unit_tmp:-}" ]] && rm -f "$unit_tmp"; }
+trap cleanup_unit_tmp EXIT
+# No After=/Wants= on network-online.target: that is a system target, and
+# a user unit cannot depend on it. colima start waits for the network
+# itself.
+cat > "$unit_tmp" <<EOF
 [Unit]
 Description=Colima container runtime for the CI runner fleet
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=$(command -v colima) start
+ExecStart=$colima_bin start
 
 [Install]
 WantedBy=default.target
 EOF
+unit_changed=0
+if [[ ! -f "$UNIT" ]] || ! cmp -s "$unit_tmp" "$UNIT"; then
+  chmod 0644 "$unit_tmp"
+  mv -f -- "$unit_tmp" "$UNIT"
+  unit_changed=1
+else
+  rm -f "$unit_tmp"
 fi
-if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true)" != "yes" ]]; then
-  echo "note: lingering is off for $USER, so the unit will not start at boot until you run:"
-  echo "      sudo loginctl enable-linger $USER"
+trap - EXIT
+if [[ "$unit_changed" -eq 1 ]]; then
+  systemctl --user daemon-reload ||
+    die "could not reload systemd user units after updating $UNIT"
+fi
+current_user="${USER:-$(id -un)}"
+if [[ "$(loginctl show-user "$current_user" -p Linger --value 2>/dev/null || true)" != "yes" ]]; then
+  echo "note: lingering is off for $current_user, so the unit will not start at boot until you run:"
+  echo "      sudo loginctl enable-linger $current_user"
 fi
 systemctl --user enable --now colima.service ||
-  die "could not enable the colima user unit (systemctl --user needs an active session for $USER)"
+  die "could not enable the colima user unit (systemctl --user needs an active session for $current_user)"
 
 echo "---- fleet on this host ----"
 docker ps --format '{{.Names}}\t{{.Image}}\t{{.Status}}'

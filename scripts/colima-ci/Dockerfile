@@ -15,6 +15,12 @@ ARG RUNNER_VERSION=2.338.2
 # version without bumping the hash fails the build instead of shipping an
 # unverified runner.
 ARG RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+ARG GH_VERSION=2.103.3
+# SHA-256 of gh_<version>_linux_amd64.tar.gz, matching the pinned trust anchor
+# in github_runners_for_repo/scripts/provision-host.sh (and
+# github_runners_for_repo/scripts/gh_2.103.3_checksums.txt). Bumping GH_VERSION
+# without bumping GH_SHA256 fails the build.
+ARG GH_SHA256=4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
@@ -34,15 +40,15 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# GitHub CLI
-RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-      -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
-    && chmod go+r /usr/share/keyrings/githubcli-archive-keyring.gpg \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
-      > /etc/apt/sources.list.d/github-cli.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends gh \
-    && rm -rf /var/lib/apt/lists/*
+# GitHub CLI (pinned tarball + SHA-256, matching provision-host.sh)
+RUN curl -fsSL -o /tmp/gh.tar.gz \
+      "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" \
+    && echo "${GH_SHA256}  /tmp/gh.tar.gz" | sha256sum -c - \
+    && mkdir -p /tmp/gh-extract \
+    && tar -xzf /tmp/gh.tar.gz -C /tmp/gh-extract \
+    && install -o root -g root -m 0755 \
+       "/tmp/gh-extract/gh_${GH_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh \
+    && rm -rf /tmp/gh.tar.gz /tmp/gh-extract
 
 # uv
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
@@ -51,18 +57,14 @@ RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/b
 RUN useradd --create-home --uid 1001 --shell /bin/bash runner
 
 # Official actions/runner
-RUN mkdir -p /opt/runner-template \
+RUN mkdir -p /home/runner/actions-runner /home/runner/.local/bin /home/runner/.npm/bin \
     && curl -fsSL -o /tmp/runner.tar.gz \
        "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
     && echo "${RUNNER_SHA256}  /tmp/runner.tar.gz" | sha256sum -c - \
-    && tar -xzf /tmp/runner.tar.gz -C /opt/runner-template \
+    && tar -xzf /tmp/runner.tar.gz -C /home/runner/actions-runner \
     && rm /tmp/runner.tar.gz \
-    && cd /opt/runner-template && ./bin/installdependencies.sh \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN mkdir -p /home/runner/actions-runner /home/runner/.local/bin /home/runner/.npm/bin \
-    && cp -a /opt/runner-template/. /home/runner/actions-runner/ \
-    && rm -rf /opt/runner-template \
+    && cd /home/runner/actions-runner && ./bin/installdependencies.sh \
+    && rm -rf /var/lib/apt/lists/* \
     && chown -R runner:runner /home/runner
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
