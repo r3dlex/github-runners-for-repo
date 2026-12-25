@@ -624,9 +624,30 @@ the runner's own systemd unit (`actions.runner.*.service`) which user it
 runs as, and uses that; if no unit names a user, it refuses rather than
 guessing.
 
+**That unit is looked for everywhere systemd reads units, not only in the
+unit directory the run writes to.** The unit is the only place the real
+user is written down, and a run whose units go somewhere else (an isolated
+verification) still has to find it — otherwise a root-owned runner home
+cannot be repaired at all and the install refuses. Under `SANDBOX=1`,
+`runner_service_user` scans `$UNIT_DIR` and `SYSTEMD_UNIT_DIRS` instead of
+`$LIVE_SYSTEMD_UNIT_DIRS`.
+
+**The `.path` file is written as the user the runner SERVICE runs as**, not
+as the owner of the runner home. The two differ exactly in the case the
+installer repairs, and a `.path` file owned by root is a file the runner
+service cannot rewrite itself.
+
+**The installer's messages about a decision go to stderr.** The functions
+that answer a question (`runner_owner_and_group`, `runner_service_user`)
+print their answer on stdout, and the caller captures it with `$(...)`; a
+message on the same stream is captured with it, and the answer is then read
+out of the middle of a log line.
+
 The installer's `chmod -R u+rwX` never removes group/other write, so the
 install tightens `.credentials` and `.credentials_rsaparams` to `0600`
-explicitly — the host has other non-root users. The cleanup routine only
+explicitly — the host has other non-root users. A failure to tighten them
+**fails the install**: the alternative is a report of success with
+credentials every local user can read. The cleanup routine only
 ever deletes, so it never leaves a root-owned artefact behind — **do not
 add a `mkdir` under a runner home to the sweep.**
 
