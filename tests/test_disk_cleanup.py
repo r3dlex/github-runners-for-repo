@@ -533,6 +533,8 @@ def _installer(overrides: dict[str, str], command: str) -> subprocess.CompletedP
         "SANDBOX",
         "SANDBOX_ROOT",
         "RUNNER_HOMES",
+        "HOME_DIR",
+        "DATA_MOUNT",
         "INSTALL_PATH",
         "UNIT_DIR",
         "SYSTEMD_UNIT_DIRS",
@@ -547,6 +549,25 @@ def _installer(overrides: dict[str, str], command: str) -> subprocess.CompletedP
         text=True,
         check=False,
     )
+
+
+def _bash_binaries() -> list[str]:
+    """Distinct executable bash interpreters on this host (e.g. bash 5.x and /bin/bash 3.2)."""
+    candidates: list[str] = []
+    seen: set[Path] = set()
+    for raw in (shutil.which("bash"), "/bin/bash"):
+        if not raw:
+            continue
+        path = Path(raw)
+        if not path.is_file() or not os.access(path, os.X_OK):
+            continue
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        candidates.append(str(path))
+    assert candidates, "at least one bash binary must be available"
+    return candidates
 
 
 class TestResolvePath:
@@ -2982,35 +3003,74 @@ class TestUnitFileWrite:
 
 
 class TestSystemdUnitResolution:
-    """Enabling the timer must enable the unit file that was just written.
+    """`systemctl` unit commands must pass unit basenames and reject unit shadowing.
 
-    `systemctl enable runner-disk-cleanup.timer` resolves the name.
-    systemd's search path then decides which file that name is, and
-    /etc/systemd/system wins over /run and /usr/lib. A run whose units
-    went to another systemd directory would enable the live timer.
+    On Ubuntu 24.04 (systemd 255), passing `/etc/systemd/system/foo.service`
+    to `systemctl start` causes systemd to mangle the leading-slash path into
+    an `etc-systemd-system-foo.service.mount` unit, failing the install.
+    Both `enable_timer` and `run_once` verify `FragmentPath` by unit basename
+    first so a higher-priority unit directory cannot silently shadow `UNIT_DIR`.
     """
 
-    def test_enable_and_start_name_the_unit_file(self, tmp_path: Path) -> None:
-        """The command names the file in UNIT_DIR, not the bare unit name."""
+    @staticmethod
+    def _write_systemctl_stub(tmp_path: Path) -> tuple[Path, Path]:
         stub_dir = tmp_path / "bin"
-        stub_dir.mkdir()
+        stub_dir.mkdir(exist_ok=True)
         log = tmp_path / "systemctl.log"
         stub = stub_dir / "systemctl"
-        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_SYSTEMCTL_LOG"\nexit 0\n')
+        stub.write_text(
+            "#!/bin/sh\n"
+            'printf "%s\\n" "$*" >> "$STUB_SYSTEMCTL_LOG"\n'
+            'for arg in "$@"; do\n'
+            '  case "$arg" in\n'
+            "    -* ) ;;\n"
+            '    */* ) printf "systemd-255: unit path %s mangled to .mount\\n" "$arg" >&2; exit 1 ;;\n'
+            "  esac\n"
+            "done\n"
+            'if [ "${1:-}" = "show" ]; then\n'
+            '  [ "${STUB_SHOW_RC:-0}" -eq 0 ] || exit "${STUB_SHOW_RC}"\n'
+            '  for last in "$@"; do :; done\n'
+            '  if [ -n "${STUB_FRAGMENT_OVERRIDE+x}" ]; then\n'
+            '    printf "FragmentPath=%s\\n" "$STUB_FRAGMENT_OVERRIDE"\n'
+            "  else\n"
+            '    printf "FragmentPath=%s/%s\\n" "$STUB_FRAGMENT_DIR" "$last"\n'
+            "  fi\n"
+            "fi\n"
+            "exit 0\n"
+        )
         stub.chmod(0o755)
-        unit_dir = "/run/systemd/system"
+        return stub_dir, log
+
+    @pytest.mark.parametrize("bash_bin", _bash_binaries())
+    @pytest.mark.parametrize("unit_dir", ["/etc/systemd/system", "/run/systemd/system"])
+    def test_enable_and_start_pass_unit_basenames_never_full_paths(
+        self, tmp_path: Path, unit_dir: str, bash_bin: str
+    ) -> None:
+        stub_dir, log = self._write_systemctl_stub(tmp_path)
         env = os.environ.copy()
+        for knob in (
+            "SANDBOX",
+            "SANDBOX_ROOT",
+            "RUNNER_HOMES",
+            "HOME_DIR",
+            "DATA_MOUNT",
+            "INSTALL_PATH",
+            "UNIT_DIR",
+            "SYSTEMD_UNIT_DIRS",
+        ):
+            env.pop(knob, None)
         env.update(
             {
                 "PATH": f"{stub_dir}{os.pathsep}{env.get('PATH', '')}",
                 "STUB_SYSTEMCTL_LOG": str(log),
+                "STUB_FRAGMENT_DIR": unit_dir,
                 "UNIT_DIR": unit_dir,
                 "INSTALLER": str(INSTALLER),
             }
         )
         result = subprocess.run(
             [
-                "bash",
+                bash_bin,
                 "-c",
                 'source "$INSTALLER"; SUDO=""; enable_timer; run_once',
             ],
@@ -3022,12 +3082,131 @@ class TestSystemdUnitResolution:
 
         assert result.returncode == 0, result.stdout + result.stderr
         calls = log.read_text().splitlines()
-        assert f"enable --now {unit_dir}/runner-disk-cleanup.timer" in calls, (
-            f"enable must name the timer file that was written, got {calls}"
+        assert calls == [
+            "daemon-reload",
+            "show -p FragmentPath -- runner-disk-cleanup.timer",
+            "enable --now runner-disk-cleanup.timer",
+            "show -p FragmentPath -- runner-disk-cleanup.service",
+            "start runner-disk-cleanup.service",
+        ], f"systemctl must receive unit basenames only, got {calls}"
+
+    @pytest.mark.parametrize(
+        ("extra_env", "expected_msg"),
+        [
+            (
+                {"STUB_FRAGMENT_DIR": "/etc/systemd/system"},
+                "shadowing",
+            ),
+            (
+                {"STUB_FRAGMENT_OVERRIDE": ""},
+                "FragmentPath",
+            ),
+            (
+                {"STUB_FRAGMENT_OVERRIDE": "relative/runner-disk-cleanup.timer"},
+                "non-absolute FragmentPath",
+            ),
+            (
+                {"STUB_SHOW_RC": "1"},
+                "could not query systemd FragmentPath",
+            ),
+        ],
+    )
+    def test_shadowed_or_missing_fragment_path_fails_closed_before_enable_or_start(
+        self, tmp_path: Path, extra_env: dict[str, str], expected_msg: str
+    ) -> None:
+        stub_dir, log = self._write_systemctl_stub(tmp_path)
+        env = os.environ.copy()
+        for knob in (
+            "SANDBOX",
+            "SANDBOX_ROOT",
+            "RUNNER_HOMES",
+            "HOME_DIR",
+            "DATA_MOUNT",
+            "INSTALL_PATH",
+            "UNIT_DIR",
+            "SYSTEMD_UNIT_DIRS",
+        ):
+            env.pop(knob, None)
+        env.update(
+            {
+                "PATH": f"{stub_dir}{os.pathsep}{env.get('PATH', '')}",
+                "STUB_SYSTEMCTL_LOG": str(log),
+                "UNIT_DIR": "/run/systemd/system",
+                "INSTALLER": str(INSTALLER),
+                **extra_env,
+            }
         )
-        assert f"start {unit_dir}/runner-disk-cleanup.service" in calls, (
-            f"start must name the service file that was written, got {calls}"
+        result = subprocess.run(
+            ["bash", "-c", 'source "$INSTALLER"; SUDO=""; enable_timer; run_once'],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
         )
+
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert expected_msg in result.stdout, result.stdout
+        calls = log.read_text().splitlines()
+        assert not any(c.startswith(("enable ", "start ")) for c in calls), calls
+
+    def test_isolated_unit_dir_skips_systemctl_and_passes_configured_env_to_direct_status(
+        self, tmp_path: Path
+    ) -> None:
+        stub_dir = tmp_path / "bin"
+        stub_dir.mkdir()
+        systemctl_stub = stub_dir / "systemctl"
+        systemctl_stub.write_text('#!/bin/sh\nprintf "UNEXPECTED_SYSTEMCTL\\n" >&2\nexit 99\n')
+        systemctl_stub.chmod(0o755)
+
+        install_path = tmp_path / "isolated-bin" / "runner-disk-cleanup.sh"
+        install_path.parent.mkdir(parents=True)
+        status_record = tmp_path / "status-env.txt"
+        install_path.write_text(
+            "#!/bin/sh\n"
+            'printf "ARGS=%s\\nHOMES=%s\\nHOME_DIR=%s\\nDATA_MOUNT=%s\\n" '
+            '"$*" "${RUNNER_HOMES-UNSET}" "${HOME_DIR-UNSET}" "${DATA_MOUNT-UNSET}" '
+            '> "$STATUS_RECORD"\n'
+            "exit 0\n"
+        )
+        install_path.chmod(0o755)
+        owner_home = tmp_path / "owner-home"
+        owner_home.mkdir()
+        unit_dir = tmp_path / "isolated-units"
+        unit_dir.mkdir()
+
+        env = os.environ.copy()
+        for knob in ("SANDBOX", "SANDBOX_ROOT", "SYSTEMD_UNIT_DIRS"):
+            env.pop(knob, None)
+        env.update(
+            {
+                "PATH": f"{stub_dir}{os.pathsep}{env.get('PATH', '')}",
+                "INSTALL_PATH": str(install_path),
+                "UNIT_DIR": str(unit_dir),
+                "INSTALLER": str(INSTALLER),
+                "STATUS_RECORD": str(status_record),
+            }
+        )
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "$INSTALLER" --runner-homes "" --home-dir {shlex.quote(str(owner_home))} '
+                '--data-mount ""; SUDO=""; enable_timer; run_once',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        recorded = status_record.read_text().splitlines()
+        assert recorded == [
+            "ARGS=--status",
+            "HOMES=",
+            f"HOME_DIR={owner_home.resolve()}",
+            "DATA_MOUNT=",
+        ], f"direct status verification must receive configured host env, got {recorded}"
 
 
 class TestInstallerIdentity:
@@ -3073,7 +3252,7 @@ class TestInstallerIdentity:
         verification run, and it touches nothing live.
         """
         env = os.environ.copy()
-        for knob in ("SANDBOX", "SANDBOX_ROOT", "SYSTEMD_UNIT_DIRS"):
+        for knob in ("SANDBOX", "SANDBOX_ROOT", "SYSTEMD_UNIT_DIRS", "HOME_DIR", "DATA_MOUNT"):
             env.pop(knob, None)
         env.update(
             {
@@ -4107,3 +4286,488 @@ class TestInstallerUserSwitch:
         assert "cannot write its work directory" not in result.stdout
         assert "SHOULD_NOT_RUN" not in result.stdout
         assert "ERROR:" in result.stderr
+
+
+class TestEmptyRunnerHomes:
+    """Explicitly empty `RUNNER_HOMES=""` means zero native runner homes (Docker-only hosts)."""
+
+    @pytest.mark.parametrize("bash_bin", _bash_binaries())
+    def test_cleanup_empty_runner_homes_sweeps_caches_and_docker_without_default_warnings(
+        self, tmp_path: Path, bash_bin: str
+    ) -> None:
+        owner_home = tmp_path / "container-host-home"
+        cold_cache = owner_home / ".cache" / "cold-downloads"
+        cold_cache.mkdir(parents=True)
+        (cold_cache / "blob.bin").write_text("stale")
+        _age(cold_cache, 60)
+
+        playwright_cache = owner_home / ".cache" / "ms-playwright" / "chromium"
+        playwright_cache.mkdir(parents=True)
+        (playwright_cache / "chrome").write_text("keep")
+        _age(playwright_cache, 60)
+
+        uv_bin = (
+            owner_home
+            / ".local"
+            / "share"
+            / "uv"
+            / "python"
+            / "cpython-3.12.9-linux-x86_64-gnu"
+            / "bin"
+        )
+        uv_bin.mkdir(parents=True)
+        uv_interp = uv_bin / "python3.12"
+        uv_interp.write_text("#!/bin/sh\n")
+        uv_interp.chmod(0o444)
+
+        scratch_tmp = tmp_path / "tmp"
+        scratch_tmp.mkdir()
+        stale_tmp = scratch_tmp / "stale.tmp"
+        stale_tmp.write_text("old")
+        _age(stale_tmp, 10)
+
+        coredump_dir = tmp_path / "coredump"
+        coredump_dir.mkdir()
+
+        fake_bin = tmp_path / "fake-bin"
+        fake_bin.mkdir()
+        calls_log = tmp_path / "calls.log"
+        for tool in ("docker", "journalctl", "apt-get", "flock"):
+            stand_in = fake_bin / tool
+            stand_in.write_text(
+                f'#!/bin/sh\nprintf "%s %s\\n" "{tool}" "$*" >> "$CALL_RECORD"\nexit 0\n'
+            )
+            stand_in.chmod(0o755)
+
+        proc = _fake_proc(tmp_path)
+        env = os.environ.copy()
+        env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
+                "CALL_RECORD": str(calls_log),
+                "PROC_ROOT": str(proc),
+                "RUNNER_HOMES": "",
+                "HOME_DIR": str(owner_home),
+                "DATA_MOUNT": "",
+                "TMP_DIR": str(scratch_tmp),
+                "COREDUMP_DIR": str(coredump_dir),
+                "LOCK_FILE": str(tmp_path / "cleanup.lock"),
+                "WATCH_PCT": "0",
+                "ELEVATED_PCT": "0",
+                "CRITICAL_PCT": "0",
+                "TARGET_PCT": "0",
+                "MAX_PASSES": "1",
+            }
+        )
+
+        result = subprocess.run(
+            [bash_bin, str(SCRIPT)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        output = result.stdout + result.stderr
+        assert result.returncode == 0, output
+        assert "redlexgilgamesh.guest" not in output, output
+        assert "WARN:" not in output, output
+        assert not cold_cache.exists(), "cold cache under HOME_DIR must be swept"
+        assert playwright_cache.exists(), "ms-playwright browsers must remain protected"
+        assert not stale_tmp.exists(), "aged regular file in TMP_DIR must be swept"
+        assert _mode(uv_interp) == 0o755, "broken uv interpreter execute bit must be repaired"
+
+        calls = calls_log.read_text().splitlines()
+        assert any(c.startswith("docker image prune -f") for c in calls), calls
+        assert any(c.startswith("docker builder prune -f") for c in calls), calls
+
+    def test_cleanup_unset_runner_homes_keeps_default_fleet_homes(self, tmp_path: Path) -> None:
+        env = _env(tmp_path / "unused", tmp_path)
+        env.pop("RUNNER_HOMES", None)
+        env["CLEANUP_SCRIPT"] = str(SCRIPT)
+
+        result = subprocess.run(
+            ["bash", "-c", 'source "$CLEANUP_SCRIPT"; printf "%s\\n" "${RUNNER_HOME_LIST[@]}"'],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr
+        homes = result.stdout.splitlines()
+        assert len(homes) == 2 and all("redlexgilgamesh.guest" in h for h in homes), homes
+
+    @pytest.mark.parametrize("bash_bin", _bash_binaries())
+    def test_installer_empty_runner_homes_skips_runner_mutations_and_persists_empty_env(
+        self, tmp_path: Path, bash_bin: str
+    ) -> None:
+        sandbox_root = tmp_path / "sandbox"
+        env = os.environ.copy()
+        for knob in (
+            "INSTALL_PATH",
+            "UNIT_DIR",
+            "SYSTEMD_UNIT_DIRS",
+            "HOME_DIR",
+            "DATA_MOUNT",
+        ):
+            env.pop(knob, None)
+        env.update(
+            {
+                "SANDBOX": "1",
+                "SANDBOX_ROOT": str(sandbox_root),
+                "RUNNER_HOMES": "",
+            }
+        )
+
+        sandbox_result = subprocess.run(
+            [bash_bin, str(INSTALLER)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        sandbox_out = sandbox_result.stdout + sandbox_result.stderr
+        assert sandbox_result.returncode == 0, sandbox_out
+        assert "redlexgilgamesh.guest" not in sandbox_out, sandbox_out
+        assert "WARN:" not in sandbox_out and "ERROR:" not in sandbox_out, sandbox_out
+        sandbox_unit = (sandbox_root / "systemd" / "runner-disk-cleanup.service").read_text()
+        assert 'Environment="RUNNER_HOMES="' in sandbox_unit, sandbox_unit
+
+        isolated_dir = tmp_path / "isolated"
+        install_path = isolated_dir / "bin" / "runner-disk-cleanup.sh"
+        unit_dir = isolated_dir / "units"
+        owner_home = isolated_dir / "owner"
+        install_path.parent.mkdir(parents=True)
+        unit_dir.mkdir(parents=True)
+        owner_home.mkdir(parents=True)
+
+        iso_env = os.environ.copy()
+        for knob in ("SANDBOX", "SANDBOX_ROOT", "SYSTEMD_UNIT_DIRS", "RUNNER_HOMES"):
+            iso_env.pop(knob, None)
+        iso_env.update(
+            {
+                "INSTALL_PATH": str(install_path),
+                "UNIT_DIR": str(unit_dir),
+                "PROC_ROOT": str(_fake_proc(tmp_path)),
+                "INSTALLER": str(INSTALLER),
+            }
+        )
+        iso_result = subprocess.run(
+            [
+                bash_bin,
+                "-c",
+                f'source "$INSTALLER" --runner-homes "" --home-dir {shlex.quote(str(owner_home))} '
+                '--data-mount ""; SUDO=""; '
+                "install_script; install_units; fix_runner_ownership; "
+                "verify_runner_writable; ensure_runner_path; enable_timer; run_once",
+            ],
+            env=iso_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        iso_out = iso_result.stdout + iso_result.stderr
+        assert iso_result.returncode == 0, iso_out
+        assert "redlexgilgamesh.guest" not in iso_out, iso_out
+        assert "WARN:" not in iso_out and "ERROR:" not in iso_out, iso_out
+        iso_unit = (unit_dir / "runner-disk-cleanup.service").read_text()
+        assert 'Environment="RUNNER_HOMES="' in iso_unit, iso_unit
+        assert f'Environment="HOME_DIR={owner_home.resolve()}"' in iso_unit, iso_unit
+        assert 'Environment="DATA_MOUNT="' in iso_unit, iso_unit
+
+
+class TestLiveHostConfigAndUnitPersistence:
+    """Live hosts with custom runner layouts opt in via `--live` and persist unit `Environment=`."""
+
+    @pytest.mark.parametrize("bash_bin", _bash_binaries())
+    def test_live_flag_allows_custom_host_config_via_env_or_cli(
+        self, tmp_path: Path, bash_bin: str
+    ) -> None:
+        r1 = tmp_path / "runners" / "r1"
+        r2 = tmp_path / "runners" / "r2"
+        owner = tmp_path / "owner"
+        data_mount = tmp_path / "data-disk"
+        for d in (r1, r2, owner, data_mount):
+            d.mkdir(parents=True, exist_ok=True)
+
+        base_env = os.environ.copy()
+        for knob in (
+            "SANDBOX",
+            "SANDBOX_ROOT",
+            "RUNNER_HOMES",
+            "HOME_DIR",
+            "DATA_MOUNT",
+            "INSTALL_PATH",
+            "UNIT_DIR",
+            "SYSTEMD_UNIT_DIRS",
+        ):
+            base_env.pop(knob, None)
+        base_env["INSTALLER"] = str(INSTALLER)
+
+        env_style = {
+            **base_env,
+            "RUNNER_HOMES": f"{r1} {r2}",
+            "HOME_DIR": str(owner),
+            "DATA_MOUNT": str(data_mount),
+        }
+        res_env = subprocess.run(
+            [
+                bash_bin,
+                "-c",
+                'source "$INSTALLER" --live; printf "COUNT=%s\\n" "${#RUNNER_HOME_LIST[@]}"',
+            ],
+            env=env_style,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_env.returncode == 0, res_env.stdout + res_env.stderr
+        assert "COUNT=2" in res_env.stdout, res_env.stdout
+
+        res_cli = subprocess.run(
+            [
+                bash_bin,
+                "-c",
+                f'source "$INSTALLER" --live --runner-homes {shlex.quote(f"{r1} {r2}")} '
+                f"--home-dir {shlex.quote(str(owner))} --data-mount {shlex.quote(str(data_mount))}; "
+                'printf "COUNT=%s\\n" "${#RUNNER_HOME_LIST[@]}"',
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_cli.returncode == 0, res_cli.stdout + res_cli.stderr
+        assert "COUNT=2" in res_cli.stdout, res_cli.stdout
+
+        res_docker_only = subprocess.run(
+            [
+                bash_bin,
+                "-c",
+                f'source "$INSTALLER" --live --runner-homes "" '
+                f'--home-dir {shlex.quote(str(owner))} --data-mount ""; '
+                'printf "COUNT=%s\\n" "${#RUNNER_HOME_LIST[@]}"',
+            ],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_docker_only.returncode == 0, res_docker_only.stdout + res_docker_only.stderr
+        assert "COUNT=0" in res_docker_only.stdout, res_docker_only.stdout
+
+    def test_custom_host_config_without_live_flag_is_refused(self, tmp_path: Path) -> None:
+        custom_home = tmp_path / "owner"
+        custom_home.mkdir()
+        custom_runner = tmp_path / "runner"
+        custom_runner.mkdir()
+
+        for overrides, cmd in (
+            ({"HOME_DIR": str(custom_home)}, 'source "$INSTALLER"'),
+            ({"DATA_MOUNT": str(tmp_path / "data")}, 'source "$INSTALLER"'),
+            ({}, f'source "$INSTALLER" --runner-homes {shlex.quote(str(custom_runner))}'),
+            ({}, 'source "$INSTALLER" --runner-homes ""'),
+        ):
+            result = _installer(overrides, cmd)
+            assert result.returncode != 0, (
+                f"custom host config without --live must fail closed: {overrides} / {cmd}"
+            )
+            assert "--live" in result.stdout and "SANDBOX=1" in result.stdout, result.stdout
+
+    def test_live_flag_is_refused_with_sandbox_or_isolated_knobs(self, tmp_path: Path) -> None:
+        sandbox_res = _installer(
+            {"SANDBOX": "1", "SANDBOX_ROOT": str(tmp_path / "sb")},
+            'source "$INSTALLER" --live',
+        )
+        assert sandbox_res.returncode != 0, sandbox_res.stdout
+        assert "--live" in sandbox_res.stdout, sandbox_res.stdout
+
+        isolated_install_res = _installer(
+            {"INSTALL_PATH": str(tmp_path / "bin" / "runner-disk-cleanup.sh")},
+            'source "$INSTALLER" --live',
+        )
+        assert isolated_install_res.returncode != 0, isolated_install_res.stdout
+        assert "--live" in isolated_install_res.stdout, isolated_install_res.stdout
+
+        isolated_unit_res = _installer(
+            {"UNIT_DIR": str(tmp_path / "units")},
+            'source "$INSTALLER" --live',
+        )
+        assert isolated_unit_res.returncode != 0, isolated_unit_res.stdout
+        assert "--live" in isolated_unit_res.stdout, isolated_unit_res.stdout
+
+    def test_default_install_emits_no_extra_environment_directives(self, tmp_path: Path) -> None:
+        unit_dir = tmp_path / "units"
+        unit_dir.mkdir()
+        result = _installer(
+            {},
+            f'source "$INSTALLER"; SUDO=""; UNIT_DIR={shlex.quote(str(unit_dir))}; '
+            'SERVICE_UNIT="$UNIT_DIR/runner-disk-cleanup.service"; '
+            'TIMER_UNIT="$UNIT_DIR/runner-disk-cleanup.timer"; '
+            "install_units",
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        service_text = (unit_dir / "runner-disk-cleanup.service").read_text()
+        env_lines = [line for line in service_text.splitlines() if line.startswith("Environment=")]
+        assert env_lines == ["Environment=HOME=/root"], env_lines
+
+    @pytest.mark.parametrize("bash_bin", _bash_binaries())
+    def test_install_units_persists_resolved_quoted_host_env_and_roundtrips_into_cleanup(
+        self, tmp_path: Path, bash_bin: str
+    ) -> None:
+        r1 = tmp_path / "runners" / "runner-a"
+        r2 = tmp_path / "runners" / "runner-b"
+        checkout_a = r1 / "_work" / "stale-repo-a"
+        checkout_b = r2 / "_work" / "stale-repo-b"
+        checkout_a.mkdir(parents=True)
+        checkout_b.mkdir(parents=True)
+        _age(checkout_a, 30)
+        _age(checkout_b, 30)
+
+        owner = tmp_path / "extra-owner"
+        cold_cache = owner / ".cache" / "stale-cache"
+        cold_cache.mkdir(parents=True)
+        (cold_cache / "item").write_text("old")
+        _age(cold_cache, 30)
+
+        data_mount = tmp_path / "mnt data"
+        data_mount.mkdir()
+
+        unit_dir = tmp_path / "units"
+        unit_dir.mkdir()
+        install_path = tmp_path / "bin" / "runner-disk-cleanup.sh"
+        install_path.parent.mkdir()
+
+        env = os.environ.copy()
+        for knob in ("SANDBOX", "SANDBOX_ROOT", "SYSTEMD_UNIT_DIRS"):
+            env.pop(knob, None)
+        env.update(
+            {
+                "INSTALL_PATH": str(install_path),
+                "UNIT_DIR": str(unit_dir),
+                "RUNNER_HOMES": "./runners/runner-a ./runners/runner-b",
+                "HOME_DIR": "./extra-owner",
+                "DATA_MOUNT": "./mnt data",
+                "INSTALLER": str(INSTALLER),
+            }
+        )
+
+        install_res = subprocess.run(
+            [bash_bin, "-c", 'source "$INSTALLER"; SUDO=""; install_script; install_units'],
+            env=env,
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert install_res.returncode == 0, install_res.stdout + install_res.stderr
+
+        service_text = (unit_dir / "runner-disk-cleanup.service").read_text()
+        expected_homes = f"{r1.resolve()} {r2.resolve()}"
+        assert f'Environment="RUNNER_HOMES={expected_homes}"' in service_text, service_text
+        assert f'Environment="HOME_DIR={owner.resolve()}"' in service_text, service_text
+        assert f'Environment="DATA_MOUNT={data_mount.resolve()}"' in service_text, service_text
+
+        parsed_unit_env: dict[str, str] = {}
+        for line in service_text.splitlines():
+            if not line.startswith("Environment="):
+                continue
+            for token in shlex.split(line[len("Environment=") :]):
+                key, sep, val = token.partition("=")
+                assert sep == "=", f"malformed systemd Environment= token {token!r}"
+                parsed_unit_env[key] = val
+
+        assert parsed_unit_env["RUNNER_HOMES"] == expected_homes
+        assert parsed_unit_env["HOME_DIR"] == str(owner.resolve())
+        assert parsed_unit_env["DATA_MOUNT"] == str(data_mount.resolve())
+
+        fake_bin = tmp_path / "fake-bin"
+        fake_bin.mkdir()
+        for tool in ("docker", "journalctl", "apt-get", "flock"):
+            stand_in = fake_bin / tool
+            stand_in.write_text("#!/bin/sh\nexit 0\n")
+            stand_in.chmod(0o755)
+
+        scratch_tmp = tmp_path / "tmp"
+        scratch_tmp.mkdir()
+        coredump_dir = tmp_path / "coredump"
+        coredump_dir.mkdir()
+
+        run_env = os.environ.copy()
+        run_env.update(parsed_unit_env)
+        run_env.update(
+            {
+                "PATH": f"{fake_bin}{os.pathsep}{run_env.get('PATH', '')}",
+                "PROC_ROOT": str(_fake_proc(tmp_path)),
+                "TMP_DIR": str(scratch_tmp),
+                "COREDUMP_DIR": str(coredump_dir),
+                "LOCK_FILE": str(tmp_path / "cleanup.lock"),
+                "WATCH_PCT": "0",
+                "ELEVATED_PCT": "0",
+                "CRITICAL_PCT": "0",
+                "TARGET_PCT": "0",
+                "MAX_PASSES": "1",
+            }
+        )
+        sweep_res = subprocess.run(
+            [bash_bin, str(install_path)],
+            env=run_env,
+            cwd="/",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        sweep_out = sweep_res.stdout + sweep_res.stderr
+        assert sweep_res.returncode == 0, sweep_out
+        assert "WARN:" not in sweep_out, sweep_out
+        assert not checkout_a.exists(), "first configured runner home must be swept"
+        assert not checkout_b.exists(), "second space-separated runner home must be swept"
+        assert not cold_cache.exists(), "configured HOME_DIR caches must be swept"
+
+    @pytest.mark.parametrize("knob", ["RUNNER_HOMES", "HOME_DIR", "DATA_MOUNT"])
+    @pytest.mark.parametrize(
+        "bad_fragment",
+        [
+            "\nNice=0",
+            "\rNice=0",
+            'foo"bar',
+            "foo'bar",
+            "foo\\bar",
+            "foo%nbar",
+            "foo$bar",
+            "foo`id`",
+        ],
+    )
+    def test_unit_unsafe_characters_in_host_knobs_fail_closed(
+        self, tmp_path: Path, knob: str, bad_fragment: str
+    ) -> None:
+        unit_dir = tmp_path / "units"
+        unit_dir.mkdir()
+        overrides = {
+            "RUNNER_HOMES": str(tmp_path / "runner"),
+            "INSTALL_PATH": str(tmp_path / "bin" / "runner-disk-cleanup.sh"),
+            "UNIT_DIR": str(unit_dir),
+            knob: f"{tmp_path}/{bad_fragment}",
+        }
+        result = _installer(overrides, 'source "$INSTALLER"; SUDO=""; install_units')
+
+        assert result.returncode != 0, f"{knob} with {bad_fragment!r} must be refused"
+        assert knob in result.stdout, result.stdout
+        assert not (unit_dir / "runner-disk-cleanup.service").exists()
+
+    @pytest.mark.parametrize(
+        "cli_args",
+        [
+            "--runner-homes",
+            "--home-dir",
+            "--data-mount",
+            '--home-dir ""',
+            '--home-dir="   "',
+            "--unknown-flag",
+        ],
+    )
+    def test_cli_argument_validation_fails_closed(self, cli_args: str) -> None:
+        result = _installer({}, f'source "$INSTALLER" {cli_args}')
+        assert result.returncode != 0, f"{cli_args} must fail closed: {result.stdout}"
+        assert "ERROR:" in result.stdout, result.stdout

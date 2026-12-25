@@ -167,9 +167,13 @@ log() {
 
 # Runner directories to sweep, space separated. The Colima VM has two Linux
 # runner directories; the macOS runners live under the runner user's home.
-# The value is split on whitespace, so a path that contains a space cannot
-# be expressed in this list.
-RUNNER_HOMES="${RUNNER_HOMES:-/home/redlexgilgamesh.guest/actions-runner-linux /home/redlexgilgamesh.guest/actions-runner-linux-2}"
+# Unset RUNNER_HOMES defaults to the two fleet runners; an explicitly empty
+# RUNNER_HOMES="" means zero native runner homes (for example a Docker-only
+# host), skipping native runner-work sweeps while still sweeping caches,
+# system directories and dangling Docker objects. The value is split on
+# whitespace, so a path that contains a space cannot be expressed in this list.
+DEFAULT_RUNNER_HOMES="/home/redlexgilgamesh.guest/actions-runner-linux /home/redlexgilgamesh.guest/actions-runner-linux-2"
+RUNNER_HOMES="${RUNNER_HOMES-$DEFAULT_RUNNER_HOMES}"
 
 # Every runner home and owner home is made absolute before it is used. A
 # relative value would make every path derived from it relative as well,
@@ -216,12 +220,17 @@ resolve_knob_path() {
   esac
 }
 
-read -r -a _runner_homes <<<"$RUNNER_HOMES"
+_runner_homes=()
+if [ -n "$RUNNER_HOMES" ]; then
+  read -r -a _runner_homes <<<"$RUNNER_HOMES"
+fi
 RUNNER_HOME_LIST=()
-for _runner_home in "${_runner_homes[@]:-}"; do
-  [ -n "$_runner_home" ] || continue
-  RUNNER_HOME_LIST+=("$(resolve_knob_path "$_runner_home")")
-done
+if [ "${#_runner_homes[@]}" -gt 0 ]; then
+  for _runner_home in "${_runner_homes[@]}"; do
+    [ -n "$_runner_home" ] || continue
+    RUNNER_HOME_LIST+=("$(resolve_knob_path "$_runner_home")")
+  done
+fi
 unset _runner_home _runner_homes
 
 # The home directories whose caches and toolchains are worth reclaiming —
@@ -245,20 +254,24 @@ OWNER_HOME_LIST=()
 add_owner_home() {
   local candidate="$1" known
   [ -n "$candidate" ] || return 0
-  for known in "${OWNER_HOME_LIST[@]:-}"; do
-    [ -n "$known" ] || continue
-    [ "$known" = "$candidate" ] && return 0
-  done
+  if [ "${#OWNER_HOME_LIST[@]}" -gt 0 ]; then
+    for known in "${OWNER_HOME_LIST[@]}"; do
+      [ -n "$known" ] || continue
+      [ "$known" = "$candidate" ] && return 0
+    done
+  fi
   OWNER_HOME_LIST+=("$candidate")
 }
 
 # An explicitly named HOME_DIR is an ADDITIONAL owner home: the runner
 # homes' own owners are always swept.
 add_owner_home "$HOME_DIR"
-for _runner_home in "${RUNNER_HOME_LIST[@]:-}"; do
-  [ -n "$_runner_home" ] || continue
-  add_owner_home "$(dirname "$_runner_home")"
-done
+if [ "${#RUNNER_HOME_LIST[@]}" -gt 0 ]; then
+  for _runner_home in "${RUNNER_HOME_LIST[@]}"; do
+    [ -n "$_runner_home" ] || continue
+    add_owner_home "$(dirname "$_runner_home")"
+  done
+fi
 unset _runner_home
 
 if [ "${#OWNER_HOME_LIST[@]}" -eq 0 ]; then
@@ -271,8 +284,12 @@ HOME_DIR="${OWNER_HOME_LIST[0]}"
 # The filesystem that holds the runner work. On the Colima VM the runner's
 # _work directory is bind-mounted onto the 100G data disk, so it fills
 # independently of the 19G root filesystem. When that mount does not exist
-# (macOS runners, CI) the work is scored on the filesystem that holds it.
-DATA_MOUNT="${DATA_MOUNT:-/mnt/lima-colima}"
+# (or DATA_MOUNT="" is explicitly empty) the work is scored on the filesystem
+# that holds it.
+DATA_MOUNT="${DATA_MOUNT-/mnt/lima-colima}"
+if [ -n "$DATA_MOUNT" ]; then
+  DATA_MOUNT="$(resolve_knob_path "$DATA_MOUNT")"
+fi
 
 # The directory whose stale regular files are reclaimed. A knob so the
 # routine can be exercised against a sandbox instead of the real /tmp.
@@ -281,13 +298,24 @@ TMP_DIR="${TMP_DIR:-/tmp}"
 # The roots this routine is allowed to touch: the runner homes and every
 # owner home that holds the caches. Used to keep the in-use set small.
 WATCH_ROOTS=()
-for _root in "${OWNER_HOME_LIST[@]:-}" "${RUNNER_HOME_LIST[@]:-}"; do
-  [ -n "$_root" ] || continue
-  case " ${WATCH_ROOTS[*]:-} " in
-    *" $_root "*) ;;
-    *) WATCH_ROOTS+=("$_root") ;;
-  esac
-done
+if [ "${#OWNER_HOME_LIST[@]}" -gt 0 ]; then
+  for _root in "${OWNER_HOME_LIST[@]}"; do
+    [ -n "$_root" ] || continue
+    case " ${WATCH_ROOTS[*]:-} " in
+      *" $_root "*) ;;
+      *) WATCH_ROOTS+=("$_root") ;;
+    esac
+  done
+fi
+if [ "${#RUNNER_HOME_LIST[@]}" -gt 0 ]; then
+  for _root in "${RUNNER_HOME_LIST[@]}"; do
+    [ -n "$_root" ] || continue
+    case " ${WATCH_ROOTS[*]:-} " in
+      *" $_root "*) ;;
+      *) WATCH_ROOTS+=("$_root") ;;
+    esac
+  done
+fi
 unset _root
 
 # The same roots, resolved. lsof reports physical paths (/private/tmp/... on
@@ -718,16 +746,18 @@ pct_for_path() {
 # Percent used of the filesystem that holds the runner work.
 work_pct() {
   local home
-  if [ -d "$DATA_MOUNT" ]; then
+  if [ -n "$DATA_MOUNT" ] && [ -d "$DATA_MOUNT" ]; then
     pct_for_path "$DATA_MOUNT"
     return
   fi
-  for home in "${RUNNER_HOME_LIST[@]:-}"; do
-    if [ -n "$home" ] && [ -d "$home/_work" ]; then
-      pct_for_path "$home/_work"
-      return
-    fi
-  done
+  if [ "${#RUNNER_HOME_LIST[@]}" -gt 0 ]; then
+    for home in "${RUNNER_HOME_LIST[@]}"; do
+      if [ -n "$home" ] && [ -d "$home/_work" ]; then
+        pct_for_path "$home/_work"
+        return
+      fi
+    done
+  fi
   pct_for_path "/"
 }
 
@@ -926,6 +956,7 @@ prune_runner_work() {
 
 prune_caches() {
   local tier="$1" c cache_d tool_d owner_home
+  [ "${#OWNER_HOME_LIST[@]}" -gt 0 ] || return 0
   cache_d="$(scaled_age "$BASE_CACHE_DAYS" "$tier")"
   tool_d="$(scaled_age "$BASE_TOOLCHAIN_DAYS" "$tier")"
 
@@ -934,7 +965,7 @@ prune_caches() {
   # has two owner homes. Sweeping only the first one left the second
   # user's caches and toolchains growing without bound while the routine
   # reported green.
-  for owner_home in "${OWNER_HOME_LIST[@]:-}"; do
+  for owner_home in "${OWNER_HOME_LIST[@]}"; do
     [ -n "$owner_home" ] || continue
 
     # Download caches. A miss costs one fetch, so the short window applies.
@@ -1230,20 +1261,22 @@ sweep_once() {
   log "sweep root=${root_pct}% (root tier $root_tier) data=${data_pct}% (data tier $data_tier)"
 
   local home
-  for home in "${RUNNER_HOME_LIST[@]:-}"; do
-    [ -n "$home" ] || continue
-    if [ ! -d "$home" ]; then
-      log "WARN: runner home $home does not exist; skipping it"
-      continue
-    fi
-    if [ "$data_tier" -ge 1 ]; then
-      prune_runner_work "$home" "$data_tier"
-    fi
-    # Repair orphaned action watermarks at EVERY tier, including tier 0: a
-    # watermark whose version directory is gone makes actions/checkout skip
-    # the download forever, and that must not wait for disk pressure.
-    prune_orphan_action_markers "$home/_work/_actions"
-  done
+  if [ "${#RUNNER_HOME_LIST[@]}" -gt 0 ]; then
+    for home in "${RUNNER_HOME_LIST[@]}"; do
+      [ -n "$home" ] || continue
+      if [ ! -d "$home" ]; then
+        log "WARN: runner home $home does not exist; skipping it"
+        continue
+      fi
+      if [ "$data_tier" -ge 1 ]; then
+        prune_runner_work "$home" "$data_tier"
+      fi
+      # Repair orphaned action watermarks at EVERY tier, including tier 0: a
+      # watermark whose version directory is gone makes actions/checkout skip
+      # the download forever, and that must not wait for disk pressure.
+      prune_orphan_action_markers "$home/_work/_actions"
+    done
+  fi
 
   if [ "$root_tier" -ge 1 ]; then
     prune_caches "$root_tier"
@@ -1271,6 +1304,7 @@ sweep_once() {
 # within one timer interval rather than at the next provisioning run.
 repair_uv_interpreters() {
   local home tree interp fixed=0
+  [ "${#OWNER_HOME_LIST[@]}" -gt 0 ] || return 0
   # EVERY owner home is repaired, not only the parents of the runner
   # homes. The owner home list holds the parent of every runner home AND
   # the owner home that was named with HOME_DIR — the knob exists for a
@@ -1279,7 +1313,7 @@ repair_uv_interpreters() {
   # that lost its execute bit has to be repaired in all of them: the
   # repair is not a disk-pressure matter, and a host that names its
   # owner home explicitly used to be skipped entirely.
-  for home in "${OWNER_HOME_LIST[@]:-}"; do
+  for home in "${OWNER_HOME_LIST[@]}"; do
     [ -n "$home" ] || continue
     # The managed trees live in the USER's home.
     [ -d "$home/.local/share/uv/python" ] || continue
@@ -1318,7 +1352,11 @@ main() {
     root_pct="$(pct_for_path /)"
     data_pct="$(work_pct)"
     log "status: root=${root_pct}% (tier $(tier_for_pct "$root_pct")) data=${data_pct}% (tier $(tier_for_pct "$data_pct")) inuse_paths=${#INUSE_PATHS[@]}"
-    df -h / "$DATA_MOUNT" 2>/dev/null | sed 's/^/  /'
+    if [ -n "$DATA_MOUNT" ]; then
+      df -h / "$DATA_MOUNT" 2>/dev/null | sed 's/^/  /'
+    else
+      df -h / 2>/dev/null | sed 's/^/  /'
+    fi
     return 0
   fi
 

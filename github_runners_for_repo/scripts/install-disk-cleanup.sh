@@ -78,9 +78,14 @@
 #       - the unit directory is not a systemd directory but the install
 #         path is still the live one: enabling the timer would enable
 #         the LIVE runner-disk-cleanup.timer;
-#       - the runner homes changed but the install path and the unit
-#         directory did not: the run would overwrite the LIVE routine,
-#         rewrite the LIVE unit and start the LIVE timer.
+#       - host configuration (RUNNER_HOMES, HOME_DIR or DATA_MOUNT) changed
+#         while the install path and unit directory stay at the live
+#         defaults WITHOUT --live: an ambient or scratch override must not
+#         silently rewrite the LIVE unit and start the LIVE timer. Passing
+#         --live opts in explicitly for hosts whose live runner layout
+#         differs from the default fleet (including RUNNER_HOMES="" on
+#         Docker-only hosts) and persists those resolved values as
+#         Environment= directives in runner-disk-cleanup.service.
 #     The "name RUNNER_HOMES explicitly and you are fine" advice that
 #     used to be in this file was wrong: naming the runner homes alone
 #     leaves the unit directory and the install path live.
@@ -148,6 +153,84 @@ UNIT_DIR_OVERRIDDEN=0
 if [ -n "${UNIT_DIR+x}" ]; then UNIT_DIR_OVERRIDDEN=1; fi
 RUNNER_HOMES_OVERRIDDEN=0
 if [ -n "${RUNNER_HOMES+x}" ]; then RUNNER_HOMES_OVERRIDDEN=1; fi
+HOME_DIR_OVERRIDDEN=0
+if [ -n "${HOME_DIR+x}" ]; then HOME_DIR_OVERRIDDEN=1; fi
+DATA_MOUNT_OVERRIDDEN=0
+if [ -n "${DATA_MOUNT+x}" ]; then DATA_MOUNT_OVERRIDDEN=1; fi
+
+# --force is required to overwrite a host copy of the routine that differs
+# from the repo copy. --live opts in explicitly when installing onto a live
+# host whose RUNNER_HOMES, HOME_DIR or DATA_MOUNT differs from the default
+# fleet layout.
+FORCE=0
+LIVE=0
+if [ "$#" -gt 0 ]; then
+  _cli_args=("$@")
+  _cli_i=0
+  while [ "$_cli_i" -lt "${#_cli_args[@]}" ]; do
+    _arg="${_cli_args[$_cli_i]}"
+    case "$_arg" in
+      --force) FORCE=1 ;;
+      --live) LIVE=1 ;;
+      --runner-homes)
+        if [ $((_cli_i + 1)) -ge "${#_cli_args[@]}" ]; then
+          log "ERROR: --runner-homes requires a value (pass \"\" for zero native runner homes)"
+          exit 1
+        fi
+        _cli_i=$((_cli_i + 1))
+        RUNNER_HOMES="${_cli_args[$_cli_i]}"
+        RUNNER_HOMES_OVERRIDDEN=1
+        ;;
+      --runner-homes=*)
+        RUNNER_HOMES="${_arg#*=}"
+        RUNNER_HOMES_OVERRIDDEN=1
+        ;;
+      --home-dir)
+        if [ $((_cli_i + 1)) -ge "${#_cli_args[@]}" ]; then
+          log "ERROR: --home-dir requires a value"
+          exit 1
+        fi
+        _cli_i=$((_cli_i + 1))
+        HOME_DIR="${_cli_args[$_cli_i]}"
+        HOME_DIR_OVERRIDDEN=1
+        ;;
+      --home-dir=*)
+        HOME_DIR="${_arg#*=}"
+        HOME_DIR_OVERRIDDEN=1
+        ;;
+      --data-mount)
+        if [ $((_cli_i + 1)) -ge "${#_cli_args[@]}" ]; then
+          log "ERROR: --data-mount requires a value"
+          exit 1
+        fi
+        _cli_i=$((_cli_i + 1))
+        DATA_MOUNT="${_cli_args[$_cli_i]}"
+        DATA_MOUNT_OVERRIDDEN=1
+        ;;
+      --data-mount=*)
+        DATA_MOUNT="${_arg#*=}"
+        DATA_MOUNT_OVERRIDDEN=1
+        ;;
+      -h | --help)
+        log "usage: $0 [--force] [--live] [--runner-homes HOMES] [--home-dir DIR] [--data-mount DIR]"
+        log "  --force               overwrite a host copy of the routine that differs from"
+        log "                        the repo copy (the old one is backed up next to it)"
+        log "  --live                confirm a live host install when RUNNER_HOMES, HOME_DIR"
+        log "                        or DATA_MOUNT differs from the default fleet layout"
+        log "  --runner-homes HOMES  space-separated native runner homes, or \"\" for Docker-only"
+        log "  --home-dir DIR        owner home whose caches and toolchains are swept"
+        log "  --data-mount DIR      data filesystem mountpoint, or \"\" when none exists"
+        exit 0
+        ;;
+      *)
+        log "ERROR: unknown argument '$_arg' (see --help)"
+        exit 1
+        ;;
+    esac
+    _cli_i=$((_cli_i + 1))
+  done
+  unset _arg _cli_i _cli_args
+fi
 
 INSTALL_PATH="${INSTALL_PATH:-$DEFAULT_INSTALL_PATH}"
 UNIT_DIR="${UNIT_DIR:-$DEFAULT_UNIT_DIR}"
@@ -156,11 +239,28 @@ TIMER_UNIT="$UNIT_DIR/runner-disk-cleanup.timer"
 
 # The runner directories whose .path file is updated. Same knob as the
 # cleanup routine itself, so an operator points both at the same place.
+# Unset RUNNER_HOMES defaults to the two fleet runners; an explicitly
+# empty RUNNER_HOMES="" means zero native runner homes (Docker-only host).
 #
 # The list is SPACE separated: the value is split on whitespace, so a path
 # that contains a space cannot be expressed here.
-RUNNER_HOMES="${RUNNER_HOMES:-$DEFAULT_RUNNER_HOMES}"
-read -r -a RUNNER_HOME_LIST <<<"$RUNNER_HOMES"
+RUNNER_HOMES="${RUNNER_HOMES-$DEFAULT_RUNNER_HOMES}"
+RUNNER_HOME_LIST=()
+if [ -n "$RUNNER_HOMES" ]; then
+  read -r -a RUNNER_HOME_LIST <<<"$RUNNER_HOMES"
+fi
+HOME_DIR="${HOME_DIR-}"
+DATA_MOUNT="${DATA_MOUNT-}"
+
+if [ "$HOME_DIR_OVERRIDDEN" = "1" ]; then
+  case "$HOME_DIR" in
+    *[![:space:]]*) ;;
+    *)
+      log "ERROR: HOME_DIR must not be empty when explicitly set."
+      exit 1
+      ;;
+  esac
+fi
 
 # The sandbox opt-in. SANDBOX=1 turns the run into a verification that is
 # confined to SANDBOX_ROOT; see the header for the contract.
@@ -454,13 +554,17 @@ is_live_fleet_path() {
 # check now accepts.
 assert_sandbox_writes() {
   local target resolved
+  local -a targets=("$INSTALL_PATH" "$UNIT_DIR")
   [ "$SANDBOX" = "1" ] || return 0
   if path_has_symlink "$SANDBOX_ROOT"; then
     log "ERROR: SANDBOX_ROOT is a symlink or contains one ($SANDBOX_ROOT)."
     log "ERROR: following it would make the containment root the live fleet."
     exit 1
   fi
-  for target in "$INSTALL_PATH" "$UNIT_DIR" "${RUNNER_HOME_LIST[@]:-}"; do
+  if [ "${#RUNNER_HOME_LIST[@]}" -gt 0 ]; then
+    targets+=("${RUNNER_HOME_LIST[@]}")
+  fi
+  for target in "${targets[@]}"; do
     [ -n "$target" ] || continue
     if path_has_symlink "$target"; then
       log "ERROR: refusing a symlink in a sandbox path ($target)."
@@ -488,17 +592,23 @@ assert_sandbox_writes() {
 # well, and the routine's cache sweep would then delete paths relative to
 # the unit's working directory (/).
 resolved_runner_homes() {
-  local -a homes=() out=() home
-  local joined=""
-  read -r -a homes <<<"$1"
-  for home in "${homes[@]:-}"; do
-    [ -n "$home" ] || continue
-    out+=("$(resolve_path "$home")")
-  done
-  for home in "${out[@]:-}"; do
-    [ -n "$home" ] || continue
-    joined="$joined $home"
-  done
+  local -a homes=() out=()
+  local home joined=""
+  if [ -n "$1" ]; then
+    read -r -a homes <<<"$1"
+  fi
+  if [ "${#homes[@]}" -gt 0 ]; then
+    for home in "${homes[@]}"; do
+      [ -n "$home" ] || continue
+      out+=("$(resolve_path "$home")")
+    done
+  fi
+  if [ "${#out[@]}" -gt 0 ]; then
+    for home in "${out[@]}"; do
+      [ -n "$home" ] || continue
+      joined="$joined $home"
+    done
+  fi
   printf '%s' "${joined# }"
 }
 
@@ -512,26 +622,10 @@ normalize_runner_homes() {
   fi
 }
 
-# --force is required to overwrite a host copy of the routine that differs
-# from the repo copy. The host copy is the one that has been proven under
-# real disk pressure, so replacing it is an explicit decision, never a
-# side effect of re-running the installer.
-FORCE=0
-for arg in "$@"; do
-  case "$arg" in
-    --force) FORCE=1 ;;
-    -h | --help)
-      log "usage: $0 [--force]"
-      log "  --force  overwrite a host copy of the routine that differs from"
-      log "           the repo copy (the old one is backed up next to it)"
-      exit 0
-      ;;
-    *)
-      log "ERROR: unknown argument '$arg' (see --help)"
-      exit 1
-      ;;
-  esac
-done
+if [ "$SANDBOX" = "1" ] && [ "$LIVE" = "1" ]; then
+  log "ERROR: --live cannot be combined with SANDBOX=1."
+  exit 1
+fi
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -568,7 +662,10 @@ if [ "$SANDBOX" = "1" ]; then
   fi
   SERVICE_UNIT="$UNIT_DIR/runner-disk-cleanup.service"
   TIMER_UNIT="$UNIT_DIR/runner-disk-cleanup.timer"
-  read -r -a RUNNER_HOME_LIST <<<"$RUNNER_HOMES"
+  RUNNER_HOME_LIST=()
+  if [ -n "$RUNNER_HOMES" ]; then
+    read -r -a RUNNER_HOME_LIST <<<"$RUNNER_HOMES"
+  fi
   # Check the paths as named, before they are rewritten to their physical
   # form. A symlink is invisible once resolve_path has followed it.
   assert_sandbox_writes
@@ -596,6 +693,15 @@ else
   install_path_resolved="$(resolve_path "$INSTALL_PATH")"
   default_install_path_resolved="$(resolve_path "$DEFAULT_INSTALL_PATH")"
 
+  if [ "$LIVE" = "1" ]; then
+    if [ "$install_path_resolved" != "$default_install_path_resolved" ] ||
+      ! is_systemd_unit_dir "$UNIT_DIR"; then
+      log "ERROR: --live requires the live INSTALL_PATH ($DEFAULT_INSTALL_PATH) and a live systemd UNIT_DIR."
+      log "ERROR: got INSTALL_PATH=$INSTALL_PATH and UNIT_DIR=$UNIT_DIR."
+      exit 1
+    fi
+  fi
+
   # A run that changes the install directory but not the runner homes
   # would write that directory into the LIVE runners' .path file, which is
   # the pollution that put a dead PATH entry into every job on the fleet.
@@ -618,12 +724,6 @@ else
   # does not exist — or that the sweep removes — makes the disk cleanup
   # die silently on every tick, the root filesystem fills, and both Linux
   # runners go offline with zero-step jobs.
-  #
-  # The guard does not care whether RUNNER_HOMES was named: a run is
-  # either entirely LIVE (the live defaults for all three knobs) or
-  # entirely ISOLATED (its units go to a directory systemd does not
-  # read). The documented "name RUNNER_HOMES and you are fine" advice was
-  # wrong, and following it broke the live unit.
   if is_systemd_unit_dir "$UNIT_DIR" &&
     [ "$install_path_resolved" != "$default_install_path_resolved" ]; then
     log "ERROR: UNIT_DIR is a live systemd unit directory ($UNIT_DIR) and INSTALL_PATH is not the default ($INSTALL_PATH)."
@@ -644,26 +744,28 @@ else
     exit 1
   fi
 
-  # Backstop for a mix the guards above do not name. Naming only
-  # RUNNER_HOMES leaves the install path and the unit directory at their
-  # live defaults: the run overwrites the live routine, rewrites the live
-  # unit and starts the live timer, while the operator believes the run
-  # is scoped to the scratch home.
-  live_count=0
-  if [ "$install_path_resolved" = "$default_install_path_resolved" ]; then
-    live_count=$((live_count + 1))
-  fi
-  if is_systemd_unit_dir "$UNIT_DIR"; then
-    live_count=$((live_count + 1))
-  fi
-  if [ "$runner_homes_resolved" = "$default_runner_homes_resolved" ]; then
-    live_count=$((live_count + 1))
-  fi
-  if [ "$live_count" -ne 0 ] && [ "$live_count" -ne 3 ]; then
+  # Backstop for a mix the guards above do not name. Customizing host
+  # configuration (RUNNER_HOMES, HOME_DIR or DATA_MOUNT) while leaving
+  # INSTALL_PATH and UNIT_DIR at their live defaults overwrites the live
+  # routine, rewrites the live unit and starts the live timer — so it
+  # requires an explicit --live opt-in (whereas an isolated verification
+  # sets INSTALL_PATH and UNIT_DIR, or SANDBOX=1).
+  if is_systemd_unit_dir "$UNIT_DIR" &&
+    [ "$install_path_resolved" = "$default_install_path_resolved" ]; then
+    if [ "$LIVE" != "1" ] && {
+      [ "$runner_homes_resolved" != "$default_runner_homes_resolved" ] ||
+        [ "$HOME_DIR_OVERRIDDEN" = "1" ] ||
+        [ "$DATA_MOUNT_OVERRIDDEN" = "1" ]
+    }; then
+      log "ERROR: a non-sandbox run must be entirely LIVE or entirely ISOLATED."
+      log "ERROR: INSTALL_PATH and UNIT_DIR point at the live host while host configuration (RUNNER_HOMES, HOME_DIR or DATA_MOUNT) was customized without --live."
+      log "ERROR: pass --live to install this host configuration onto the live host, or set INSTALL_PATH and UNIT_DIR (or SANDBOX=1) for an isolated run."
+      exit 1
+    fi
+  elif [ "$runner_homes_resolved" = "$default_runner_homes_resolved" ]; then
     log "ERROR: a non-sandbox run must be entirely LIVE or entirely ISOLATED."
-    log "ERROR: INSTALL_PATH, UNIT_DIR and RUNNER_HOMES are mixed"
-    log "ERROR: ($live_count of 3 still at the live default)."
-    log "ERROR: set all three, or none of them, or run with SANDBOX=1."
+    log "ERROR: INSTALL_PATH and UNIT_DIR are isolated while RUNNER_HOMES still points at the live default."
+    log "ERROR: set RUNNER_HOMES explicitly, or run with SANDBOX=1."
     exit 1
   fi
 
@@ -1011,22 +1113,60 @@ install_script() {
   log "installed $INSTALL_PATH"
 }
 
-install_units() {
-  # A newline in the path is a new line in the unit file. Quoting does
-  # not contain it: whatever follows the newline is a unit directive, so
-  # the install is refused before a file is written.
-  # A newline is a new line in the unit file. A quote, backslash, percent,
-  # dollar or backtick breaks the ExecStart quoting or is a systemd
-  # specifier. The install is refused before a file is written.
-  case "$INSTALL_PATH" in
-    *'"'* | *"'"* | *'\'* | *'%'* | *'$'* | *'`'* | *'
-'*)
-      log "ERROR: INSTALL_PATH contains a character that would break ExecStart ($INSTALL_PATH)"
+# Refuse a unit value containing characters that would split quoting, expand
+# systemd specifiers, or inject additional directives into the unit file.
+reject_unit_unsafe_value() {
+  local knob_name="$1" knob_value="$2" bs="\\"
+  case "$knob_value" in
+    *'"'* | *"'"* | *"$bs"* | *'%'* | *'$'* | *'`'* | *$'\n'* | *$'\r'*)
+      log "ERROR: $knob_name contains a character that would break the systemd unit ($knob_value)"
       log "ERROR: a quote, backslash, percent, dollar, backtick or newline would split or inject the unit."
-      log "ERROR: install the routine at a path with none of those characters."
       exit 1
       ;;
   esac
+}
+
+install_units() {
+  reject_unit_unsafe_value "INSTALL_PATH" "$INSTALL_PATH"
+  reject_unit_unsafe_value "RUNNER_HOMES" "$RUNNER_HOMES"
+
+  local -a env_lines=("Environment=HOME=/root")
+  local persisted_runner_homes default_resolved persisted_home_dir persisted_data_mount
+  persisted_runner_homes="$(resolved_runner_homes "$RUNNER_HOMES")"
+  default_resolved="$(resolved_runner_homes "$DEFAULT_RUNNER_HOMES")"
+  if [ "$RUNNER_HOMES_OVERRIDDEN" = "1" ] || [ "$SANDBOX" = "1" ] ||
+    [ "$persisted_runner_homes" != "$default_resolved" ]; then
+    reject_unit_unsafe_value "RUNNER_HOMES" "$persisted_runner_homes"
+    env_lines+=("Environment=\"RUNNER_HOMES=${persisted_runner_homes}\"")
+  fi
+
+  if [ "$HOME_DIR_OVERRIDDEN" = "1" ] || [ -n "$HOME_DIR" ]; then
+    case "$HOME_DIR" in
+      *[![:space:]]*) ;;
+      *)
+        log "ERROR: HOME_DIR must not be empty when explicitly set."
+        exit 1
+        ;;
+    esac
+    reject_unit_unsafe_value "HOME_DIR" "$HOME_DIR"
+    persisted_home_dir="$(resolve_path "$HOME_DIR")"
+    reject_unit_unsafe_value "HOME_DIR" "$persisted_home_dir"
+    env_lines+=("Environment=\"HOME_DIR=${persisted_home_dir}\"")
+  fi
+
+  if [ "$DATA_MOUNT_OVERRIDDEN" = "1" ] || [ -n "$DATA_MOUNT" ]; then
+    reject_unit_unsafe_value "DATA_MOUNT" "$DATA_MOUNT"
+    case "$DATA_MOUNT" in
+      *[![:space:]]*)
+        persisted_data_mount="$(resolve_path "$DATA_MOUNT")"
+        reject_unit_unsafe_value "DATA_MOUNT" "$persisted_data_mount"
+        ;;
+      *)
+        persisted_data_mount=""
+        ;;
+    esac
+    env_lines+=("Environment=\"DATA_MOUNT=${persisted_data_mount}\"")
+  fi
 
   # The unit files are written to a temporary file in the SAME directory
   # and renamed into place. `tee` truncates the live unit in place, and a
@@ -1037,21 +1177,22 @@ install_units() {
   service_tmp="$UNIT_DIR/.runner-disk-cleanup.service.$$"
   timer_tmp="$UNIT_DIR/.runner-disk-cleanup.timer.$$"
 
-  $SUDO tee "$service_tmp" >/dev/null <<UNIT
-[Unit]
-Description=Reclaim disk space used by the self-hosted GitHub Actions runners
-After=local-fs.target
-
-[Service]
-Type=oneshot
-ExecStart="${INSTALL_PATH}"
-Environment=HOME=/root
-Nice=19
-IOSchedulingClass=idle
-# The sweep must never wedge the timer slot; a hung prune is worse than a
-# skipped one, because the next pass would also queue behind it.
-TimeoutStartSec=600
-UNIT
+  {
+    printf '%s\n' \
+      "[Unit]" \
+      "Description=Reclaim disk space used by the self-hosted GitHub Actions runners" \
+      "After=local-fs.target" \
+      "" \
+      "[Service]" \
+      "Type=oneshot" \
+      "ExecStart=\"${INSTALL_PATH}\"" \
+      "${env_lines[@]}" \
+      "Nice=19" \
+      "IOSchedulingClass=idle" \
+      "# The sweep must never wedge the timer slot; a hung prune is worse than a" \
+      "# skipped one, because the next pass would also queue behind it." \
+      "TimeoutStartSec=600"
+  } | $SUDO tee "$service_tmp" >/dev/null
   $SUDO chmod 0644 "$service_tmp"
   $SUDO mv -f -- "$service_tmp" "$SERVICE_UNIT"
 
@@ -1086,7 +1227,8 @@ UNIT
 # and every file is made writable by its owner.
 fix_runner_ownership() {
   local runner_dir owner group cred owner_group
-  for runner_dir in "${RUNNER_HOME_LIST[@]:-}"; do
+  [ "${#RUNNER_HOME_LIST[@]}" -gt 0 ] || return 0
+  for runner_dir in "${RUNNER_HOME_LIST[@]}"; do
     [ -n "$runner_dir" ] || continue
     if [ ! -d "$runner_dir" ]; then
       log "WARN: runner home $runner_dir does not exist; skipping it"
@@ -1166,7 +1308,8 @@ fix_runner_ownership() {
 # nothing in the runner's own health check reports a problem.
 verify_runner_writable() {
   local runner_dir owner rc=0 status=0 owner_group
-  for runner_dir in "${RUNNER_HOME_LIST[@]:-}"; do
+  [ "${#RUNNER_HOME_LIST[@]}" -gt 0 ] || return 0
+  for runner_dir in "${RUNNER_HOME_LIST[@]}"; do
     [ -n "$runner_dir" ] || continue
     if [ ! -d "$runner_dir" ]; then
       log "WARN: runner home $runner_dir does not exist; skipping the write check"
@@ -1220,33 +1363,73 @@ verify_runner_writable() {
   return "$rc"
 }
 
+assert_systemd_unit_path() {
+  local unit_file="$1" unit_name expected actual
+  unit_name="$(basename "$unit_file")"
+  expected="$(resolve_path "$unit_file")"
+  if ! actual="$($SUDO systemctl show -p FragmentPath -- "$unit_name" 2>/dev/null)"; then
+    log "ERROR: could not query systemd FragmentPath for $unit_name"
+    exit 1
+  fi
+  actual="${actual%%$'\n'*}"
+  actual="${actual#FragmentPath=}"
+  if [ -z "$actual" ]; then
+    log "ERROR: systemd did not resolve a FragmentPath for $unit_name (expected $expected)"
+    exit 1
+  fi
+  case "$actual" in
+    /*) ;;
+    *)
+      log "ERROR: systemd returned a non-absolute FragmentPath for $unit_name ('$actual')"
+      exit 1
+      ;;
+  esac
+  if [ "$(resolve_path "$actual")" != "$expected" ]; then
+    log "ERROR: systemd resolved $unit_name to $actual instead of $expected"
+    log "ERROR: a higher-priority unit directory is shadowing $UNIT_DIR; refusing to touch the shadowed unit"
+    exit 1
+  fi
+}
+
 enable_timer() {
   # A unit that systemd does not read cannot be enabled — and
-  # `systemctl enable runner-disk-cleanup.timer` resolves the NAME, so it
-  # would enable the LIVE timer while the operator believes the run is
-  # isolated. The live fleet's timer is not this run's to touch.
+  # `systemctl enable runner-disk-cleanup.timer` resolves the unit name,
+  # so an isolated run must skip systemctl instead of enabling the live
+  # timer.
   if ! is_systemd_unit_dir "$UNIT_DIR"; then
     log "the unit directory $UNIT_DIR is not a systemd unit directory;"
     log "the timer was not enabled (enabling it would enable the LIVE timer)"
     return 0
   fi
+  local timer_unit_name
+  timer_unit_name="$(basename "$TIMER_UNIT")"
   $SUDO systemctl daemon-reload
-  # The path, not the name. `systemctl enable runner-disk-cleanup.timer`
-  # resolves the name through systemd's search path, and
-  # /etc/systemd/system wins over /run and /usr/lib. A run whose units
-  # went to another systemd directory would enable the live timer.
-  $SUDO systemctl enable --now "$TIMER_UNIT"
-  log "enabled $TIMER_UNIT (every 15 minutes)"
+  # Verify FragmentPath matches TIMER_UNIT before enabling --now by basename:
+  # systemd 255 treats leading-slash unit arguments to runtime commands such
+  # as `systemctl start` as filesystem mount paths (.mount), while bare unit
+  # names follow systemd's search path (/etc/systemd/system before /run).
+  assert_systemd_unit_path "$TIMER_UNIT"
+  $SUDO systemctl enable --now "$timer_unit_name"
+  log "enabled $timer_unit_name (every 15 minutes)"
 }
 
 run_once() {
-  # The same reason as in enable_timer: `systemctl start` resolves the
-  # unit NAME, so it would run the LIVE service. An isolated run verifies
-  # the installed routine directly instead.
+  # An isolated run whose units live outside systemd verifies the installed
+  # routine directly instead of calling `systemctl start`.
   if ! is_systemd_unit_dir "$UNIT_DIR"; then
     log "the unit directory $UNIT_DIR is not a systemd unit directory;"
     log "verifying the installed routine directly instead of through systemd"
-    if "$INSTALL_PATH" --status >/dev/null 2>&1; then
+    local -a verify_env=("RUNNER_HOMES=$(resolved_runner_homes "$RUNNER_HOMES")")
+    if [ "$HOME_DIR_OVERRIDDEN" = "1" ] || [ -n "$HOME_DIR" ]; then
+      verify_env+=("HOME_DIR=$(resolve_path "$HOME_DIR")")
+    fi
+    if [ "$DATA_MOUNT_OVERRIDDEN" = "1" ] || [ -n "$DATA_MOUNT" ]; then
+      case "$DATA_MOUNT" in
+        *[![:space:]]*) verify_env+=("DATA_MOUNT=$(resolve_path "$DATA_MOUNT")") ;;
+        *) verify_env+=("DATA_MOUNT=") ;;
+      esac
+    fi
+    if env "${verify_env[@]}" "$INSTALL_PATH" --status >/dev/null 2>&1; then
       log "the installed routine at $INSTALL_PATH ran (--status)"
     else
       log "ERROR: the installed routine at $INSTALL_PATH failed to run"
@@ -1254,14 +1437,14 @@ run_once() {
     fi
     return 0
   fi
-  # The path, not the name, for the same reason as enable_timer: a
-  # name resolves to whichever unit systemd finds first, which may not
-  # be the file this run just wrote.
-  if $SUDO systemctl start "$SERVICE_UNIT"; then
+  local service_unit_name
+  service_unit_name="$(basename "$SERVICE_UNIT")"
+  assert_systemd_unit_path "$SERVICE_UNIT"
+  if $SUDO systemctl start "$service_unit_name"; then
     log "ran the cleanup routine once"
   else
     log "ERROR: the cleanup routine failed; inspect it with:"
-    log "  sudo journalctl -u runner-disk-cleanup.service -n 50"
+    log "  sudo journalctl -u $service_unit_name -n 50"
     exit 1
   fi
 }
@@ -1321,7 +1504,16 @@ cleanup_path_tmp() {
 # AS THE RUNNER USER: the runner reads this file when it starts a job, so a
 # truncated file or a root-owned one breaks the next job.
 ensure_runner_path() {
-  local runner_dir path_file current bin_dir owner tmp_file mktemp_rc rc=0 owner_group
+  local runner_dir path_file current bin_dir owner tmp_file mktemp_rc rc=0 owner_group has_homes=0
+  if [ "${#RUNNER_HOME_LIST[@]}" -gt 0 ]; then
+    for runner_dir in "${RUNNER_HOME_LIST[@]}"; do
+      if [ -n "$runner_dir" ]; then
+        has_homes=1
+        break
+      fi
+    done
+  fi
+  [ "$has_homes" = "1" ] || return 0
   bin_dir="$(dirname "$INSTALL_PATH")"
   # The install directory has to exist before it goes into a .path file: a
   # dead entry costs every job on that runner a failed lookup, and the
@@ -1331,7 +1523,7 @@ ensure_runner_path() {
     log "WARN: the install directory $bin_dir does not exist; not adding it to any .path file"
     return 0
   fi
-  for runner_dir in "${RUNNER_HOME_LIST[@]:-}"; do
+  for runner_dir in "${RUNNER_HOME_LIST[@]}"; do
     [ -n "$runner_dir" ] || continue
     if [ ! -d "$runner_dir" ]; then
       log "WARN: runner home $runner_dir does not exist; skipping it"
@@ -1430,10 +1622,12 @@ sandbox_prepare() {
   # not turn an escape into a path the check now accepts.
   assert_sandbox_writes
   mkdir -p "$(dirname -- "$INSTALL_PATH")" "$UNIT_DIR"
-  for runner_dir in "${RUNNER_HOME_LIST[@]:-}"; do
-    [ -n "$runner_dir" ] || continue
-    mkdir -p "$runner_dir"
-  done
+  if [ "${#RUNNER_HOME_LIST[@]}" -gt 0 ]; then
+    for runner_dir in "${RUNNER_HOME_LIST[@]}"; do
+      [ -n "$runner_dir" ] || continue
+      mkdir -p "$runner_dir"
+    done
+  fi
   assert_sandbox_writes
 }
 
