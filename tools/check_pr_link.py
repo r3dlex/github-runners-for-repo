@@ -78,7 +78,8 @@ def check(pr_body: str, issue_state: str | None) -> tuple[int, str]:
 
 
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    description = __doc__.splitlines()[0] if __doc__ else None
+    p = argparse.ArgumentParser(description=description)
     p.add_argument(
         "--pr-body",
         default=os.environ.get("PR_BODY", ""),
