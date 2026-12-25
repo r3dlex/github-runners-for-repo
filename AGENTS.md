@@ -130,7 +130,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── adrs/                    # ADR markdown + companion .rules.ts
 │   └── rules.d.ts               # archgate rule type definitions
 ├── .github/
-│   ├── workflows/               # 8 GH Actions workflows (CI parity)
+│   ├── workflows/               # 10 GH Actions workflows (9 CI + 1 heartbeat)
 │   ├── CODEOWNERS
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── ISSUE_TEMPLATE/          # bug.md + feature.md
@@ -631,10 +631,10 @@ ever deletes, so it never leaves a root-owned artefact behind — **do not
 add a `mkdir` under a runner home to the sweep.**
 
 Every job in `.github/workflows/` sets `timeout-minutes` explicitly — 30 for
-test/build/lint work, 35 for the `*-overflow-probe` watchers (they have to out-wait
-a served primary's own 30m lifetime plus the grace), 5 for the health heartbeat
-and the verdict gate. GitHub's default is 360 minutes, and with only two Linux
-runners one hung job can occupy a runner for six hours.
+test/build/lint work, 40 for the `*-overflow-probe` watchers (they have to out-wait
+a served primary's own 30m lifetime plus the grace, retries, and polling headroom),
+5 for the health heartbeat. GitHub's default is 360 minutes, and one hung job can
+occupy a runner for six hours.
 
 **Hybrid lanes: self-hosted preferred, hosted minutes as timed overflow**
 (ARCH-006). The Linux CI workflows each run three lanes (test.yml runs one
@@ -646,7 +646,7 @@ full leg set per matrix entry):
   from failing the run; nothing may trust the job result the flag produces,
   which is why the probe reads STEP conclusions from the jobs API instead.
 - The PROBE `_X-overflow-probe` on `ubuntu-24.04` — a tiny hosted job
-  (`timeout-minutes: 35`, `permissions: contents: read + actions: read`, never
+  (`timeout-minutes: 40`, `permissions: contents: read + actions: read`, never
   `continue-on-error`) that starts IN PARALLEL with the primary and runs
   `tools/ci_queue_probe.py` (stdlib-only) to watch every primary leg through
   the run's own jobs API. Per leg: queued past the 60s grace → hosted takes

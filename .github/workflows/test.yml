@@ -81,12 +81,12 @@ jobs:
   # self-hosted; no self-hosted runner carries `ubuntu-24.04`, which keeps
   # this lane — and the canonical below — hosted-only, with the hosted
   # minutes predictable. `timeout-minutes` covers the primary's own 30m
-  # lifetime plus the grace, because the probe watches a served leg to
-  # completion.
+  # lifetime plus the grace, retries, and polling headroom, because the probe
+  # watches a served leg to completion.
   _test-overflow-probe:
     name: "test (overflow-probe)"
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: read

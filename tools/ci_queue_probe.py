@@ -19,7 +19,9 @@ For each primary leg — matched by its exact display name, for example
 `Test (self-hosted) (3.11)` — the probe answers one question per leg: how
 did the fleet serve it?
 
-- still `queued` after `--grace` seconds  -> hosted takes over (overflow:
+- still unstarted (`queued`, `waiting`,
+  `requested`, `pending`, etc.) after
+  `--grace` seconds                        -> hosted takes over (overflow:
   the fleet could not serve the leg in time, so instead of queueing
   behind it the hosted canonical runs the work).
 - watched work step concluded `success`   -> the fleet PROVED the leg:
@@ -69,13 +71,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
 API_ROOT = "https://api.github.com"
@@ -99,6 +102,9 @@ HTTP_TIMEOUT_SECONDS = 15
 # short outage rides out several of them.
 RETRIES_PER_POLL = 3
 RETRY_BACKOFF_SECONDS = 3.0
+MAX_RETRY_AFTER_SECONDS = 30.0
+_NON_RETRYABLE_HTTP_STATUSES = frozenset({401, 403, 404})
+_STARTED_OR_DONE_STATUSES = frozenset({"in_progress", "completed"})
 
 _LEG_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 
@@ -168,6 +174,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="seconds between polls (default %(default)s)",
     )
     args = parser.parse_args(argv)
+    if not math.isfinite(args.poll) or args.poll <= 0:
+        parser.error("--poll must be a finite number > 0")
+    if args.grace < 0:
+        parser.error("--grace must be >= 0")
+    if args.watch < 0:
+        parser.error("--watch must be >= 0")
     keys = [leg.key for leg in args.leg]
     repeated = sorted({key for key in keys if keys.count(key) > 1})
     if repeated:
@@ -211,27 +223,102 @@ def _fetch_run_jobs(repo: str, run_id: str, token: str) -> list[dict]:
         )
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             payload = json.load(response)
-        jobs.extend(payload.get("jobs", []))
-        total = int(payload.get("total_count", len(jobs)))
+        if not isinstance(payload, dict):
+            raise ValueError(f"unexpected jobs payload type: {type(payload).__name__}")
+        page_jobs = payload.get("jobs")
+        if not isinstance(page_jobs, list):
+            raise ValueError("jobs payload missing 'jobs' list")
+        if not all(isinstance(item, dict) for item in page_jobs):
+            raise ValueError("jobs payload contains non-object job entry")
+        if not page_jobs:
+            return jobs
+        jobs.extend(page_jobs)
+        raw_total = payload.get("total_count", len(jobs))
+        if isinstance(raw_total, bool) or not isinstance(raw_total, int | str):
+            raise ValueError(f"unexpected 'total_count' type: {type(raw_total).__name__}")
+        total = int(raw_total)
         if len(jobs) >= total or page >= MAX_PAGES:
             return jobs
         page += 1
 
 
-def _fetch_run_jobs_with_retries(repo: str, run_id: str, token: str) -> list[dict]:
+def _retry_delay(error: urllib.error.HTTPError, *, default: float) -> float:
+    if error.code != 429 or error.headers is None:
+        return default
+    raw = error.headers.get("Retry-After")
+    if raw is None:
+        return default
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(seconds):
+        return default
+    return max(0.0, min(seconds, MAX_RETRY_AFTER_SECONDS))
+
+
+def _wait_for_retry(
+    attempt: int,
+    delay: float,
+    *,
+    deadline: float | None,
+    clock: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> bool:
+    if attempt >= RETRIES_PER_POLL - 1:
+        return False
+    bounded = min(max(0.0, delay), MAX_RETRY_AFTER_SECONDS)
+    if deadline is not None:
+        remaining = deadline - clock()
+        if remaining <= 0 or bounded >= remaining:
+            return False
+    sleep(bounded)
+    return True
+
+
+def _fetch_run_jobs_with_retries(
+    repo: str,
+    run_id: str,
+    token: str,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> list[dict]:
     """Read the run's jobs, riding out a blip; raise JobsApiUnreachable otherwise.
 
-    An unreachable API is reported, not returned as "no jobs": the two mean
-    different things to a leg the fleet has already started.
+    Permanent auth/not-found errors fail immediately without retrying.
+    HTTP 429 honors a capped Retry-After header, and all retry waits stay
+    within `deadline` when provided.
     """
+    clock_fn = time.monotonic if clock is None else clock
+    sleep_fn = time.sleep if sleep is None else sleep
     last_error: BaseException | None = None
     for attempt in range(RETRIES_PER_POLL):
+        if deadline is not None and clock_fn() >= deadline:
+            break
         try:
             return _fetch_run_jobs(repo, run_id, token)
+        except urllib.error.HTTPError as error:
+            last_error = error
+            if error.code in _NON_RETRYABLE_HTTP_STATUSES:
+                print(f"::warning::jobs API returned permanent HTTP {error.code}: {error}")
+                raise JobsApiUnreachable(str(error)) from error
+            delay = _retry_delay(error, default=RETRY_BACKOFF_SECONDS)
+            if not _wait_for_retry(
+                attempt, delay, deadline=deadline, clock=clock_fn, sleep=sleep_fn
+            ):
+                break
         except (urllib.error.URLError, OSError, ValueError) as error:
             last_error = error
-            if attempt < RETRIES_PER_POLL - 1:
-                time.sleep(RETRY_BACKOFF_SECONDS)
+            if not _wait_for_retry(
+                attempt,
+                RETRY_BACKOFF_SECONDS,
+                deadline=deadline,
+                clock=clock_fn,
+                sleep=sleep_fn,
+            ):
+                break
     print(f"::warning::jobs API unreachable after {RETRIES_PER_POLL} attempts: {last_error}")
     raise JobsApiUnreachable(str(last_error))
 
@@ -289,7 +376,7 @@ def _decide_leg(
         # that stayed silent past the grace. Either way the fleet was not
         # seen serving it in time, so the answer is the same as "queued".
         return _TAKEOVER if now >= takeover_at else None
-    if str(job.get("status", "queued")) == "queued":
+    if str(job.get("status", "queued")) not in _STARTED_OR_DONE_STATUSES:
         return _TAKEOVER if now >= takeover_at else None
     conclusion = _watched_step_conclusion(job, step_name)
     if conclusion == "success":
@@ -314,7 +401,6 @@ def run_probe(
     Returns one decision per leg: "false" when the fleet proved the leg,
     "true" when the hosted overflow lane must run the work.
     """
-    fetch = fetch if fetch is not None else _fetch_run_jobs_with_retries
     env = env if env is not None else os.environ
     repo = env.get("GITHUB_REPOSITORY", "")
     run_id = env.get("GITHUB_RUN_ID", "")
@@ -344,12 +430,21 @@ def run_probe(
     takeover_at = start + args.grace
     watch_until = start + args.grace + args.watch
     while True:
-        now = clock()
         try:
-            jobs: list[dict] | None = fetch(repo, run_id, token)
+            jobs: list[dict] | None = (
+                fetch(repo, run_id, token)
+                if fetch is not None
+                else _fetch_run_jobs_with_retries(
+                    repo, run_id, token, deadline=watch_until, clock=clock, sleep=sleep
+                )
+            )
         except Exception as error:  # the probe never fails; treat as outage
             print(f"::warning::jobs fetch raised, treating as an API outage: {error}")
             jobs = None
+        # Capture `now` after the fetch completes so an outage straddling the
+        # grace deadline triggers takeover immediately instead of sleeping
+        # another poll cycle.
+        now = clock()
         for leg in legs:
             if decisions[leg.key] is not None:
                 continue
@@ -383,9 +478,12 @@ def _write_outputs(decisions: dict[str, str]) -> None:
     lines = [f"overflow_{key}={value}" for key, value in decisions.items()]
     path = os.environ.get("GITHUB_OUTPUT")
     if path:
-        with open(path, "a", encoding="utf-8") as stream:
-            for line in lines:
-                stream.write(line + "\n")
+        try:
+            with open(path, "a", encoding="utf-8") as stream:
+                for line in lines:
+                    stream.write(line + "\n")
+        except OSError as error:
+            print(f"::warning::failed to write GITHUB_OUTPUT ({path}): {error}")
     for line in lines:
         print(line)
 

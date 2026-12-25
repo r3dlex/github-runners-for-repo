@@ -25,8 +25,8 @@ whole arrangement rests on a handful of textual invariants (see AGENTS.md,
   fleet failure never fails the run and nothing may trust the primary's
   job result (no `outputs:`, no `id: mark`).
 
-The workflows are checked as text — the repository has no YAML parser
-among its dependencies and one is not worth adding for this. The test
+The workflows are checked as text so this test needs no direct YAML parser
+dependency (ARCH-006 checks the parsed YAML via `ctx.readYAML()`). The test
 slices each file into its job blocks by the two-space job keys, so it
 stays readable while still failing loud when an invariant is dropped.
 """
@@ -61,7 +61,13 @@ TEST_LEGS = ["3.11", "3.12", "3.13"]
 _JOB_KEY = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*):$", re.MULTILINE)
 _JOB_NAME = re.compile(r"^    name: (.+)$", re.MULTILINE)
 _STEP_START = re.compile(r"^      -(?: |$)", re.MULTILINE)
-_IF_LINE = re.compile(r"^ {6,8}(?:- )?if: (.+)$", re.MULTILINE)
+_IF_LINE = re.compile(r"^(?:      - if:|        if:) (.+)$", re.MULTILINE)
+_JOB_IF = re.compile(r"^    if: (.+)$", re.MULTILINE)
+_JOB_OUTPUTS = re.compile(r"^    outputs:", re.MULTILINE)
+_JOB_CONTINUE_ON_ERROR = re.compile(r"^    continue-on-error: (.+)$", re.MULTILINE)
+_JOB_TIMEOUT = re.compile(r"^    timeout-minutes: (.+)$", re.MULTILINE)
+_JOB_PERMISSIONS = re.compile(r"^    permissions:\n((?:      .+\n)+)", re.MULTILINE)
+_STEP_ID_MARK = re.compile(r"^(?:      - |        )id: mark$", re.MULTILINE)
 _RUNS_ON = re.compile(r"^    runs-on: (.+)$", re.MULTILINE)
 _NEEDS = re.compile(r"^    needs: (.+)$", re.MULTILINE)
 _LEG_KEY = re.compile(r'--leg "([^=]+)=')
@@ -86,10 +92,15 @@ def _job_blocks(text: str) -> dict[str, str]:
     keys.
     """
     lines = text.splitlines()
+    try:
+        jobs_start = lines.index("jobs:") + 1
+    except ValueError:
+        return {}
     blocks: dict[str, str] = {}
     current: str | None = None
     start = 0
-    for index, line in enumerate(lines):
+    for index in range(jobs_start, len(lines)):
+        line = lines[index]
         match = _JOB_KEY.match(line)
         if match is None:
             continue
@@ -141,19 +152,24 @@ def test_primary_is_self_hosted_linux_and_never_fails_the_run() -> None:
     for filename, (display_name, _canonical) in NON_MATRIX_CI.items():
         block = _job_blocks(_workflow_text(filename))[f"_{Path(filename).stem}-self-hosted"]
         assert _single_runs_on(block) == "[self-hosted, Linux]", filename
-        assert "continue-on-error: true" in block, filename
+        assert _JOB_CONTINUE_ON_ERROR.findall(block) == ["true"], filename
         assert _job_name(block) == display_name, filename
         # Nothing may trust the primary's job result — the flag
         # `continue-on-error` produces reports success even when the work
         # failed, so the old `outputs:`/`id: mark` plumbing must stay gone.
-        assert "outputs:" not in block, f"{filename}: primary publishes outputs"
-        assert "id: mark" not in block, f"{filename}: primary still marks its own result"
+        assert _JOB_OUTPUTS.search(block) is None, f"{filename}: primary publishes outputs"
+        assert _STEP_ID_MARK.search(block) is None, (
+            f"{filename}: primary still marks its own result"
+        )
 
     test_primary = _job_blocks(_workflow_text("test.yml"))["_test-self-hosted"]
     assert _single_runs_on(test_primary) == "[self-hosted, Linux]", "test.yml"
-    assert "continue-on-error: true" in test_primary, "test.yml"
+    assert _JOB_CONTINUE_ON_ERROR.findall(test_primary) == ["true"], "test.yml"
     assert _job_name(test_primary) == "Test (self-hosted)", "test.yml"
-    assert "outputs:" not in test_primary, "test.yml: primary publishes outputs"
+    assert _JOB_OUTPUTS.search(test_primary) is None, "test.yml: primary publishes outputs"
+    assert _STEP_ID_MARK.search(test_primary) is None, (
+        "test.yml: primary still marks its own result"
+    )
 
 
 def test_probe_is_hosted_only_and_watches_the_primary_last_work_step() -> None:
@@ -163,10 +179,17 @@ def test_probe_is_hosted_only_and_watches_the_primary_last_work_step() -> None:
         primary = blocks[f"_{base}-self-hosted"]
         probe = blocks[f"_{base}-overflow-probe"]
         assert _single_runs_on(probe) == "ubuntu-24.04", f"{filename}: probe is not hosted-only"
-        assert "timeout-minutes: 35" in probe, f"{filename}: probe watcher budget"
+        assert _JOB_TIMEOUT.findall(probe) == ["40"], f"{filename}: probe watcher budget"
+        perms_match = _JOB_PERMISSIONS.search(probe)
+        assert perms_match is not None, f"{filename}: probe declares no permissions"
+        perms_body = perms_match.group(1)
         for permission in ("contents: read", "actions: read"):
-            assert permission in probe, f"{filename}: probe permissions lack {permission}"
-        assert "continue-on-error" not in probe, f"{filename}: the probe must never be absorbed"
+            assert re.search(rf"^      {re.escape(permission)}$", perms_body, re.MULTILINE), (
+                f"{filename}: probe permissions lack {permission}"
+            )
+        assert _JOB_CONTINUE_ON_ERROR.search(probe) is None, (
+            f"{filename}: the probe must never be absorbed"
+        )
 
         step_match = re.search(r'--step "([^"]+)"', probe)
         assert step_match is not None, f"{filename}: probe has no --step"
@@ -204,33 +227,39 @@ def test_canonical_needs_only_the_probe_and_runs_unless_cancelled() -> None:
             f"{filename}: canonical needs {needs}; it must depend on the probe alone "
             f"(a `needs` on the primary lets a queued primary wedge the required check)"
         )
-        assert "if: ${{ !cancelled() }}" in canonical, (
+        assert _JOB_IF.findall(canonical) == ["${{ !cancelled() }}"], (
             f"{filename}: canonical must run on !cancelled(), not success() — a dead "
             f"probe must never skip the required check"
         )
-        _assert_every_condition_is_inverted(filename, canonical)
+        _assert_every_condition_is_exact(filename, base, canonical)
         _assert_every_step_after_route_is_gated(filename, canonical)
 
-    for filename, (_display, canonical_name) in NON_MATRIX_CI.items():
-        assert _job_name(_job_blocks(_workflow_text(filename))[Path(filename).stem]) == (
-            canonical_name
-        ), filename
 
-
-def _assert_every_condition_is_inverted(filename: str, canonical: str) -> None:
-    """Every `if:` in the canonical block must gate on `!= 'false'`.
+def _assert_every_condition_is_exact(filename: str, base: str, canonical: str) -> None:
+    """Every step `if:` in the canonical block must use the exact inverted form.
 
     The inverted polarity is the safety pin: work steps run UNLESS the
     probe literally said `false`, so a missing or garbage probe output
     can only ever cost a hosted rerun — never a vacuous green check.
+    Exact matching rejects wrappers like `false && ... != 'false'`.
     """
     conditions = _IF_LINE.findall(canonical)
     assert conditions, f"{filename}: canonical has no gated steps at all"
+    probe_id = f"_{base}-overflow-probe"
+    if filename == "test.yml":
+        expected = f"needs.{probe_id}.outputs[format('overflow_{{0}}', matrix.key)] != 'false'"
+        for condition in conditions:
+            assert condition == expected, (
+                f"{filename}: canonical condition '{condition}' != '{expected}'"
+            )
+        return
+    pattern = re.compile(
+        rf"needs\.{re.escape(probe_id)}\.outputs\.overflow_[A-Za-z0-9_-]+ != 'false'"
+    )
     for condition in conditions:
-        assert "!= 'false'" in condition, (
-            f"{filename}: canonical condition '{condition}' is not inverted — "
-            f"a condition that skips work without the probe saying 'false' "
-            f"would let a dead probe produce a vacuous green check"
+        assert pattern.fullmatch(condition), (
+            f"{filename}: canonical condition '{condition}' does not match exact inverted form "
+            f"`needs.{probe_id}.outputs.overflow_<KEY> != 'false'`"
         )
 
 
@@ -327,4 +356,12 @@ def test_health_heartbeat_stays_self_hosted_only() -> None:
     """
     text = _workflow_text("runner-health.yml")
     assert "overflow-probe" not in text
-    assert "ubuntu-24.04" not in text
+    blocks = _job_blocks(text)
+    assert blocks, "runner-health.yml has no jobs"
+    for job_id, block in blocks.items():
+        runs_on = _single_runs_on(block)
+        assert runs_on.startswith("[self-hosted,"), (
+            f"runner-health.yml job {job_id} must stay self-hosted, got {runs_on!r}"
+        )
+        assert "ubuntu-24.04" not in runs_on, f"runner-health.yml job {job_id} uses ubuntu-24.04"
+        assert "ubuntu-latest" not in runs_on, f"runner-health.yml job {job_id} uses ubuntu-latest"

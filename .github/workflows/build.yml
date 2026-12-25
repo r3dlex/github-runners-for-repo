@@ -49,18 +49,29 @@ jobs:
               print('entry point OK:', entry[0])
           "
 
+      # Distinct artifact name (`dist-fleet`) so a healthy fleet-served run
+      # still publishes build artifacts while avoiding v4 name collision if a
+      # takeover also runs the canonical `dist` upload.
+      - name: Upload dist-fleet artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-fleet
+          path: dist/
+          overwrite: true
+
   # Hosted overflow probe — see tools/ci_queue_probe.py for the full
-  # contract. Watches the primary leg below: `Verify entry point exists in
-  # built wheel` is the primary's LAST work step, so any earlier failure
-  # (uv build, install steps) shows up as the watched step being skipped or
-  # never running, and only a `success` on it proves the fleet served the
-  # leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner in this org
-  # carries that label. `timeout-minutes` covers the primary's own 30m
-  # lifetime plus the grace, because a served leg is watched to completion.
+  # contract. Watches the primary leg below: `Upload dist-fleet artifact` is
+  # the primary's LAST work step, so any earlier failure (uv build, install
+  # steps, entry-point check, upload) shows up as the watched step being
+  # skipped or never running, and only a `success` on it proves the fleet
+  # served the leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner
+  # in this org carries that label. `timeout-minutes` covers the primary's
+  # own 30m lifetime plus the grace, retries, and polling headroom, because a
+  # served leg is watched to completion.
   _build-overflow-probe:
     name: "build (overflow-probe)"
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: read
@@ -73,7 +84,7 @@ jobs:
         id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --step "Verify entry point exists in built wheel" --leg "build=Build (self-hosted)"
+        run: python3 tools/ci_queue_probe.py --step "Upload dist-fleet artifact" --leg "build=Build (self-hosted)"
 
   build:
     name: "build"
@@ -131,11 +142,10 @@ jobs:
               print('entry point OK:', entry[0])
           "
 
-      # Only the canonical publishes `dist`: artifact names are unique per
-      # run, so a second upload under the same name from the primary (which
-      # a takeover leaves queued, not cancelled) would fail whichever lane
-      # uploaded last — and on the canonical that is the required check.
-      # `overwrite` lets a re-run of this job publish again in the same run.
+      # Distinct artifact name from the primary's `dist-fleet`: artifact names
+      # are unique per run, so a takeover (which leaves the primary queued, not
+      # cancelled) cannot collide with the canonical upload. `overwrite` lets a
+      # re-run of this job publish again in the same run.
       - if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         uses: actions/upload-artifact@v4
         with:

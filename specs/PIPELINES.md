@@ -38,7 +38,7 @@ Builds the wheel and verifies the entry point exists in the build output.
 
 - **Runs:** `uv build` + entry-point verification
 - **Python:** 3.11
-- **Artifacts:** uploads `dist/` (sdist + wheel)
+- **Artifacts:** uploads `dist/` from both lanes with distinct names (`dist-fleet` on `_build-self-hosted` and `dist` with `overwrite: true` on canonical `build`), so healthy fleet-served runs still publish build artifacts without a v4 name collision on takeover
 - **Fails on:** build error or missing entry point
 
 ### archgate (`archgate.yml`)
@@ -81,8 +81,8 @@ gitleaks over the full git history.
 Every CI workflow runs three lanes (workflows with a matrix — `test.yml` — run one full set per matrix leg):
 
 1. **Primary** `_<name>-self-hosted` on `[self-hosted, Linux]` — the preferred lane; every Linux runner in the fleet (X64, ARM64-standard, arm64 minis) is eligible. `continue-on-error: true` keeps a fleet failure from failing the run.
-2. **Probe** `_<name>-overflow-probe` on `ubuntu-24.04` — tiny hosted watcher (`timeout-minutes: 35`), runs `tools/ci_queue_probe.py` in parallel with the primary and decides per leg whether the fleet served it. Only the primary's LAST step concluding `success` yields `false` (fleet served); queued, unseen or unreachable past the 60s grace, failed/skipped/missing, or a started leg past the watcher budget → `true` (hosted takes over). Always exits 0. The step (`id: queue`) writes `overflow_<key>` into `$GITHUB_OUTPUT` and the probe job publishes each decision as a job `outputs:` entry — without that mapping `needs.*.outputs.*` resolves empty and every canonical reruns hosted; the structural test pins it.
-3. **Canonical** `<name>` on `ubuntu-24.04` — unchanged id and display name (the branch-protection required context); `needs` only the probe, `if: ${{ !cancelled() }}`, and every step after `Route` under `needs._<name>-overflow-probe.outputs.overflow_<key> != 'false'`. Only the canonical publishes artifacts.
+2. **Probe** `_<name>-overflow-probe` on `ubuntu-24.04` — tiny hosted watcher (`timeout-minutes: 40`), runs `tools/ci_queue_probe.py` in parallel with the primary and decides per leg whether the fleet served it. Only the primary's LAST step concluding `success` yields `false` (fleet served); queued, unseen or unreachable past the 60s grace, failed/skipped/missing, or a started leg past the watcher budget → `true` (hosted takes over). Always exits 0. The step (`id: queue`) writes `overflow_<key>` into `$GITHUB_OUTPUT` and the probe job publishes each decision as a job `outputs:` entry — without that mapping `needs.*.outputs.*` resolves empty and every canonical reruns hosted; the structural test pins it.
+3. **Canonical** `<name>` on `ubuntu-24.04` — unchanged id and display name (the branch-protection required context); `needs` only the probe, `if: ${{ !cancelled() }}`, and every step after `Route` under `needs._<name>-overflow-probe.outputs.overflow_<key> != 'false'`. In `build.yml`, both lanes upload `dist/` under distinct artifact names (`dist-fleet` on `_build-self-hosted`, `dist` with `overwrite: true` on canonical `build`) so healthy fleet-served runs still publish artifacts without a v4 name collision if a takeover also runs the canonical.
 
 The condition polarity is fail-closed: a missing or failed probe can only ever cost a hosted rerun — never a vacuous green check. See AGENTS.md ("Hybrid lanes") for the full rationale and the three invariants that must survive any refactor, `tests/test_workflow_overflow.py` for their enforcement, and `.archgate/adrs/ARCH-006-hybrid-lane-overflow.md` for the decision and its recorded trade-offs: a takeover does not cancel the queued primary (the leg runs twice), hosted minutes are spent on every push even when the fleet serves everything (≈23 billable minutes per push here), and hosted is a hard dependency — with hosted unable to start, every required check is red regardless of fleet health.
 

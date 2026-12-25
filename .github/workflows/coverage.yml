@@ -49,11 +49,12 @@ jobs:
   # or never running, and only a `success` on it proves the fleet served the
   # leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner in this
   # org carries that label. `timeout-minutes` covers the primary's own 30m
-  # lifetime plus the grace, because a served leg is watched to completion.
+  # lifetime plus the grace, retries, and polling headroom, because a served
+  # leg is watched to completion.
   _coverage-overflow-probe:
     name: "coverage (overflow-probe)"
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: read

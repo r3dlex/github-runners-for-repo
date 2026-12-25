@@ -26,6 +26,8 @@ jobs:
       - name: Setup archgate
         if: runner.os != 'Linux' || runner.arch == 'X64'
         uses: archgate/setup-action@v1
+        with:
+          version: v0.63.0
       - name: archgate check
         # archgate-runtime: bundled
         run: archgate check
@@ -37,11 +39,12 @@ jobs:
   # and only a `success` on it proves the fleet served the leg.
   # `ubuntu-24.04` routes hosted-only: no self-hosted runner in this org
   # carries that label. `timeout-minutes` covers the primary's own 30m
-  # lifetime plus the grace, because a served leg is watched to completion.
+  # lifetime plus the grace, retries, and polling headroom, because a served
+  # leg is watched to completion.
   _archgate-overflow-probe:
     name: "archgate (overflow-probe)"
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: read
@@ -79,6 +82,8 @@ jobs:
         if: needs._archgate-overflow-probe.outputs.overflow_archgate != 'false'
         # archgate-runtime: bundled
         uses: archgate/setup-action@v1
+        with:
+          version: v0.63.0
 
       - name: archgate check
         if: needs._archgate-overflow-probe.outputs.overflow_archgate != 'false'

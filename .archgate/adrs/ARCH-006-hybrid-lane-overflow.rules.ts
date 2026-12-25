@@ -19,8 +19,10 @@ const CI_WORKFLOWS = [
 ];
 
 const HOSTED_ONLY = "ubuntu-24.04";
+const HOSTED_ALIAS = "ubuntu-latest";
 const PRIMARY_LABELS = ["self-hosted", "Linux"];
 const NEVER_SKIPPED = "${{ !cancelled() }}";
+const MIN_PROBE_TIMEOUT_MINUTES = 40;
 
 type Mapping = { [key: string]: YamlValue };
 
@@ -32,6 +34,10 @@ function mapping(value: YamlValue | undefined): Mapping | null {
 
 function text(value: YamlValue | undefined): string | null {
   return typeof value === "string" ? value : null;
+}
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function stepsOf(job: Mapping): Mapping[] {
@@ -54,11 +60,13 @@ export default {
               file: path,
               fix,
             });
+          let workflowRoot: Mapping | null = null;
           let jobs: Record<string, Mapping>;
           try {
             const { content } = await ctx.readYAML(path);
-            const raw = mapping(content)?.jobs;
-            jobs = mapping(raw) ?? {};
+            workflowRoot = mapping(content);
+            const raw = workflowRoot?.jobs;
+            jobs = (mapping(raw) ?? {}) as Record<string, Mapping>;
           } catch {
             fail("the workflow could not be read or parsed", "Fix the YAML; the lanes cannot be checked otherwise.");
             continue;
@@ -85,8 +93,23 @@ export default {
           if (probe["continue-on-error"]) {
             fail("the probe is absorbed by continue-on-error", "Remove continue-on-error from the probe.");
           }
-          if (probe["timeout-minutes"] === undefined) {
-            fail("the probe has no timeout-minutes", "Bound the probe with timeout-minutes (35 covers a served primary's 30m plus the grace).");
+          const probeTimeout = probe["timeout-minutes"];
+          if (
+            typeof probeTimeout !== "number" ||
+            !Number.isFinite(probeTimeout) ||
+            probeTimeout < MIN_PROBE_TIMEOUT_MINUTES
+          ) {
+            fail(
+              `the probe timeout-minutes is ${JSON.stringify(probeTimeout ?? null)} (must be >= ${MIN_PROBE_TIMEOUT_MINUTES})`,
+              `Bound the probe with timeout-minutes: ${MIN_PROBE_TIMEOUT_MINUTES} (covers a served primary's 30m plus grace, retries, and polling).`,
+            );
+          }
+          const probePerms = mapping(probe.permissions) ?? mapping(workflowRoot?.permissions);
+          if (probePerms?.contents !== "read" || probePerms?.actions !== "read") {
+            fail(
+              `the probe permissions are ${JSON.stringify(probePerms ?? null)}`,
+              "Grant permissions { contents: read, actions: read } on the probe job (or workflow).",
+            );
           }
           const probeStep = stepsOf(probe).find((step) => step.id === "queue");
           const probeCommand = text(probeStep?.run) ?? "";
@@ -94,7 +117,8 @@ export default {
             fail("no step with id: queue runs tools/ci_queue_probe.py", "The probe decision must come from a step with id: queue that runs tools/ci_queue_probe.py.");
           }
           const legKeys = [...probeCommand.matchAll(/--leg "([^="]+)=/g)].map((match) => match[1]);
-          const declared = Object.keys(mapping(probe.outputs) ?? {});
+          const declaredOutputs = mapping(probe.outputs) ?? {};
+          const declared = Object.keys(declaredOutputs);
           const expected = legKeys.map((key) => `overflow_${key}`).sort();
           if (legKeys.length === 0) {
             fail("the probe watches no --leg", "Pass at least one --leg \"KEY=DISPLAY NAME\" to the probe.");
@@ -105,6 +129,16 @@ export default {
               `the probe decides ${JSON.stringify(expected)} but declares ${JSON.stringify(declared)}`,
               "Map every overflow_<KEY> as a job output: `overflow_<KEY>: ${{ steps.queue.outputs.overflow_<KEY> }}`.",
             );
+          } else {
+            for (const key of expected) {
+              const expectedExpr = `\${{ steps.queue.outputs.${key} }}`;
+              if (declaredOutputs[key] !== expectedExpr) {
+                fail(
+                  `probe output ${key} maps to ${JSON.stringify(declaredOutputs[key])}`,
+                  `Map ${key} to ${expectedExpr}.`,
+                );
+              }
+            }
           }
 
           // The primary is the preferred lane, and nothing may trust its
@@ -150,26 +184,68 @@ export default {
           if (canonical["continue-on-error"]) {
             fail("the canonical is absorbed by continue-on-error", "The required check must be able to fail.");
           }
+          const canonicalSteps = stepsOf(canonical);
+          if (canonicalSteps.length === 0 || text(canonicalSteps[0]?.name) !== "Route") {
+            fail(
+              `canonical must start with a step named "Route" (got ${JSON.stringify(text(canonicalSteps[0]?.name) ?? null)})`,
+              "Keep Route as the canonical's first step and gate every step after it.",
+            );
+          }
+          const matrix = mapping(mapping(canonical.strategy)?.matrix);
+          const matrixCondition = `needs.${probeId}.outputs[format('overflow_{0}', matrix.key)] != 'false'`;
+          const nonMatrixCondition = new RegExp(
+            `^needs\\.${escapeRegex(probeId)}\\.outputs\\.(overflow_[A-Za-z0-9_-]+) != 'false'$`,
+          );
           const consumed = new Set<string>();
           let gated = 0;
-          for (const step of stepsOf(canonical).slice(1)) {
+          for (const step of canonicalSteps.slice(1)) {
             const condition = text(step.if);
-            if (condition === null || !condition.includes("!= 'false'")) {
+            const label = JSON.stringify(
+              text(step.name) ?? text(step.uses) ?? text(step.run)?.slice(0, 40) ?? "(unnamed)",
+            );
+            if (matrix !== null) {
+              if (condition !== matrixCondition) {
+                fail(
+                  `canonical matrix step ${label} has condition ${JSON.stringify(condition)}`,
+                  `Set the step condition to exact \`${matrixCondition}\`.`,
+                );
+                continue;
+              }
+              gated += 1;
+              continue;
+            }
+            const match = condition === null ? null : nonMatrixCondition.exec(condition);
+            if (match === null) {
               fail(
-                `canonical step ${JSON.stringify(text(step.name) ?? text(step.uses) ?? text(step.run)?.slice(0, 40) ?? "(unnamed)")} has no inverted condition`,
-                "Gate every canonical step after Route on `needs.<probe>.outputs.overflow_<KEY> != 'false'`.",
+                `canonical step ${label} has condition ${JSON.stringify(condition)}`,
+                `Gate every canonical step after Route on exact \`needs.${probeId}.outputs.overflow_<KEY> != 'false'\`.`,
               );
               continue;
             }
             gated += 1;
-            for (const match of condition.matchAll(/outputs\.(overflow_[A-Za-z0-9_-]+)/g)) {
-              consumed.add(match[1]);
-            }
+            consumed.add(match[1]);
           }
           if (gated === 0) {
             fail("the canonical gates no work step", "Gate every canonical work step on the inverted probe condition.");
           }
-          if (mapping(canonical.strategy)?.matrix === undefined) {
+          if (matrix !== null) {
+            const include = matrix.include;
+            const matrixKeys = Array.isArray(include)
+              ? include.map((entry) => text(mapping(entry)?.key))
+              : [];
+            const validMatrixKeys = matrixKeys.filter((key): key is string => key !== null && key.length > 0);
+            if (
+              matrixKeys.length === 0 ||
+              validMatrixKeys.length !== matrixKeys.length ||
+              new Set(validMatrixKeys).size !== validMatrixKeys.length ||
+              JSON.stringify([...validMatrixKeys].sort()) !== JSON.stringify([...legKeys].sort())
+            ) {
+              fail(
+                `canonical matrix keys ${JSON.stringify(matrixKeys)} do not match probe --leg keys ${JSON.stringify(legKeys)}`,
+                "Keep strategy.matrix.include[].key equal to the probe's --leg keys.",
+              );
+            }
+          } else {
             const consumedKeys = [...consumed].sort();
             if (JSON.stringify(consumedKeys) !== JSON.stringify(expected)) {
               fail(
@@ -188,9 +264,14 @@ export default {
           .catch(() => null);
         if (heartbeat) {
           for (const [id, job] of Object.entries(mapping(heartbeat) ?? {})) {
-            if (id.includes("overflow-probe") || job["runs-on"] === HOSTED_ONLY) {
+            const runsOn = mapping(job)?.["runs-on"];
+            const labels = Array.isArray(runsOn) ? runsOn : runsOn !== undefined ? [runsOn] : [];
+            const hasHostedLabel = labels.some(
+              (label) => label === HOSTED_ONLY || label === HOSTED_ALIAS,
+            );
+            if (id.includes("overflow-probe") || !labels.includes("self-hosted") || hasHostedLabel) {
               ctx.report.violation({
-                message: `ARCH-006 .github/workflows/runner-health.yml: job ${id} is a hosted overflow lane`,
+                message: `ARCH-006 .github/workflows/runner-health.yml: job ${id} is not self-hosted only (runs-on: ${JSON.stringify(runsOn ?? null)})`,
                 file: ".github/workflows/runner-health.yml",
                 fix: "Keep the heartbeat self-hosted only; it must observe the fleet, not stand in for it.",
               });

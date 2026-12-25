@@ -71,8 +71,10 @@ rerun and nothing else.
   last (named or not) — a step after it is invisible to the probe.
 - Keep the probe's `--leg` keys, its declared `outputs:` and the keys the
   canonical reads as the same set.
-- Publish artifacts from the canonical alone: artifact names are unique
-  per run, and a takeover leaves the primary queued, not cancelled.
+- Use distinct artifact names when both lanes upload: `build.yml` uploads
+  `dist-fleet` on the primary and `dist` (with `overwrite: true`) on the
+  canonical, because artifact names are unique per run and a takeover
+  leaves the primary queued, not cancelled.
 
 **Don't:**
 
@@ -134,8 +136,9 @@ not change.
   check goes red with a healthy fleet. That is the right trade for this
   public repository; adopting the pattern elsewhere (#38, #21) must make
   it consciously.
-- 20 extra job names per pull request (a probe and a primary per
-  workflow), and the pattern is per-repository YAML with no reusable
+- 18 extra job definitions (20 job check-runs) per pull request (a probe
+  and a primary per workflow, with `test.yml`'s primary expanding to 3
+  matrix legs), and the pattern is per-repository YAML with no reusable
   component yet.
 
 **Risks:** a pickup slower than the grace takes a healthy leg over
@@ -155,7 +158,8 @@ succeeds on the fleet — raise `--grace` if it recurs); a fleet-side failure
   step on the inverted condition with keys the probe actually decides; the
   heartbeat has no hosted lane.
 - `tests/test_workflow_overflow.py` — the same invariants as text, plus
-  the required display names against the live branch-protection contexts.
+  the required display names against the documented branch-protection
+  context list (`docs/branch-protection.md`).
 - `tests/test_ci_queue_probe.py` — the probe's decision table, including
   "only an observed `success` produces `false`".
 

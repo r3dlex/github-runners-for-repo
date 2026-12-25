@@ -19,6 +19,7 @@ import io
 import itertools
 import json
 import urllib.error
+from email.message import Message
 
 import pytest
 
@@ -103,6 +104,25 @@ def test_a_repeated_leg_key_is_rejected(
     assert "repeated: 311" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    ("flag", "value", "expected"),
+    [
+        ("--poll", "0", "--poll"),
+        ("--poll", "-1", "--poll"),
+        ("--poll", "nan", "--poll"),
+        ("--poll", "inf", "--poll"),
+        ("--grace", "-1", "--grace"),
+        ("--watch", "-1", "--watch"),
+    ],
+)
+def test_invalid_numeric_cli_args_are_rejected(
+    flag: str, value: str, expected: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        probe._parse_args(["--step", "Test", "--leg", "311=A (self-hosted)", flag, value])
+    assert expected in capsys.readouterr().err
+
+
 # ---- the watched step ----
 
 
@@ -141,10 +161,17 @@ def test_a_running_leg_is_undecided_until_the_step_concludes() -> None:
 # ---- per-leg decisions ----
 
 
-def test_a_queued_leg_is_taken_over_once_the_grace_ends() -> None:
+@pytest.mark.parametrize("status", ["queued", "waiting", "requested", "pending", "unknown"])
+def test_an_unstarted_leg_is_taken_over_once_the_grace_ends(status: str) -> None:
     args = _args(grace=60, watch=600)
-    assert probe._decide_leg(_job("X", "queued"), args.step, 60, 660, 0) is None
-    assert probe._decide_leg(_job("X", "queued"), args.step, 60, 660, 60) == probe._TAKEOVER
+    assert probe._decide_leg(_job("X", status), args.step, 60, 660, 59) is None
+    assert probe._decide_leg(_job("X", status), args.step, 60, 660, 60) == probe._TAKEOVER
+
+
+def test_a_leg_with_null_status_is_taken_over_at_the_grace() -> None:
+    job = {"name": "X", "status": None}
+    assert probe._decide_leg(job, "Test", 60, 660, 59) is None
+    assert probe._decide_leg(job, "Test", 60, 660, 60) == probe._TAKEOVER
 
 
 def test_a_leg_the_fleet_served_defers_to_the_fleet() -> None:
@@ -278,6 +305,27 @@ def test_run_probe_decides_every_leg_independently() -> None:
     }
 
 
+def test_run_probe_takes_over_immediately_when_fetch_straddles_grace() -> None:
+    now = [0]
+    sleeps: list[float] = []
+
+    def slow_outage(repo: str, run_id: str, token: str) -> list[dict]:
+        now[0] = 75
+        raise probe.JobsApiUnreachable("outage straddling grace")
+
+    decisions = probe.run_probe(
+        _args(grace=60, watch=600),
+        [LEG],
+        fetch=slow_outage,
+        clock=lambda: now[0],
+        sleep=sleeps.append,
+        env=_env(),
+    )
+
+    assert decisions == {"311": "true"}
+    assert sleeps == []
+
+
 def test_run_probe_exhausts_the_watch_budget_for_a_leg_that_never_concludes() -> None:
     running = _job(LEG.name, "in_progress", [_step("Test", None, "in_progress")])
     assert _run(lambda repo, run_id, token: [running]) == {"311": "true"}
@@ -342,6 +390,58 @@ def test_fetch_run_jobs_stops_at_the_page_cap(monkeypatch: pytest.MonkeyPatch) -
     assert len(jobs) == probe.PER_PAGE * probe.MAX_PAGES
 
 
+def test_fetch_run_jobs_stops_on_empty_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    pages = iter(
+        [
+            _page([_job("a", "queued")], total=50),
+            _page([], total=50),
+        ]
+    )
+
+    def fake_urlopen(request: object, timeout: float | None = None) -> _Response:
+        calls.append(1)
+        return _Response(next(pages))
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", fake_urlopen)
+
+    jobs = probe._fetch_run_jobs("o/r", "7", "t")
+
+    assert len(calls) == 2
+    assert [job["name"] for job in jobs] == ["a"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"[]",
+        b'"not-a-dict"',
+        b'{"jobs": null, "total_count": 0}',
+        b'{"jobs": "oops", "total_count": 1}',
+        b'{"jobs": [123], "total_count": 1}',
+        b'{"jobs": [{"name": "a", "status": "queued"}], "total_count": null}',
+        b'{"jobs": [{"name": "a", "status": "queued"}], "total_count": true}',
+        b'{"jobs": [{"name": "a", "status": "queued"}], "total_count": "nope"}',
+        b"{not json",
+    ],
+)
+def test_fetch_with_retries_treats_malformed_payloads_as_retryable(
+    monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    sleeps: list[float] = []
+    answers = iter([body, _page([_job("ok", "queued")])])
+    monkeypatch.setattr(
+        probe.urllib.request,
+        "urlopen",
+        lambda request, timeout=None: _Response(next(answers)),
+    )
+
+    jobs = probe._fetch_run_jobs_with_retries("o/r", "7", "t", sleep=sleeps.append)
+
+    assert [job["name"] for job in jobs] == ["ok"]
+    assert sleeps == [probe.RETRY_BACKOFF_SECONDS]
+
+
 def _answer(answers: itertools.chain) -> _Response:
     """Serve the next queued answer: a page, or a raised error."""
     item = next(answers)
@@ -372,7 +472,7 @@ def test_fetch_with_retries_raises_after_exhausting_every_attempt(
 
     def fake_urlopen(request: object, timeout: float | None = None) -> _Response:
         attempts.append(1)
-        raise urllib.error.HTTPError(request.full_url, 403, "forbidden", None, None)  # type: ignore[attr-defined]
+        raise urllib.error.HTTPError(request.full_url, 503, "unavailable", None, None)  # type: ignore[attr-defined]
 
     monkeypatch.setattr(probe.time, "sleep", sleeps.append)
     monkeypatch.setattr(probe.urllib.request, "urlopen", fake_urlopen)
@@ -383,6 +483,92 @@ def test_fetch_with_retries_raises_after_exhausting_every_attempt(
     assert len(attempts) == probe.RETRIES_PER_POLL
     assert len(sleeps) == probe.RETRIES_PER_POLL - 1
     assert "::warning::jobs API unreachable" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("code", [401, 403, 404])
+def test_fetch_with_retries_does_not_retry_permanent_http_errors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], code: int
+) -> None:
+    sleeps: list[float] = []
+    attempts: list[int] = []
+
+    def fake_urlopen(request: object, timeout: float | None = None) -> _Response:
+        attempts.append(1)
+        raise urllib.error.HTTPError(request.full_url, code, "permanent", None, None)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", fake_urlopen)
+
+    with pytest.raises(probe.JobsApiUnreachable):
+        probe._fetch_run_jobs_with_retries("o/r", "7", "t", sleep=sleeps.append)
+
+    assert len(attempts) == 1
+    assert sleeps == []
+    assert f"permanent HTTP {code}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_sleep"),
+    [
+        ("7", 7.0),
+        ("120", probe.MAX_RETRY_AFTER_SECONDS),
+        ("-5", 0.0),
+        ("invalid", probe.RETRY_BACKOFF_SECONDS),
+        ("nan", probe.RETRY_BACKOFF_SECONDS),
+        ("inf", probe.RETRY_BACKOFF_SECONDS),
+        (None, probe.RETRY_BACKOFF_SECONDS),
+    ],
+)
+def test_fetch_with_retries_respects_capped_retry_after_on_429(
+    monkeypatch: pytest.MonkeyPatch,
+    retry_after: str | None,
+    expected_sleep: float,
+) -> None:
+    sleeps: list[float] = []
+    calls: list[int] = []
+
+    def fake_urlopen(request: object, timeout: float | None = None) -> _Response:
+        calls.append(1)
+        if len(calls) == 1:
+            headers = Message()
+            if retry_after is not None:
+                headers["Retry-After"] = retry_after
+            raise urllib.error.HTTPError(request.full_url, 429, "rate limited", headers, None)  # type: ignore[attr-defined]
+        return _Response(_page([_job("ok", "queued")]))
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", fake_urlopen)
+
+    jobs = probe._fetch_run_jobs_with_retries("o/r", "7", "t", sleep=sleeps.append)
+
+    assert [job["name"] for job in jobs] == ["ok"]
+    assert sleeps == [expected_sleep]
+
+
+def test_fetch_with_retries_stops_before_sleeping_past_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    attempts: list[int] = []
+
+    def fake_urlopen(request: object, timeout: float | None = None) -> _Response:
+        attempts.append(1)
+        headers = Message()
+        headers["Retry-After"] = "20"
+        raise urllib.error.HTTPError(request.full_url, 429, "rate limited", headers, None)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(probe.urllib.request, "urlopen", fake_urlopen)
+
+    with pytest.raises(probe.JobsApiUnreachable):
+        probe._fetch_run_jobs_with_retries(
+            "o/r",
+            "7",
+            "t",
+            deadline=10.0,
+            clock=lambda: 0.0,
+            sleep=sleeps.append,
+        )
+
+    assert len(attempts) == 1
+    assert sleeps == []
 
 
 # ---- output and entry point ----
@@ -403,6 +589,20 @@ def test_outputs_land_on_stdout_without_github_output(
     monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
     probe._write_outputs({"311": "true"})
     assert capsys.readouterr().out.strip() == "overflow_311=true"
+
+
+def test_write_outputs_warns_and_survives_oserror(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path))
+    monkeypatch.setattr(probe, "run_probe", lambda args, legs: {"311": "true"})
+
+    status = probe.main(["--step", "Test", "--leg", "311=A (self-hosted)"])
+
+    assert status == 0
+    out = capsys.readouterr().out
+    assert "::warning::failed to write GITHUB_OUTPUT" in out
+    assert "overflow_311=true" in out
 
 
 def test_main_always_exits_zero_and_publishes_the_decisions(
