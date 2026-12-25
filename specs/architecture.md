@@ -31,7 +31,7 @@ The CLI never reads or writes to those internal paths directly.
 
 ### 2. Python CLI (`github_runners_for_repo/`)
 
-Four modules:
+Four Python modules plus bundled host scripts:
 
 - `config.py` — loads `RunnerConfig` from `.env` / environment
   variables. Exposes `runner_scope` (`org` if `GITHUB_ORG` is set,
@@ -42,18 +42,23 @@ Four modules:
   `add_runner_labels`, `set_runner_labels`, `remove_runner_label`. All
   dispatch on `config.api_path`, so the same code path serves org- and
   repo-scope.
-- `runner_manager.py` — `install` (download + extract),
-  `configure` (token + `config.sh`, non-root enforced),
-  `start` (`run.sh` or `svc.sh`, non-root enforced),
-  `stop` (`svc.sh` teardown), `status` (API list), `labels` (custom label
+- `runner_manager.py` — `provision` (`scripts/provision-host.sh`),
+  `install` (download + extract), `configure` (token + `config.sh`, non-root
+  enforced), `start` (`run.sh` or `svc.sh`, non-root enforced), `stop`
+  (`svc.sh` teardown), `status` (API list), `labels` (custom label
   inspect/add/remove/set), `remove` (API delete).
 - `cli.py` — argparse subcommand dispatch with `--target-dir`,
-  `--name`, `--labels`, `--runner-group`, `--work-dir`, `--service`,
-  `--service-user`, `--add`, `--remove`, `--set`, `--version`, and
-  `--env-file` flags.
+  `--name`, `--labels`, `--runner-group`, `--work-dir`, `--no-replace`,
+  `--service`, `--service-user`, `--non-interactive`, `--add`, `--remove`,
+  `--set`, `--version`, and `--env-file` flags.
+- `scripts/` (bundled inside the package) — `provision-host.sh` +
+  `gh_2.103.3_checksums.txt` (idempotent host toolchain + pinned `gh`
+  verification), `cleanup-host-disk.sh` (pressure-adaptive 15-minute disk
+  reclaim with `/proc` / `lsof` liveness scanning), and
+  `install-disk-cleanup.sh` (fail-closed systemd unit installer).
 
-No container runtime, no Compose, no `Dockerfile`. The CLI runs the
-official scripts directly on the host.
+The Python CLI itself uses no container runtime or Compose stack — it runs
+the official `actions/runner` scripts directly on the host.
 
 ### 3. Configuration (`.env`)
 
@@ -61,6 +66,39 @@ official scripts directly on the host.
 `GITHUB_REPOSITORY`. Optional `RUNNER_LABELS` and `RUNNER_GROUP`
 provide defaults for `configure`. See `.env.example` for the full
 list.
+
+### 4. Container-fleet node provisioning (`scripts/`, host-side)
+
+Top-level `scripts/` (not shipped in the Python wheel) provisions
+reproducible Linux x64 runner containers inside a Colima VM for horizontal
+pool capacity (`r3dlex-linux-x64-5..8` and beyond):
+
+- `scripts/colima-ci/Dockerfile` — digest-pinned non-root (`uid 1001`) x64
+  runner image with SHA-256-verified `actions/runner` tarball.
+- `scripts/colima-ci/entrypoint.sh` — recovers dangling `bin` symlinks,
+  supports `--register-only` one-shot token registration via stdin (keeping
+  `RUNNER_TOKEN` out of long-lived container env/inspect), then `exec`s
+  `run.sh`.
+- `scripts/provision-colima-ci.sh` — idempotent Colima profile setup (XDG /
+  `sshfs` aware), image build, memory-capped (`6g`/`8g`) runner containers
+  with `--recreate` rollout support, and user-level systemd autostart.
+
+### 5. Governance & fleet probes (`tools/`)
+
+Stdlib-only Python scripts executed by CI and the 15-minute fleet heartbeat:
+
+- `tools/check_pr_link.py` — enforces `Closes` / `Fixes` / `Resolves #N`
+  against an open issue (ARCH-001).
+- `tools/check_cov_threshold_drift.py` — ensures `pyproject.toml` and
+  `.github/workflows/coverage.yml` agree on the 95% coverage floor
+  (ARCH-004).
+- `tools/check_runner_tiers.py` — detects starved self-hosted runner tiers
+  within the current `runner-health.yml` run.
+- `tools/check_runner_isolation.py` — enforces non-root `euid`, empty
+  `RUNNER_ALLOW_RUNASROOT`, POSIX `chmod 0o000` enforcement, and clean
+  systemd user units.
+- `tools/ci_queue_probe.py` — watches self-hosted primary legs and drives
+  fail-closed hosted overflow in the three-lane CI workflows (ARCH-006).
 
 ## Data Flow
 
@@ -137,9 +175,10 @@ User runs `gh-runners provision`  (optionally `--non-interactive`)
         ├─ resolve_tool_dirs  → the tool user, npm prefix and PATH
         ├─ Linux:  NodeSource (Node/npm) → pipx → GitHub CLI
         │          macOS:  Homebrew  (Node/npm) → pipx → Homebrew gh
-        ├─ uv, bun, archgate, ar
-        └─ verify_gh_runnable  → run `gh` as the runner user under the
-                                 default job PATH
+        ├─ uv, bun, archgate  → install user-local tools & atomically update
+        │                       shell rc + each runner's `.path` file
+        └─ verify_gh_runnable → run `gh` as the runner user under the
+                                default job PATH
 ```
 
 `provision` is a **host-level** step, not a per-runner one: it installs

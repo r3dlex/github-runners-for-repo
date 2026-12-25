@@ -8,7 +8,7 @@ This brownfield repo runs **autobahn** directly — no hosted issue tracker, no 
 ## Work intake
 - Through **PR description only** (no Jira / Linear / GitHub Project board).
 - Every PR body must contain `Closes #N` / `Fixes #N` (enforced by archgate ADR-001 and CI workflow `pr-issue-link`).
-- Work tracking for the AI run lives under `.omc/plans/` (operational, gitignored) and `.omc/specs/` (operational, gitignored by default; committable only when the run produces a durable spec).
+- Work tracking artifacts under `.omc/{drafts,plans,research,specs,wiki}/` are tracked (AC-19; local `.omc/wiki/` output is ignored via `.omc/.gitignore`), while transient operational state under `.omc/{state,sessions,handoffs}/`, `.omc/project-memory.json`, and `.omc/template-version.json` is gitignored.
 
 ## Toolchain
 - Python 3.11+; `uv` is the only Python toolchain (ADR-003).
@@ -19,9 +19,9 @@ This brownfield repo runs **autobahn** directly — no hosted issue tracker, no 
 - archgate for ADR compliance.
 
 ## CI / verification
-- GitHub Actions, 8 required checks + 1 optional (`secrets-scan`).
-- Pre-commit mirrors the 5 fast hooks locally (lint, test, archgate, pr-issue-link, ty); pre-push mirrors coverage + deptry-pip-audit.
-- All 8 checks must pass before merge.
+- GitHub Actions: 10 workflows (9 CI + 1 scheduled `runner-health` heartbeat), enforcing 8 required logical gates across 10 required status-check contexts (`test` reports `test (3.11)`, `test (3.12)`, `test (3.13)`) + 1 optional (`secrets-scan`).
+- Pre-commit mirrors the 6 fast hooks locally (`lint`, `test`, `build`, `archgate`, `pr-issue-link`, `ty`); pre-push adds `coverage` + `deptry-pip-audit`.
+- All 10 required status-check contexts must pass before merge.
 
 ## Merge policy
 - 1 approving review.
@@ -33,4 +33,4 @@ This brownfield repo runs **autobahn** directly — no hosted issue tracker, no 
 1. **Bootstrap** — capture `.ai/init/*` + `.ai/matrix.json`. (Done at init.)
 2. **Spec & Plan** — write the spec, sequence the plan. PR description is the durable plan for reviewers; `.omc/plans/` holds the AI-side plan.
 3. **Implement** — smallest viable diff. Mirror CI locally. Keep coverage >=95%.
-4. **Verify & Ship** — run all 8 checks on the PR, ensure green, merge through the deadlock workaround if blocked.
+4. **Verify & Ship** — run all 8 logical gates (10 required status-check contexts) on the PR, ensure green, merge through the deadlock workaround if blocked.

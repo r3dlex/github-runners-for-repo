@@ -14,7 +14,7 @@ does three things and gets out of the way:
 2. **`configure`** — fetches a short-lived registration token from the GitHub API, then invokes the official `config.sh` with the resolved `--url`, `--labels`, and `--runnergroup`.
 3. **`start` / `stop`** — runs `run.sh` in the foreground or installs a `launchd` (macOS) / `systemd` (Linux) service via `svc.sh`.
 
-`status` and `remove` query and mutate the runner list at the configured scope.
+`status`, `labels`, and `remove` query and mutate the runner list and custom labels at the configured scope.
 
 No Docker, no custom runner agent, no `actions/runner-images` indirection.
 Whatever the official binary supports, the CLI supports.
@@ -268,7 +268,7 @@ to be rebuilt from scratch.
 
 ### What the routine reclaims from the shared home
 
-The two runners on the Colima VM share **one** `$HOME`, so everything a
+The two ARM64 Linux runners on the Colima VM (`r3dlex-runner-3` and `r3dlex-runner-4`) share **one** `$HOME`, so everything a
 job installs is installed once and kept for every job that follows. The
 routine sweeps that home in two classes, and they are not the same.
 
@@ -477,23 +477,24 @@ and compares it as a **fixed string**, so a directory whose name contains
 
 ### Job timeouts
 
-GitHub's default job timeout is 360 minutes. With only two Linux runners,
-one hung job can occupy a runner for six hours. Every job in
-`.github/workflows/` therefore sets `timeout-minutes` explicitly: 30
-minutes for test/build/lint work, 5 minutes for the health heartbeat and
-the verdict gate.
+GitHub's default job timeout is 360 minutes — a single hung job can occupy a
+self-hosted runner slot for six hours across the Linux fleet (2 Colima ARM64
+runners, 2 Mac mini ARM64 container runners, and 8 Linux x64 runners including
+the `r3dlex-linux-x64-5..8` Colima container nodes). Every job in
+`.github/workflows/` therefore sets `timeout-minutes` explicitly: 30 minutes
+for test/build/lint work, 40 minutes for the `*-overflow-probe` watchers, and
+5 minutes for the fleet health heartbeat.
 
-### GitHub-hosted runners cannot start for private repos
+### Hybrid lanes and GitHub-hosted overflow
 
-The org's Actions spending limit is exhausted, so GitHub-hosted runners
-refuse to start for **private** repositories:
-
-> The job was not started because recent account payments have failed or
-> your spending limit needs to be increased.
-
-Public repositories (including this one) are unaffected. For private repos
-the self-hosted fleet is the only working path — which is why the runners
-have to stay online, and why the disk routine and the job timeouts matter.
+Every Linux CI workflow uses the three-lane hybrid contract (ARCH-006): the
+self-hosted fleet is the preferred primary pool (`[self-hosted, Linux]`), a
+parallel hosted probe (`ubuntu-24.04`) watches queue pickup and primary step
+completion via `tools/ci_queue_probe.py`, and the canonical required-check job
+runs on `ubuntu-24.04` only if the fleet did not serve the leg within the 60 s
+queue grace (or the fleet leg failed). The fleet heartbeat
+(`runner-health.yml`) stays strictly self-hosted so it observes the real runner
+tiers rather than standing in for them.
 
 ## Quick Start
 
@@ -552,11 +553,12 @@ when the runner should only see a single repository.
 > `runs-on: self-hosted` workflow in any repo under the org that matches
 > your labels can start landing on these new runners — a silent behavior
 > change for repos that did not ask for them. The default label set
-> (`self-hosted,linux,x64,r3dlex-org`) includes a project-specific
-> opt-in label (`r3dlex-org`) so existing `runs-on: self-hosted` workflows
-> do **not** silently migrate. Update the opt-in label to match your
-> org, and migrate workflows with `runs-on: <your-label>` when you are
-> ready.
+> (`self-hosted,linux,x64`) matches `RunnerConfig.runner_labels` in
+> `config.py` and intentionally omits `r3dlex-org` (per the 2026-12-22
+> routing decision, `r3dlex-org` is reserved as an explicit opt-in label
+> for approved merge-ready pools). Add a custom opt-in label via
+> `RUNNER_LABELS` / `gh-runners labels` or isolate runners in a custom
+> `RUNNER_GROUP` when you need dedicated routing.
 
 > **Runner groups.** To restrict runner access to specific repos, create
 > a custom runner group in the org settings and set
@@ -585,7 +587,7 @@ Copy `.env.example` to `.env` and fill in the values. `GITHUB_ORG` and
 | `GITHUB_REPOSITORY` | One of | — | Target repo (`owner/repo`, case-sensitive) — mutually exclusive with `GITHUB_ORG` |
 | `RUNNER_NAME_PREFIX` | No | `runner` | Prefix for runner names |
 | `RUNNER_COUNT` | No | `4` | Number of runner instances |
-| `RUNNER_LABELS` | No | `self-hosted,linux,x64,r3dlex-org` | Comma-separated labels for `configure --labels` |
+| `RUNNER_LABELS` | No | `self-hosted,linux,x64` | Comma-separated labels for `configure --labels` |
 | `RUNNER_GROUP` | No | `Default` | Runner group for `configure --runner-group` |
 
 ## CLI Commands
@@ -595,9 +597,10 @@ Copy `.env.example` to `.env` and fill in the values. `GITHUB_ORG` and
 | `gh-runners provision [--non-interactive]` | Install the host toolchain jobs expect (Node/npm, pipx, gh) — idempotent |
 | `gh-runners install [--target-dir DIR] [--version VER]` | Download and extract the official `actions/runner` binary |
 | `gh-runners configure --name NAME [--target-dir DIR] [--labels L] [--runner-group G] [--work-dir W] [--no-replace]` | Fetch a JIT token, run `config.sh` with the resolved options |
-| `gh-runners start [--target-dir DIR] [--service]` | Start the runner (foreground by default; `--service` installs `launchd`/`systemd`) |
+| `gh-runners start [--target-dir DIR] [--service] [--service-user USER]` | Start the runner (foreground by default; `--service` installs `launchd`/`systemd`, `--service-user` sets the non-root Linux systemd user) |
 | `gh-runners stop [--target-dir DIR]` | Stop the runner service |
 | `gh-runners status` | List runners registered at the configured scope |
+| `gh-runners labels --name NAME [--add L1,L2] [--remove L1,L2] [--set L1,L2]` | Inspect or mutate custom labels on a registered runner (`--set ""` clears custom labels) |
 | `gh-runners remove --name NAME` | Deregister a runner by name from the configured scope |
 
 All commands accept `--env-file` to specify a custom `.env` path.
@@ -606,33 +609,38 @@ All commands accept `--env-file` to specify a custom `.env` path.
 
 1. The CLI validates configuration and verifies GitHub API access (org or repo, based on which env var is set).
 2. `install` downloads `actions-runner-<os>-<arch>-<ver>.tar.gz` from the official GitHub release and extracts it into the target directory.
-3. `configure` fetches a short-lived registration token from the appropriate `/orgs/{org}/actions/runners/registration-token` or `/repos/{owner}/{repo}/actions/runners/registration-token` endpoint, then invokes the binary's own `config.sh` with `--url`, `--token`, `--name`, `--labels`, `--runnergroup`, `--unattended`, `--replace`.
-4. `start --service` runs the binary's `svc.sh install && svc.sh start` (launchd on macOS, systemd on Linux). Without `--service`, the CLI `exec`s `run.sh` in the foreground.
+3. `configure` fetches a short-lived registration token from the appropriate `/orgs/{org}/actions/runners/registration-token` or `/repos/{owner}/{repo}/actions/runners/registration-token` endpoint, then invokes the binary's own `config.sh` with `--url`, `--token`, `--name`, `--labels`, `--runnergroup`, `--unattended`, and `--replace` (omitted when `--no-replace` is passed).
+4. `start --service` runs the binary's `svc.sh install [<service_user>] && svc.sh start` (launchd on macOS, systemd on Linux under a verified non-root service user). Without `--service`, the CLI `exec`s `run.sh` in the foreground (refusing root / non-empty `RUNNER_ALLOW_RUNASROOT`).
 5. `stop` runs `svc.sh stop && svc.sh uninstall` for service-mode runners.
 6. `status` lists runners at the configured scope via the GitHub API.
-7. `remove` looks up a runner by name and calls `DELETE` on the GitHub API.
+7. `labels` inspects, adds, replaces, or removes custom labels on a named runner via the GitHub API.
+8. `remove` looks up a runner by name and calls `DELETE` on the GitHub API.
 
 ## CI Pipelines
 
-Eight GitHub Actions workflows run on every push to `main` and on pull
-requests — zero external dependencies required. All workflows use `uv` and
-run the same commands locally and in CI (no Poetry, no custom pipeline
-runner).
+Ten GitHub Actions workflows (9 CI workflows + 1 scheduled fleet heartbeat)
+guard the repository — zero external dependencies required. All Python CI
+workflows use `uv` and run the same commands locally and in CI (no Poetry,
+no custom pipeline runner).
 
-| Workflow | Required check | What it does |
-|---|---|---|
-| **Lint** | `lint` | `uv run ruff check .` + `uv run ruff format --check .` |
-| **Test** | `test` | `uv run pytest` across Python 3.11, 3.12, 3.13 |
-| **Coverage** | `coverage` | `uv run pytest --cov=... --cov-fail-under=95` + drift guard |
-| **Build** | `build` | `uv build` + entry-point verification |
-| **archgate** | `archgate` | `archgate check` against `.archgate/adrs/*.rules.ts` |
-| **pr-issue-link** | `pr-issue-link` | PR body must contain `Closes #N` / `Fixes #N` |
-| **ty** | `ty` | `uv run ty check github_runners_for_repo` |
-| **deptry-pip-audit** | `deptry-pip-audit` | `uv run deptry .` + `uv run pip-audit` |
+| Workflow | Check context(s) | Required on `main` | What it does |
+|---|---|---|---|
+| **Lint** (`lint.yml`) | `lint` | Yes | `uv run ruff check .` + `uv run ruff format --check .` |
+| **Test** (`test.yml`) | `test (3.11)`, `test (3.12)`, `test (3.13)` | Yes (all 3 legs) | `uv run pytest` across Python 3.11, 3.12, 3.13 |
+| **Coverage** (`coverage.yml`) | `coverage` | Yes | `uv run pytest --cov=... --cov-fail-under=95` + drift guard |
+| **Build** (`build.yml`) | `build` | Yes | `uv build` + entry-point verification |
+| **archgate** (`archgate.yml`) | `archgate` | Yes | `archgate check` against `.archgate/adrs/*.rules.ts` |
+| **pr-issue-link** (`pr-issue-link.yml`) | `pr-issue-link` | Yes | PR body must contain `Closes #N` / `Fixes #N` / `Resolves #N` |
+| **ty** (`ty.yml`) | `ty` | Yes | `uv run ty check github_runners_for_repo` |
+| **deptry-pip-audit** (`deptry-pip-audit.yml`) | `deptry-pip-audit` | Yes | `uv run deptry .` + `uv run pip-audit` |
+| **secrets-scan** (`secrets-scan.yml`) | `secrets-scan` | Optional (advisory) | `gitleaks detect` over full git history with `.gitleaks.toml` |
+| **runner-health** (`runner-health.yml`) | `heartbeat (<tier>)` | Scheduled / manual | 15-minute self-hosted tier liveness, isolation & starvation probe |
 
-All 8 required checks (the 7 above + `secrets-scan`) run on every PR. See
-[`docs/branch-protection.md`](docs/branch-protection.md) for the policy
-and the audit log.
+The 8 required logical gates report **10 required branch-protection status-check
+contexts** (`test` expands to its three Python matrix legs); `secrets-scan` runs
+on every PR as an optional advisory check. See
+[`docs/branch-protection.md`](docs/branch-protection.md) for the exact policy
+and audit log.
 
 ### Run pipelines locally
 
@@ -642,7 +650,7 @@ uv tool install archgate
 uv sync
 uvx pre-commit install --hook-type pre-commit --hook-type pre-push
 
-# Mirror all 8 CI checks locally
+# Mirror all 8 required logical gates locally
 uvx pre-commit run --all-files                    # 6 fast hooks
 uvx pre-commit run --hook-stage pre-push --all-files   # + coverage + deptry-pip-audit
 
@@ -665,18 +673,20 @@ See [`specs/PIPELINES.md`](specs/PIPELINES.md) for design rationale.
 ```
 github_runners_for_repo/   # Python package (CLI, config, GitHub API client, runner manager)
   scripts/                 # provision-host.sh (toolchain) + disk cleanup routine and its installer
-tools/                     # check_pr_link.py + check_cov_threshold_drift.py
-tests/                     # Pytest suite (mocked, no live API calls, sandbox tests for the shell scripts)
+scripts/                   # Host-side Colima x64 container-fleet provisioning (Dockerfile, entrypoint, provisioner)
+tools/                     # check_pr_link.py, check_cov_threshold_drift.py, check_runner_tiers.py, check_runner_isolation.py, ci_queue_probe.py
+tests/                     # Pytest suite (mocked unit tests + sandbox tests for shell scripts and probes)
 specs/                     # Architecture and pipeline documentation
-.archgate/                 # ADRs + archgate rule type definitions
-.github/                   # CODEOWNERS + PR/issue templates + 8 GH Actions workflows
+.archgate/                 # 6 ADRs + companion .rules.ts + archgate rule type definitions
+.github/                   # CODEOWNERS + PR/issue templates + 10 GH Actions workflows (9 CI + 1 heartbeat)
 ```
 
 ## Development
 
 ```bash
-uv sync                            # Install all dependencies
-uvx pre-commit run --all-files     # Run all 8 CI checks locally
+uv sync                                                # Install all dependencies
+uvx pre-commit run --all-files                         # Run the 6 fast pre-commit hooks
+uvx pre-commit run --hook-stage pre-push --all-files   # Run pre-push hooks (coverage + deptry-pip-audit)
 ```
 
 Or run tools directly:

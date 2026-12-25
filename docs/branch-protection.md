@@ -74,7 +74,7 @@ gh api -X PUT \
 gh api repos/r3dlex/github-runners-for-repo/branches/main/protection
 ```
 
-The response must echo the payload above. Spot checks:
+The response must echo the payload above (GitHub's `GET` response also expands each context under `.required_status_checks.checks[]` with `"app_id": 15368` for GitHub Actions alongside `.required_status_checks.contexts`). Spot checks:
 
 ```bash
 # 10 required checks

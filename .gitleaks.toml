@@ -14,7 +14,6 @@ title = "github-runners-for-repo gitleaks config"
 [allowlist]
   description = "Allowlisted paths and patterns for the governance baseline"
   paths = [
-    '''tests/fixtures/pr_link_fixtures.py''',
     '''\.omc/specs/deep-interview-python-modernize-shiftleft\.md''',
     '''\.env\.example''',
   ]

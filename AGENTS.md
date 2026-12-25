@@ -47,7 +47,7 @@ uvx pre-commit run --hook-stage pre-push --all-files
 3. **Test** — Run `uv run pytest` (or the relevant test command). All tests must pass.
 4. **Fix** — If tests fail, fix immediately. Do not commit until green.
 5. **Commit** — Only when tests pass. Use clear, concise commit messages.
-6. **Pre-commit** — `uvx pre-commit run --all-files` mirrors the 8 CI checks locally.
+6. **Pre-commit** — `uvx pre-commit run --all-files` (+ `--hook-stage pre-push`) mirrors the 8 required CI checks locally.
 
 ### Commands
 
@@ -55,7 +55,7 @@ uvx pre-commit run --hook-stage pre-push --all-files
 # Install dependencies
 uv sync
 
-# Run full CI locally (mirrors the 8 GH Actions checks)
+# Run full CI locally (8 local hooks across the 10 GH Actions workflows: 9 CI + 1 heartbeat)
 uvx pre-commit run --all-files
 uvx pre-commit run --hook-stage pre-push --all-files
 
@@ -122,6 +122,8 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── test_check_runner_isolation.py
 │   ├── test_colima_ci_entrypoint.py  # Sandbox tests for the container fleet entrypoint
 │   ├── test_provision_colima_ci.py   # Sandbox tests for host-side Colima fleet provisioning
+│   ├── test_provision_gh.py     # Sandbox tests for pinned gh install & runner-user check
+│   ├── test_provision_path.py   # Sandbox tests for atomic runner .path updates
 │   ├── test_ci_queue_probe.py   # The overflow probe's decision table
 │   └── test_workflow_overflow.py  # The three-lane contract, as text invariants
 ├── specs/                       # Documentation
@@ -862,7 +864,12 @@ that tests `chmod(0o000)` / `EACCES`. `tools/check_runner_isolation.py`
 (tested by `tests/test_check_runner_isolation.py`, stdlib-only Python 3.9+)
 asserts `geteuid() != 0`, rejects any non-empty `RUNNER_ALLOW_RUNASROOT`, and
 verifies that reading a `0o000` probe file in `$RUNNER_TEMP` raises
-`PermissionError`.
+`PermissionError`. On native Linux hosts with `~/.config/systemd/user`,
+`check_systemd_user_units()` also scans `actions.runner.*.service` units and
+`<unit>.d/*.conf` drop-ins to reject any `Environment=RUNNER_ALLOW_RUNASROOT=...`
+definition — including `"0"`, which upstream `actions/runner` treats as
+non-empty and therefore root-enabling on the next restart — unless countered by
+`UnsetEnvironment=RUNNER_ALLOW_RUNASROOT` (#70).
 
 **A runner can be `online` and unable to take a job.** GitHub expires a
 runner's session long after it stops hearing from it, so the API reports
@@ -873,12 +880,37 @@ reported every one of them `online` and two of them sat idle. A host
 that hosts runners must not suspend; the fleet host holds a `sleep`
 inhibitor for that reason (`runner-keep-awake.service`).
 
+**Starvation verdicts on a saturated pool are honest signal, not flake (#69).**
+Replaying the two post-#35-fix starvation failures — runs `48416726994`
+(2026-12-09 22:07, `linux-x64` queue wait 474 s) and `49134107282` (2026-12-13
+16:27, `linux-x64` queue wait 798 s) — through `tools/check_runner_tiers.evaluate()`
+with final job data confirmed both were true positives: in each window all 4
+then-existing `linux-x64` runners were held concurrently by `r3dlex/superman`
+CI (`g6-slow` lanes up to 69 min, bootstraps up to 2.4 h), and the heartbeat
+leg started within 2 s of a runner freeing. The same capacity saturation
+recurred on 2026-12-24 07:04 (`linux-x64` queue wait 614 s) during the site
+outage. Capacity was expanded by growing the x64 pool from 4 to 8 runners
+(`r3dlex-linux-x64-5..8` Colima containers provisioned via
+`scripts/provision-colima-ci.sh`, registered under `r3dlex/superman` PR #250),
+with upstream `g6-slow` sharding tracked separately.
+
+**Heartbeat & DORA/flake doctrine:**
+
+- Keep the 90 s grace period (`DEFAULT_GRACE_SECONDS = 90` in
+  `tools/check_runner_tiers.py`). Raising it to silence 8–13 min saturation
+  waits was evaluated and rejected: a pool that cannot start a heartbeat within
+  90 s cannot start a developer job within 90 s either.
+- In DORA and flake accounting, `r3dlex/superman` `g6-slow` mutation verdicts
+  (`"N unresolved mutation survivor(s)"`) classify as ticket/product work, not
+  CI flake; only `ETIMEDOUT`, `spawn`, and dry-run-race signatures classify as
+  infrastructure transients (see `r3dlex/superman` #254/#255).
+
 ## Governance
 
 - All changes land via PR — no direct push to `main`.
 - Every PR must reference an open issue with `Closes #N` / `Fixes #N`.
 - 1 approving review is required; admins are not exempt.
-- All 8 CI checks must pass; no merges with red.
+- All 8 required CI checks (10 status-check contexts) must pass; no merges with red.
 - Run `uvx pre-commit run --all-files` before pushing.
 - uv is the only Python toolchain; do not introduce Poetry or `pipeline-runner`.
 - Architectural decisions live in `.archgate/adrs/` and are enforced by archgate.
@@ -890,7 +922,7 @@ workflow or a hidden flag. The pattern is:
 
 1. **Author an ADR.** Create `.archgate/adrs/ARCH-NNN-<slug>.md` (decision
    record) and a sibling `.archgate/adrs/ARCH-NNN-<slug>.rules.ts` (the
-   archgate-enforced rule). Follow the format used by the existing 5 ADRs
+   archgate-enforced rule). Follow the format used by the existing 6 ADRs
    (see `ARCH-001-pr-only-and-issue-link.md` for the template: context,
    decision, consequences). Use the next available `ARCH-NNN` number.
 2. **Add the workflow.** If the change introduces a new required check,

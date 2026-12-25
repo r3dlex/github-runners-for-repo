@@ -3,7 +3,7 @@ id: ARCH-005
 title: Stacked-PR phasing for governance migrations
 domain: governance
 rules: true
-files: [".github/workflows/*.yml", "pyproject.toml", "AGENTS.md"]
+files: [".github/workflows/*.yml", "pyproject.toml", "AGENTS.md", "docs/branch-protection.md", ".archgate/adrs/ARCH-005-*"]
 ---
 
 # ARCH-005 — Stacked-PR phasing for governance migrations
@@ -37,9 +37,11 @@ where the policy goes live at the earliest viable moment:
    goes green.
 3. **Phase C** is the canary PR under the full new policy.
 
-The companion rule (`branch-protection-is-applied`) enforces that branch
-protection has at least one required check — i.e. that the project is
-not in the "no policy" state.
+The companion rule (`branch-protection-is-applied`) statically verifies
+that `docs/branch-protection.md` is committed and documents
+`required_status_checks`, ensuring the repo never regresses to an
+undocumented "no policy" state. Live verification against GitHub's
+branch-protection API is documented in `docs/branch-protection.md`.
 
 ## Do's and Don'ts
 
@@ -99,11 +101,16 @@ each apply.
 **Automated:**
 
 - `.archgate/adrs/ARCH-005-stacked-pr-phasing.rules.ts` —
-  `branch-protection-is-applied` rule asserts the protection object has
-  at least one required check via `gh api`.
+  `branch-protection-is-applied` statically asserts that
+  `docs/branch-protection.md` exists and documents
+  `required_status_checks` (Archgate evaluates static repository files
+  only).
 
 **Manual:**
 
+- Operators verify live GitHub branch protection via the `gh api`
+  commands in `docs/branch-protection.md` whenever required checks are
+  applied or expanded.
 - The PR author must call out the phase number in the PR title
   (e.g., `Phase B: uv migration`).
 
