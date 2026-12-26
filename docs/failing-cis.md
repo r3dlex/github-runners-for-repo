@@ -1,6 +1,6 @@
 # Constantly Failing CIs (`r3dlex` Fleet Observation Log)
 
-Snapshot captured `2026-12-26 01:00 CET` across active `r3dlex` repositories (pushed since `2026-12-20`) monitored by the self-hosted runner fleet.
+Observations through 2026-12-26 00:03 CET across active `r3dlex` repositories (pushed since `2026-12-20`) monitored by the self-hosted runner fleet.
 
 ## Summary across active repositories
 
@@ -64,4 +64,4 @@ Snapshot captured `2026-12-26 01:00 CET` across active `r3dlex` repositories (pu
 - **Do not treat as runner/host outages** unless a job fails on runner environment setup, tool provisioning, disk full, or container permissions.
 - `superman` `G1–G11` / `G9` / `Protected policy` / mutation-survivor failures are **branch/product gate verdicts**.
 - `superman` `cpuMs` ceiling, Stryker dry-run timeouts, and Bun/macOS panics are **known tracked flakes** (`r3dlex/superman#254`, `r3dlex/superman#255`).
-- `ai-tool-workspace` `exit 127` (`superman` / `scripts/graph-drift-check.sh`) and `DPUA` `base64: error: invalid input` are **workflow/branch-level defects** in `ai-tool-workspace`.
+- `ai-tool-workspace` `exit 127` (`superman` / `scripts/graph-drift-check.sh`) and `DPUA` `base64: error: invalid input` are **workflow/branch-level defects** in `ai-tool-workspace`. Cleanup PR `r3dlex/ai-tool-workspace#143` removes the DPUA and Graph Drift workflows; the missing `superman` binary remains tracked by adoption ticket 01.
