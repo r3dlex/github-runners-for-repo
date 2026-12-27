@@ -64,20 +64,12 @@ def _run_ensure_pnpm(
     log_file = tmp_path / "npm-calls.log"
 
     npm_stub = bin_dir / "npm"
-    npm_stub.write_text(
-        "#!/usr/bin/env bash\n"
-        f'echo "npm $@" >> "{log_file}"\n'
-        "exit 0\n"
-    )
+    npm_stub.write_text(f'#!/usr/bin/env bash\necho "npm $@" >> "{log_file}"\nexit 0\n')
     npm_stub.chmod(0o755)
 
     if pnpm_present:
         pnpm_stub = bin_dir / "pnpm"
-        pnpm_stub.write_text(
-            "#!/usr/bin/env bash\n"
-            'echo "12.29.0"\n'
-            "exit 0\n"
-        )
+        pnpm_stub.write_text('#!/usr/bin/env bash\necho "12.29.0"\nexit 0\n')
         pnpm_stub.chmod(0o755)
 
     script_lines = [
