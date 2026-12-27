@@ -40,6 +40,10 @@ gap once per host:
 
 - **Node.js + npm** — Linux via NodeSource (`NODE_MAJOR`, default `22`),
   macOS via Homebrew.
+- **pnpm** — installed via npm into the same prefix (`PNPM_VERSION`, default
+  `12.29.0`), matching the `packageManager` pin of the consuming
+  repositories. GitHub-hosted runners ship it pre-installed; a bare
+  self-hosted host does not.
 - **npm global prefix** (Linux only) — the default `/usr` prefix is
   root-owned, so `npm install -g` fails with `EACCES` for the non-root
   runner user. The script repoints the prefix at the runner user's own
