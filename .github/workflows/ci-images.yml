@@ -1,0 +1,148 @@
+name: ci-images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/ci-images/**'
+      - '.github/workflows/ci-images.yml'
+  pull_request:
+    paths:
+      - 'scripts/ci-images/**'
+      - '.github/workflows/ci-images.yml'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Profile to build (or "all")'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - base
+          - node-deno
+          - python
+          - rust-go
+      bump:
+        description: 'Version bump type'
+        required: true
+        default: 'patch'
+        type: choice
+        options:
+          - major
+          - minor
+          - patch
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  REGISTRY: ghcr.io
+  REGISTRY_NAMESPACE: r3dlex
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      base: ${{ steps.changes.outputs.base }}
+      node-deno: ${{ steps.changes.outputs.node-deno }}
+      python: ${{ steps.changes.outputs.python }}
+      rust-go: ${{ steps.changes.outputs.rust-go }}
+      version-base: ${{ steps.version.outputs.base }}
+      version-node-deno: ${{ steps.version.outputs.node-deno }}
+      version-python: ${{ steps.version.outputs.python }}
+      version-rust-go: ${{ steps.version.outputs.rust-go }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed profiles
+        id: changes
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            PROFILE="${{ inputs.profile }}"
+            if [[ "$PROFILE" == "all" ]]; then
+              echo "base=true" >> "$GITHUB_OUTPUT"
+              echo "node-deno=true" >> "$GITHUB_OUTPUT"
+              echo "python=true" >> "$GITHUB_OUTPUT"
+              echo "rust-go=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "$PROFILE=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            # Detect which profiles changed
+            CHANGED=$(git diff --name-only ${{ github.event.before }} ${{ github.sha }} | grep 'scripts/ci-images/profiles/' || true)
+            for profile in base node-deno python rust-go; do
+              if echo "$CHANGED" | grep -q "scripts/ci-images/profiles/${profile}/" || \
+                 echo "$CHANGED" | grep -q "scripts/ci-images/shared/" || \
+                 [[ "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ]]; then
+                echo "${profile}=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "${profile}=false" >> "$GITHUB_OUTPUT"
+              fi
+            done
+          fi
+
+      - name: Compute versions
+        id: version
+        run: |
+          BUMP="${{ inputs.bump || 'patch' }}"
+          for profile in base node-deno python rust-go; do
+            VERSION=$(bash scripts/ci-images/version.sh "$profile" "$BUMP")
+            echo "${profile}=${VERSION}" >> "$GITHUB_OUTPUT"
+          done
+
+  build:
+    needs: detect-changes
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        profile: [base, node-deno, python, rust-go]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Skip if not changed
+        if: ${{ needs.detect-changes.outputs[matrix.profile] != 'true' }}
+        run: echo "Skipping ${{ matrix.profile }} - no changes detected"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.REGISTRY_NAMESPACE }}/ci-${{ matrix.profile }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ needs.detect-changes.outputs['version-' + matrix.profile ]}}
+            type=sha,prefix=
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./scripts/ci-images
+          file: ./scripts/ci-images/profiles/${{ matrix.profile }}/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.profile }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.profile }}
+
+      - name: Image digest
+        run: |
+          echo "Image: ${{ env.REGISTRY }}/${{ env.REGISTRY_NAMESPACE }}/ci-${{ matrix.profile }}"
+          echo "Tags: ${{ steps.meta.outputs.tags }}"
+          echo "Digest: ${{ steps.build.outputs.digest }}"
