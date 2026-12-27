@@ -33,6 +33,7 @@
 #
 # What it ensures:
 #   - Node.js + npm (Linux: NodeSource; macOS: Homebrew)
+#   - pnpm (via npm, into the same prefix; pinned by PNPM_VERSION)
 #   - An npm global prefix the runner user can write to (Linux only — the
 #     default /usr prefix is root-owned and breaks `npm install -g` with
 #     EACCES for the non-root runner user). The prefix lives in the runner
@@ -93,6 +94,7 @@
 set -euo pipefail
 
 NODE_MAJOR="${NODE_MAJOR:-22}"
+PNPM_VERSION="${PNPM_VERSION:-12.29.0}"
 # The npm prefix: where `npm install -g` puts its packages.
 #
 # It is NOT /usr/local. The bin dir of the prefix has to be writable by
@@ -574,6 +576,25 @@ ensure_node_macos() {
   # Homebrew refuses to run as root, so the documented root flow has to
   # install as the tool user.
   as_tool_user brew install node
+}
+
+# pnpm is the package manager the consuming repositories pin in
+# package.json (packageManager field). GitHub-hosted runners ship it
+# pre-installed; a bare self-hosted host does not, so the pnpm install
+# step in CI dies with "pnpm: command not found" (exit 127).
+#
+# Installed as the tool user through npm, into the same prefix that
+# ensure_node_linux repoints (or the Homebrew prefix on macOS): the
+# prefix bin directory is already on the runner PATH via USER_BIN_DIRS
+# and the .path file, so no extra PATH wiring is needed.
+ensure_pnpm() {
+  resolve_tool_dirs
+  if command -v pnpm >/dev/null 2>&1; then
+    log "pnpm $(pnpm --version) already present"
+    return
+  fi
+  log "installing pnpm ${PNPM_VERSION} via npm"
+  as_tool_user npm install -g "pnpm@${PNPM_VERSION}"
 }
 
 ensure_pipx_linux() {
@@ -1964,6 +1985,7 @@ main() {
     Linux)
       run_privileged apt-get update -y
       ensure_node_linux
+      ensure_pnpm
       ensure_pipx_linux
       # The gh install checks the directory that holds it before it
       # writes the binary into it, and again when the gh is already
@@ -1973,6 +1995,7 @@ main() {
       ;;
     Darwin)
       ensure_node_macos
+      ensure_pnpm
       ensure_pipx_macos
       ensure_gh_macos
       ;;
@@ -1991,7 +2014,7 @@ main() {
 
   verify_gh_runnable
 
-  log "host provisioning complete (uv, bun, archgate, gh on PATH)"
+  log "host provisioning complete (node, pnpm, uv, bun, archgate, gh on PATH)"
 }
 
 # Run the provisioning when the script is executed. When it is sourced — the
