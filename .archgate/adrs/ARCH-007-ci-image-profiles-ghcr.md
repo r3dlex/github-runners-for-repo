@@ -1,54 +1,62 @@
+---
+id: ARCH-007
+title: CI image profiles on GitHub Container Registry
+domain: governance
+rules: true
+files: ["scripts/ci-images/**", ".github/workflows/ci-images.yml", ".archgate/adrs/ARCH-007-*", "tests/test_ci_images.py", "scripts/provision-colima-ci.sh", "scripts/colima-ci/entrypoint.sh", "tests/test_ci_images_publish.py", "tests/test_provision_colima_ci.py", "tests/test_colima_ci_entrypoint.py"]
+---
+
 # ARCH-007: CI Image Profiles on GitHub Container Registry
 
 ## Status
 Accepted
 
 ## Context
-The self-hosted CI fleet needs reproducible, versioned runner images with pre-installed toolchains. Previously, images were built locally on each Colima host via `provision-colima-ci.sh`, leading to:
-- Configuration drift between hosts
-- Long provisioning times (full toolchain install per host)
-- No versioning or rollback capability
-- Duplicate build effort across fleet nodes
-
-The Superman CI system requires specific tools (pnpm, archgate, deno, node, lefthook, trivy, biome, git, gh) that were being installed ad-hoc per job, causing `command not found` failures and slow CI runs.
+The self-hosted CI fleet needs reproducible, versioned runner images with the
+shared Superman toolchain pre-installed. Building the toolchain independently
+on every Colima host causes configuration drift, slow provisioning, and no
+rollback path. Ad-hoc job installs also produce command-not-found failures.
+Mutable version tags, mutable derived-base references, and in-place container
+replacement would undermine that rollback and isolation contract.
 
 ## Decision
-1. **Multi-profile image strategy**: Create specialized Docker images for different workload types:
-   - `ci-base`: Foundation with shared Superman tooling (non-root runner, git, gh, node, pnpm, deno, uv, lefthook, trivy, biome, archgate)
-   - `ci-node-deno`: Extends base with Node.js/Deno ecosystem tools
-   - `ci-python`: Extends base with Python/uv tooling
-   - `ci-rust-go`: Extends base with Rust/Go toolchains
-
-2. **Registry**: GitHub Container Registry (ghcr.io) under `ghcr.io/r3dlex/`
-   - Native `GITHUB_TOKEN` authentication
-   - No additional secrets management
-   - Integrated with GitHub Actions
-
-3. **Versioning**: Semantic versioning (MAJOR.MINOR.PATCH) with `latest` tag
-   - Tags: `ci-<profile>-vX.Y.Z`, `latest`, git SHA
-   - Version bump determined by changes (major=minor=patch for initial releases)
-   - First release: `0.1.0`
-
-4. **Build pipeline**: GitHub Actions workflow (`.github/workflows/ci-images.yml`)
-   - Multi-arch builds (linux/amd64, linux/arm64)
-   - Path-filtered triggers (only rebuild changed profiles)
-   - GitHub Actions cache for layer caching
-   - PR builds without push, main branch pushes to ghcr.io
-
-5. **Non-root contract**: All images MUST run as non-root user (uid 1001)
-   - Enforced by heartbeat isolation probe
-   - No `RUNNER_ALLOW_RUNASROOT` ever
+1. Publish `base`, `node-deno`, `python`, and `rust-go` to GHCR under `ghcr.io/r3dlex/`. README records exact tools and npm 11.21.3/uv 0.14.0 lockfiles; direct archives, including pnpm/Rust, use per-architecture SHA-256 digests, and final checks assert uid 1001.
+2. Treat each `VERSION` as source of truth. Publishing preflights every selected immutable `vX.Y.Z` tag before building or pushing; existing tags and unrecognized errors abort, and only confirmed not-found counts as absent. Publish `sha-<short-sha>` tags and copy exact successful manifests to `latest` after every selected build succeeds.
+3. Require default-less `ARG BASE_IMAGE` in derived Dockerfiles. Pushed derived builds use immutable digest bases; derived-only `PUSH=1` requires explicit digest-pinned `BASE_IMAGE`. Derived images install the current shared entrypoint with mode 0755 as `ENTRYPOINT`.
+4. Separate hosted-only validation and publishing. Read-only `pull_request`/`workflow_dispatch` validation runs separate linux/amd64 and `linux/arm64` builds without `packages: write`; only push-to-`main` publishing receives job-level `packages: write` and the multi-arch manifest.
+5. Add opt-in, presence-based `PROFILE` to `scripts/provision-colima-ci.sh`: empty is rejected, unset preserves legacy behavior, and mode derives the versioned image and sole `ci-image-<profile>` selector, rejects overrides, stays x64-only, verifies the artifact, and runs by digest. Fresh-only rollout refuses existing containers/volumes even with `--recreate`, with no removal, reuse, or uncertain inspection.
+6. Keep entrypoints byte-identical with exactly one matching `ci-image-*` selector. Existing `[self-hosted, Linux]` lanes and org routing stay unchanged; profile routing waits for online labeled runners. This scaffold authorizes no publication/replacement/restarts; the first merge may publish `v0.1.0`/`latest` after review.
 
 ## Consequences
-- [OK] Reproducible builds across all fleet nodes
-- [OK] Faster provisioning (pull pre-built image vs. build from scratch)
-- [OK] Version rollback capability
-- [OK] Reduced CI job startup time (tools pre-installed)
-- [WARN] Requires `docker login ghcr.io` on each Colima host (one-time PAT setup)
-- [WARN] Registry storage costs (mitigated by GitHub's included packages)
-- [WARN] Image sprawl risk — mitigated by profile-based approach, not universal image
+- Builds are reproducible and can be rolled back to an exact version or digest.
+- Immutable version tags make collisions fail closed. A partial publish cannot
+  be resumed with the same `VERSION`; recovery needs a reviewed version bump or
+  deliberate registry cleanup.
+- `latest` moves only after all selected builds succeed, while
+  `sha-<short-sha>` tags identify the source revision.
+- Derived images must track an immutable base digest and the current shared
+  entrypoint; a derived-only publish cannot silently consume a mutable base.
+- Validation is read-only and separate from the only job that can publish.
+- Shared and Colima entrypoints stay byte-identical and require exactly one
+  matching profile selector; token comments acknowledge `config.sh --token` in
+  the short-lived process argv.
+- `PROFILE` provisioning is fresh-only and fail-closed on existing state or
+  uncertain volume inspection. It is not an in-place upgrade path; manual removal
+  or migration on an idle node is a separate reviewed operation.
+- Profile labels do not isolate the existing `[self-hosted, Linux]` lanes,
+  and no profile-specific routing is active until labeled runners are online.
+- GHCR authentication is required once on each pulling host. Registry storage
+  and multi-arch build time are ongoing costs.
+- Live provisioning, container replacement, and restarts remain separate
+  reviewed operations; this ADR alone authorizes none of them.
 
 ## References
-- Supersedes local build approach in `scripts/provision-colima-ci.sh`
-- Aligns with ARCH-003 (uv-only toolchain) for Python profile
-- Supports ARCH-006 (hybrid lane overflow) by reducing fleet startup time
+- `scripts/ci-images/README.md`
+- `scripts/ci-images/build.sh` and `scripts/ci-images/version.sh`
+- `scripts/ci-images/shared/entrypoint.sh` and `scripts/colima-ci/entrypoint.sh`
+- `scripts/provision-colima-ci.sh`
+- `.github/workflows/ci-images.yml`
+- `tests/test_ci_images.py` and `tests/test_ci_images_publish.py`
+- `tests/test_provision_colima_ci.py` and `tests/test_colima_ci_entrypoint.py`
+- ARCH-003 (uv-only Python toolchain)
+- ARCH-006 (hybrid lanes; hosted-only release exception recorded above)

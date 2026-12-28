@@ -4,10 +4,11 @@
 # Turns any Linux x86_64 host (the Inspiron 7577 is the reference node) into a
 # CI server node for the r3dlex org: a Colima VM sized for parallel mutation
 # work, the fixed NON-ROOT runner image (see colima-ci/Dockerfile), and
-# N containers with memory caps and autostart. Idempotent by default: safe to
-# re-run on a live node — existing containers are only brought up to the
-# desired caps, never recreated or restarted unless --recreate (or
-# RECREATE_CONTAINERS=1) is requested (one that is stopped is reported).
+# N containers with memory caps and autostart. Legacy mode is idempotent by
+# default: existing containers are only brought up to the desired caps, never
+# recreated or restarted unless --recreate (or RECREATE_CONTAINERS=1) is
+# requested. PROFILE mode is fresh-only and refuses existing target state even
+# with --recreate.
 #
 # The non-root contract is load-bearing and must not be weakened:
 #   - the image's USER is the dedicated runner account (uid 1001);
@@ -22,8 +23,9 @@
 # command substitution keeps it out of shell history and host argv, and each
 # unregistered container is registered by a one-shot --rm --register-only
 # container fed over stdin via the bash builtin printf before starting the
-# long-lived container with no RUNNER_TOKEN in its env, args, mounts, or
-# docker inspect):
+# long-lived container. Stdin keeps RUNNER_TOKEN out of Docker CLI argv/env,
+# docker inspect, and the long-lived container; config.sh still receives
+# --token in its short-lived process argv inside the one-shot container):
 #   RUNNER_TOKEN="$(gh api -X POST /orgs/r3dlex/actions/runners/registration-token --jq .token)" \
 #   RUNNER_START_INDEX=9 ./scripts/provision-colima-ci.sh
 #
@@ -40,6 +42,14 @@
 #   IMAGE_TAG              image the containers run                     (github-runner-linux-x64:2.338.2-nonroot)
 #   COLIMA_DIR             profile directory override                   (~/.colima/default if ~/.colima exists,
 #                                                                        else ${XDG_CONFIG_HOME:-~/.config}/colima/default)
+#   PROFILE                optional: base, node-deno, python, rust-go; derives a
+#                          versioned image and ci-image-<profile> label, pulls
+#                          with explicit linux/amd64, verifies the artifact, and
+#                          requires absent target containers/volumes (even with
+#                          --recreate); cannot be combined with IMAGE_TAG or
+#                          RUNNER_LABELS
+#   REGISTRY               image registry for PROFILE                  (ghcr.io)
+#   NAMESPACE              image namespace for PROFILE                 (GITHUB_ORG)
 #   COLIMA_CPU/…_MEMORY/…_DISK  VM sizing                               (6 / 24 / 100)
 #   COLIMA_MOUNT_TYPE      volume mount driver: sshfs, 9p, virtiofs     (sshfs on Linux QEMU x86_64)
 #   RUNNER_COUNT           containers to run                            (default 4)
@@ -104,6 +114,19 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+profile_mode=0
+if [[ -n "${PROFILE+x}" ]]; then
+  profile_mode=1
+  case "$PROFILE" in
+    base | node-deno | python | rust-go) ;;
+    *) die "PROFILE must be one of base, node-deno, python, rust-go (got '$PROFILE')" ;;
+  esac
+  [[ -z "${IMAGE_TAG+x}" ]] ||
+    die "IMAGE_TAG cannot be set when PROFILE is set; the profile derives both image and labels"
+  [[ -z "${RUNNER_LABELS+x}" ]] ||
+    die "RUNNER_LABELS cannot be set when PROFILE is set; the profile derives both image and labels"
+fi
+
 # The provisioning itself must not run as root: the containers it creates
 # are non-root by construction, and a root shell here is a misconfiguration
 # waiting to leak into the fleet.
@@ -123,6 +146,8 @@ if [[ -n "${COLIMA_DIR:-}" ]]; then
 fi
 
 GITHUB_ORG="${GITHUB_ORG:-r3dlex}"
+REGISTRY="${REGISTRY:-ghcr.io}"
+NAMESPACE="${NAMESPACE:-$GITHUB_ORG}"
 IMAGE_TAG="${IMAGE_TAG:-github-runner-linux-x64:2.338.2-nonroot}"
 COLIMA_CPU="${COLIMA_CPU:-6}"
 COLIMA_MEMORY="${COLIMA_MEMORY:-24}"
@@ -134,6 +159,18 @@ RUNNER_START_INDEX="${RUNNER_START_INDEX:?RUNNER_START_INDEX is required — the
 RUNNER_LABELS="${RUNNER_LABELS:-ubuntu-latest}"
 CONTAINER_MEMORY="${CONTAINER_MEMORY:-6g}"
 CONTAINER_MEMORY_SWAP="${CONTAINER_MEMORY_SWAP:-8g}"
+
+if [[ "$profile_mode" -eq 1 ]]; then
+  profile_version_file="$SCRIPT_DIR/ci-images/profiles/$PROFILE/VERSION"
+  [[ -r "$profile_version_file" ]] ||
+    die "PROFILE '$PROFILE' has no readable version file at $profile_version_file"
+  profile_version="$(<"$profile_version_file")"
+  [[ "$profile_version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+    die "PROFILE '$PROFILE' has an invalid semantic version in $profile_version_file"
+  profile_image_repo="$REGISTRY/$NAMESPACE/ci-$PROFILE"
+  IMAGE_TAG="$profile_image_repo:v$profile_version"
+  RUNNER_LABELS="ci-image-$PROFILE"
+fi
 
 [[ "$COLIMA_CPU" =~ ^[1-9][0-9]*$ ]] || die "COLIMA_CPU must be a positive integer (got '$COLIMA_CPU')"
 [[ "$COLIMA_MEMORY" =~ ^[1-9][0-9]*$ ]] || die "COLIMA_MEMORY must be a positive integer (got '$COLIMA_MEMORY')"
@@ -203,6 +240,191 @@ if ! colima_output="$(colima start 2>&1)"; then
 fi
 printf '%s\n' "$colima_output" | tail -3
 
+# --- 2. Image and fresh-target preflight -----------------------------------------
+if [[ "$profile_mode" -eq 1 ]]; then
+  # PROFILE is a fresh rollout, not an in-place upgrade. Check every target
+  # before pulling or creating anything; never run a probe container here.
+  profile_target_names=()
+  for ((i = 0; i < 10#$RUNNER_COUNT; i++)); do
+    idx=$((10#$RUNNER_START_INDEX + i))
+    profile_target_names+=("${RUNNER_NAME_PREFIX}${idx}")
+  done
+
+  profile_volume_inspect() {
+    PROFILE_VOLUME_OUTPUT=""
+    PROFILE_VOLUME_STATUS=0
+    PROFILE_VOLUME_OUTPUT="$(docker volume inspect "$1" 2>&1)" ||
+      PROFILE_VOLUME_STATUS=$?
+  }
+
+  profile_volume_not_found() {
+    local output="$1"
+    # Only explicit Docker missing-volume responses prove absence. Permission,
+    # daemon, transport, and unknown errors must fail closed.
+    [[ "$output" == "Error response from daemon: volume name "*" not found"* ||
+      "$output" == "Error response from daemon: no such volume"* ||
+      "$output" == "Error response from daemon: get "*": no such volume"* ||
+      "$output" == "Error response from daemon: Get "*": no such volume"* ]]
+  }
+
+  profile_refuse_existing() {
+    printf 'PROFILE=%s requires fresh target containers and state volumes; existing state will not be reused or modified.\n' "$PROFILE" >&2
+    local name vol
+    if [[ "${#profile_existing_containers[@]}" -gt 0 ]]; then
+      for name in "${profile_existing_containers[@]}"; do
+        printf '  existing container: %s\n' "$name" >&2
+      done
+    fi
+    if [[ "${#profile_existing_volumes[@]}" -gt 0 ]]; then
+      for vol in "${profile_existing_volumes[@]}"; do
+        printf '  existing state volume: %s\n' "$vol" >&2
+      done
+    fi
+    printf 'On an idle node, deliberately remove the old state first, or use a separately reviewed migration. Manual commands for the conflicting targets:\n' >&2
+    if [[ "${#profile_existing_containers[@]}" -gt 0 ]]; then
+      for name in "${profile_existing_containers[@]}"; do
+        printf '  docker rm -f %s\n' "$name" >&2
+      done
+    fi
+    if [[ "${#profile_existing_volumes[@]}" -gt 0 ]]; then
+      for vol in "${profile_existing_volumes[@]}"; do
+        printf '  docker volume rm %s\n' "$vol" >&2
+      done
+    fi
+    die "PROFILE=$PROFILE rollout refused; no target container or volume was changed"
+  }
+
+  profile_preflight_targets() {
+    local name vol
+    profile_existing_containers=()
+    profile_existing_volumes=()
+    PROFILE_CONTAINER_LIST=""
+    PROFILE_CONTAINER_LIST_STATUS=0
+    PROFILE_CONTAINER_LIST="$(docker ps -a --format '{{.Names}}' 2>&1)" ||
+      PROFILE_CONTAINER_LIST_STATUS=$?
+    if [[ "$PROFILE_CONTAINER_LIST_STATUS" -ne 0 ]]; then
+      printf '%s\n' "$PROFILE_CONTAINER_LIST" >&2
+      die "could not list target containers before PROFILE=$PROFILE rollout; no target was changed"
+    fi
+    if [[ "${#profile_target_names[@]}" -gt 0 ]]; then
+      for name in "${profile_target_names[@]}"; do
+        if grep -qxF -- "$name" <<<"$PROFILE_CONTAINER_LIST"; then
+          profile_existing_containers+=("$name")
+        fi
+        vol="${name}-runner"
+        profile_volume_inspect "$vol"
+        if [[ "$PROFILE_VOLUME_STATUS" -eq 0 ]]; then
+          profile_existing_volumes+=("$vol")
+        elif [[ "$PROFILE_VOLUME_STATUS" -ne 1 ]] || ! profile_volume_not_found "$PROFILE_VOLUME_OUTPUT"; then
+          printf '%s\n' "$PROFILE_VOLUME_OUTPUT" >&2
+          die "could not confirm state volume $vol is absent (docker volume inspect exited $PROFILE_VOLUME_STATUS); refusing PROFILE=$PROFILE before any creation or removal"
+        fi
+      done
+    fi
+    if [[ "${#profile_existing_containers[@]}" -gt 0 || "${#profile_existing_volumes[@]}" -gt 0 ]]; then
+      profile_refuse_existing
+    fi
+  }
+
+  profile_preflight_targets
+  if [[ "${#profile_target_names[@]}" -gt 0 && -z "${_runner_token//[[:space:]]/}" ]]; then
+    die "RUNNER_TOKEN is required for PROFILE=$PROFILE so every fresh target gets a new registration with label ci-image-$PROFILE"
+  fi
+
+  PROFILE_PULL_OUTPUT=""
+  PROFILE_PULL_STATUS=0
+  PROFILE_PULL_OUTPUT="$(docker pull --platform linux/amd64 "$IMAGE_TAG" 2>&1)" ||
+    PROFILE_PULL_STATUS=$?
+  if [[ "$PROFILE_PULL_STATUS" -ne 0 ]]; then
+    printf '%s\n' "$PROFILE_PULL_OUTPUT" >&2
+    die "docker pull failed for $IMAGE_TAG on linux/amd64; no container was created"
+  fi
+
+  profile_image_inspect() {
+    PROFILE_IMAGE_OUTPUT=""
+    PROFILE_IMAGE_STATUS=0
+    PROFILE_IMAGE_OUTPUT="$(docker image inspect --format "$1" "$IMAGE_TAG" 2>&1)" ||
+      PROFILE_IMAGE_STATUS=$?
+    if [[ "$PROFILE_IMAGE_STATUS" -ne 0 ]]; then
+      printf '%s\n' "$PROFILE_IMAGE_OUTPUT" >&2
+      die "could not inspect pulled image $IMAGE_TAG; refusing PROFILE=$PROFILE before container creation"
+    fi
+  }
+
+  profile_image_inspect '{{.Os}}/{{.Architecture}}'
+  [[ "$PROFILE_IMAGE_OUTPUT" == "linux/amd64" ]] ||
+    die "pulled image $IMAGE_TAG has platform '$PROFILE_IMAGE_OUTPUT' (expected linux/amd64)"
+
+  profile_image_inspect '{{.Config.User}}'
+  case "$PROFILE_IMAGE_OUTPUT" in
+    runner | 1001) ;;
+    *) die "pulled image $IMAGE_TAG has Config.User '$PROFILE_IMAGE_OUTPUT' (expected runner or 1001)" ;;
+  esac
+
+  profile_image_inspect '{{range .Config.Env}}{{println .}}{{end}}'
+  profile_env_count=0
+  while IFS= read -r profile_env_entry; do
+    [[ -n "$profile_env_entry" ]] || continue
+    case "$profile_env_entry" in
+      CI_IMAGE_PROFILE=*)
+        profile_env_count=$((profile_env_count + 1))
+        [[ "$profile_env_entry" == "CI_IMAGE_PROFILE=$PROFILE" ]] ||
+          die "pulled image $IMAGE_TAG has unexpected environment entry '$profile_env_entry' (expected exactly CI_IMAGE_PROFILE=$PROFILE)"
+        ;;
+    esac
+  done <<<"$PROFILE_IMAGE_OUTPUT"
+  [[ "$profile_env_count" -eq 1 ]] ||
+    die "pulled image $IMAGE_TAG must contain exactly one CI_IMAGE_PROFILE=$PROFILE environment entry (found $profile_env_count)"
+
+  profile_image_inspect '{{index .Config.Labels "org.opencontainers.image.version"}}'
+  [[ "$PROFILE_IMAGE_OUTPUT" == "v$profile_version" ]] ||
+    die "pulled image $IMAGE_TAG has org.opencontainers.image.version '$PROFILE_IMAGE_OUTPUT' (expected v$profile_version)"
+
+  profile_image_inspect '{{range .RepoDigests}}{{println .}}{{end}}'
+  profile_digest=""
+  profile_digest_count=0
+  while IFS= read -r profile_repo_digest; do
+    [[ -n "$profile_repo_digest" ]] || continue
+    case "$profile_repo_digest" in
+      "$profile_image_repo"@*)
+        profile_digest_count=$((profile_digest_count + 1))
+        profile_digest="${profile_repo_digest#*@}"
+        [[ "$profile_digest" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+          die "pulled image $IMAGE_TAG has an invalid RepoDigests digest '$profile_repo_digest'"
+        ;;
+    esac
+  done <<<"$PROFILE_IMAGE_OUTPUT"
+  [[ "$profile_digest_count" -eq 1 ]] ||
+    die "pulled image $IMAGE_TAG has $profile_digest_count matching RepoDigests entries for $profile_image_repo (expected exactly one)"
+  PROFILE_IMAGE_REF="$profile_image_repo@$profile_digest"
+
+  # Re-check all targets after the read-only artifact checks and before the
+  # first creation, so newly appeared state is not silently reused.
+  profile_preflight_targets
+
+  if [[ "${#profile_target_names[@]}" -gt 0 ]]; then
+    for name in "${profile_target_names[@]}"; do
+      vol="${name}-runner"
+      echo "registering fresh container $name ($PROFILE_IMAGE_REF) via one-shot stdin container"
+      # Stdin protects the Docker CLI and long-lived container boundary. The
+      # short-lived config.sh process inside this one-shot container necessarily
+      # receives --token in its own argv.
+      printf '%s\n' "$_runner_token" | docker run --rm -i --platform linux/amd64 \
+        -e "RUNNER_URL=https://github.com/$GITHUB_ORG" \
+        -e "RUNNER_NAME=$name" \
+        -e "RUNNER_LABELS=$RUNNER_LABELS" \
+        -v "$vol:/home/runner/actions-runner" \
+        "$PROFILE_IMAGE_REF" --register-only
+
+      echo "launching fresh container $name ($PROFILE_IMAGE_REF)"
+      docker run -d --name "$name" --restart unless-stopped --init \
+        --platform linux/amd64 \
+        --memory "$CONTAINER_MEMORY" --memory-swap "$CONTAINER_MEMORY_SWAP" \
+        -v "$vol:/home/runner/actions-runner" \
+        "$PROFILE_IMAGE_REF"
+    done
+  fi
+else
 # --- 2. Image ----------------------------------------------------------------
 docker build -t "$IMAGE_TAG" "$SCRIPT_DIR/colima-ci"
 
@@ -270,8 +492,10 @@ if [[ "${#launch_names[@]}" -gt 0 ]]; then
     if [[ "$has_token" -eq 1 ]]; then
       echo "registering container $name ($IMAGE_TAG) via one-shot stdin container"
       # Register in a short-lived --rm container fed over stdin (printf is a bash
-      # builtin), so RUNNER_TOKEN never enters host argv, docker inspect, or the
-      # long-lived container's /proc/1/environ where jobs could read it. When
+      # builtin), so RUNNER_TOKEN stays out of host/Docker CLI argv, docker
+      # inspect, and the long-lived container's /proc/1/environ where jobs could
+      # read it. config.sh receives --token in its short-lived process argv inside
+      # the one-shot container. When
       # $vol already carries .runner, --register-only exits 0 idempotently.
       # To force a fresh re-registration after deleting the runner on GitHub,
       # remove both the container and its state volume:
@@ -286,7 +510,8 @@ if [[ "${#launch_names[@]}" -gt 0 ]]; then
 
     echo "launching container $name ($IMAGE_TAG)"
     # --init: a PID 1 that forwards SIGTERM and reaps the zombies jobs leave
-    # behind. No RUNNER_TOKEN is passed in env, args, mounts, or docker inspect.
+    # behind. No RUNNER_TOKEN is passed in the long-lived container's env, args,
+    # mounts, or docker inspect.
     docker run -d --name "$name" --restart unless-stopped --init \
       --memory "$CONTAINER_MEMORY" --memory-swap "$CONTAINER_MEMORY_SWAP" \
       -v "$vol:/home/runner/actions-runner" \
@@ -294,6 +519,8 @@ if [[ "${#launch_names[@]}" -gt 0 ]]; then
   done
 fi
 unset _runner_token
+
+fi
 
 # --- 4. Autostart after host reboot ------------------------------------------
 # A user manager only exists once the user logs in — or always, when

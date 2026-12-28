@@ -4,8 +4,9 @@ Replaces `id`, `uname`, `colima`, `docker`, `systemctl`, and `loginctl` with
 deterministic stubs on `PATH` so the tests verify XDG/legacy `COLIMA_DIR`
 resolution, `COLIMA_MOUNT_TYPE` defaults and drift reporting, `--recreate`
 container/volume migration and fail-fast preflight, `colima.service` atomic
-updates, guardrails, and zero `RUNNER_TOKEN` leakage on every platform without
-touching a live VM or Docker daemon.
+updates, guardrails, and token confinement at the Docker CLI boundary without
+touching a live VM or Docker daemon. `config.sh` receives `--token` in its
+short-lived argv inside the one-shot container; stdin does not hide that argv.
 """
 
 from __future__ import annotations
@@ -18,6 +19,10 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "provision-colima-ci.sh"
+PROFILES_ROOT = SCRIPT.parent / "ci-images" / "profiles"
+PROFILES = ("base", "node-deno", "python", "rust-go")
+
+IMAGE_DIGEST = "sha256:" + "0123456789abcdef" * 4
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="provisioning needs bash")
 
@@ -93,14 +98,25 @@ printf '%s\\n' "${STUB_LINGER:-yes}"
 DOCKER_STUB = (
     "#!/usr/bin/env bash\nset -euo pipefail\nTOOL_NAME=docker\n"
     + RECORD_CALL_PREAMBLE
-    + """\
+    + r"""
 subcmd="${1:-}"
 shift || true
 case "$subcmd" in
   build)
     exit 0
     ;;
+  pull)
+    if [[ -n "${STUB_PULL_ERROR+x}" ]]; then
+      printf '%s\n' "$STUB_PULL_ERROR" >&2
+      exit "${STUB_PULL_STATUS:-1}"
+    fi
+    exit 0
+    ;;
   ps)
+    if [[ -n "${STUB_PS_ERROR+x}" ]]; then
+      printf '%s\n' "$STUB_PS_ERROR" >&2
+      exit "${STUB_PS_STATUS:-1}"
+    fi
     shopt -s nullglob
     entries=("$STUB_STATE"/containers/*)
     shopt -u nullglob
@@ -109,11 +125,11 @@ case "$subcmd" in
         cname="$(basename "$entry")"
         state="$(cat "$entry")"
         if [[ "${1:-}" == "-a" ]]; then
-          printf '%s\\n' "$cname"
+          printf '%s\n' "$cname"
         elif [[ "$state" == "true" ]]; then
           img="stub-image"
           [[ -f "$STUB_STATE/meta/$cname.image" ]] && img="$(cat "$STUB_STATE/meta/$cname.image")"
-          printf '%s\\t%s\\tUp 1 minute\\n' "$cname" "$img"
+          printf '%s\t%s\tUp 1 minute\n' "$cname" "$img"
         fi
       done
     fi
@@ -131,7 +147,57 @@ case "$subcmd" in
       esac
     done
     [[ -f "$STUB_STATE/containers/$cname" ]] || { echo "no such container: $cname" >&2; exit 1; }
-    printf '%s/%s\\n' "$mem" "$swap" >"$STUB_STATE/meta/$cname.caps"
+    printf '%s/%s\n' "$mem" "$swap" >"$STUB_STATE/meta/$cname.caps"
+    exit 0
+    ;;
+  image)
+    [[ "${1:-}" == "inspect" ]] || { echo "unexpected docker image subcommand" >&2; exit 1; }
+    shift
+    format=""
+    image=""
+    while [[ "$#" -gt 0 ]]; do
+      case "$1" in
+        --format | -f) format="$2"; shift 2 ;;
+        *) image="$1"; shift ;;
+      esac
+    done
+    [[ -n "$image" ]] || { echo "missing image" >&2; exit 1; }
+    if [[ -n "${STUB_IMAGE_INSPECT_ERROR+x}" ]]; then
+      printf '%s\n' "$STUB_IMAGE_INSPECT_ERROR" >&2
+      exit "${STUB_IMAGE_INSPECT_STATUS:-1}"
+    fi
+    repo="${image%:*}"
+    tag="${image##*:}"
+    digest="${STUB_IMAGE_DIGEST:-sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}"
+    case "$format" in
+      '{{.Os}}/{{.Architecture}}')
+        printf '%s/%s\n' "${STUB_IMAGE_OS-linux}" "${STUB_IMAGE_ARCH-amd64}"
+        ;;
+      '{{.Config.User}}')
+        printf '%s\n' "${STUB_IMAGE_USER-runner}"
+        ;;
+      '{{range .Config.Env}}{{println .}}{{end}}')
+        if [[ -n "${STUB_IMAGE_ENV+x}" ]]; then
+          printf '%s\n' "$STUB_IMAGE_ENV"
+        else
+          printf 'PATH=/usr/bin\nCI_IMAGE_PROFILE=%s\n' "${PROFILE:-base}"
+        fi
+        ;;
+      '{{index .Config.Labels "org.opencontainers.image.version"}}')
+        printf '%s\n' "${STUB_IMAGE_VERSION-$tag}"
+        ;;
+      '{{range .RepoDigests}}{{println .}}{{end}}')
+        if [[ -n "${STUB_IMAGE_REPO_DIGESTS+x}" ]]; then
+          printf '%s\n' "$STUB_IMAGE_REPO_DIGESTS"
+        else
+          printf '%s@%s\n' "$repo" "$digest"
+        fi
+        ;;
+      *)
+        echo "unexpected image inspect format: $format" >&2
+        exit 1
+        ;;
+    esac
     exit 0
     ;;
   inspect)
@@ -145,7 +211,18 @@ case "$subcmd" in
     vsub="${1:-}"
     vol="${2:-}"
     if [[ "$vsub" == "inspect" ]]; then
+      if [[ -n "${STUB_VOLUME_INSPECT_ERROR+x}" ]]; then
+        if [[ -z "${STUB_VOLUME_INSPECT_ERROR_VOLUME:-}" || "$vol" == "$STUB_VOLUME_INSPECT_ERROR_VOLUME" ]]; then
+          printf '%s\n' "$STUB_VOLUME_INSPECT_ERROR" >&2
+          exit "${STUB_VOLUME_INSPECT_STATUS:-1}"
+        fi
+      fi
       [[ -d "$STUB_STATE/volumes/$vol" ]] && exit 0
+      if [[ -n "${STUB_VOLUME_NOT_FOUND_OUTPUT+x}" ]]; then
+        printf '%s\n' "$STUB_VOLUME_NOT_FOUND_OUTPUT" >&2
+      else
+        printf 'Error response from daemon: volume name "%s" not found\n' "$vol" >&2
+      fi
       exit 1
     fi
     exit 1
@@ -159,7 +236,7 @@ case "$subcmd" in
       esac
     done
     rm -f "$STUB_STATE/containers/$cname"
-    printf '%s\\n' "$cname" >>"$STUB_STATE/removed_containers.log"
+    printf '%s\n' "$cname" >>"$STUB_STATE/removed_containers.log"
     exit 0
     ;;
   run)
@@ -173,7 +250,7 @@ case "$subcmd" in
         --rm | -d | --init) shift ;;
         -i) interactive=1; shift ;;
         --name) cname="$2"; shift 2 ;;
-        --restart | --memory | --memory-swap | -e) shift 2 ;;
+        --platform | --restart | --memory | --memory-swap | -e) shift 2 ;;
         -v)
           vol_spec="$2"
           vol_name="${vol_spec%%:*}"
@@ -196,12 +273,12 @@ case "$subcmd" in
       if [[ -f "$STUB_STATE/volumes/$vol_name/.runner" ]]; then
         exit 0
       fi
-      stdin_line="${stdin_line%$'\\r'}"
+      stdin_line="${stdin_line%$'\r'}"
       if [[ -z "${stdin_line//[[:space:]]/}" ]]; then
         echo "error: registration token is required via stdin, RUNNER_TOKEN_FILE, or RUNNER_TOKEN" >&2
         exit 1
       fi
-      printf 'registered\\n' >"$STUB_STATE/volumes/$vol_name/.runner"
+      printf 'registered\n' >"$STUB_STATE/volumes/$vol_name/.runner"
       exit 0
     fi
     [[ -n "$cname" && -n "$vol_name" ]] || { echo "missing --name or -v" >&2; exit 1; }
@@ -209,8 +286,8 @@ case "$subcmd" in
       echo "error: unregistered volume $vol_name" >&2
       exit 1
     }
-    printf 'true\\n' >"$STUB_STATE/containers/$cname"
-    printf '%s\\n' "$image" >"$STUB_STATE/meta/$cname.image"
+    printf 'true\n' >"$STUB_STATE/containers/$cname"
+    printf '%s\n' "$image" >"$STUB_STATE/meta/$cname.image"
     exit 0
     ;;
   *)
@@ -270,6 +347,12 @@ class ProvisionSandbox:
             if registered_volume:
                 (vol_dir / ".runner").write_text("existing-registration\n")
 
+    def seed_volume(self, name: str, *, registered: bool = True) -> None:
+        vol_dir = self.state_dir / "volumes" / f"{name}-runner"
+        vol_dir.mkdir(parents=True, exist_ok=True)
+        if registered:
+            (vol_dir / ".runner").write_text("existing-registration\n")
+
     def container_exists(self, name: str) -> bool:
         return (self.state_dir / "containers" / name).is_file()
 
@@ -313,6 +396,7 @@ class ProvisionSandbox:
             "USER": "runnerop",
             "PATH": f"{self.bin_dir}:/usr/bin:/bin",
             "STUB_STATE": str(self.state_dir),
+            "STUB_IMAGE_DIGEST": IMAGE_DIGEST,
             "RUNNER_START_INDEX": "5",
             "RUNNER_COUNT": "2",
         }
@@ -328,6 +412,23 @@ class ProvisionSandbox:
             text=True,
             check=False,
         )
+
+
+def _assert_no_docker_writes(sandbox: ProvisionSandbox, *, pull_allowed: bool = False) -> None:
+    forbidden = {"build", "rm", "run", "update"}
+    forbidden_pairs = {
+        ("container", "rm"),
+        ("container", "update"),
+        ("image", "rm"),
+        ("system", "prune"),
+        ("volume", "create"),
+        ("volume", "rm"),
+    }
+    if not pull_allowed:
+        forbidden.add("pull")
+    for call in sandbox.calls("docker"):
+        assert call.args[0] not in forbidden
+        assert tuple(call.args[:2]) not in forbidden_pairs
 
 
 @pytest.fixture
@@ -709,3 +810,301 @@ def test_zero_runner_token_leakage_in_argv_env_and_output(sandbox: ProvisionSand
             assert TOKEN not in arg, call
         if "--register-only" not in call.args:
             assert call.stdin is None or TOKEN not in call.stdin, call
+
+
+def _run_profile(
+    sandbox: ProvisionSandbox,
+    *cli_args: str,
+    profile: str = "base",
+    **env: str | None,
+) -> subprocess.CompletedProcess[str]:
+    options: dict[str, str | None] = {
+        "PROFILE": profile,
+        "RUNNER_TOKEN": TOKEN,
+        "GITHUB_ORG": "example-org",
+        "RUNNER_NAME_PREFIX": "ci-",
+        "RUNNER_COUNT": "1",
+    }
+    options.update(env)
+    return sandbox.run(*cli_args, **options)
+
+
+def _profile_image(
+    profile: str, *, registry: str = "ghcr.io", namespace: str = "example-org"
+) -> str:
+    version = (PROFILES_ROOT / profile / "VERSION").read_text().strip()
+    return f"{registry}/{namespace}/ci-{profile}:v{version}"
+
+
+def _run_calls(sandbox: ProvisionSandbox) -> list[Call]:
+    return [call for call in sandbox.calls("docker") if call.args[:1] == ["run"]]
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_profile_derives_versioned_image_label_and_immutable_digest(
+    sandbox: ProvisionSandbox, profile: str
+) -> None:
+    result = _run_profile(sandbox, profile=profile)
+
+    assert result.returncode == 0, result.stderr
+    image = _profile_image(profile)
+    repo = image.rsplit(":", 1)[0]
+    immutable_ref = f"{repo}@{IMAGE_DIGEST}"
+    assert sandbox.container_image("ci-5") == immutable_ref
+
+    calls = sandbox.calls("docker")
+    call_args = [call.args for call in calls]
+    assert ["pull", "--platform", "linux/amd64", image] in call_args
+    assert not any(args[:1] == ["build"] for args in call_args)
+    assert not any(args[0] in {"rm", "update"} for args in call_args)
+    assert len([args for args in call_args if args[:2] == ["image", "inspect"]]) == 5
+
+    run_calls = _run_calls(sandbox)
+    assert len(run_calls) == 2
+    for call in run_calls:
+        assert immutable_ref in call.args
+        assert image not in call.args
+        assert call.args[call.args.index("--platform") + 1] == "linux/amd64"
+    registrations = [call for call in run_calls if "--register-only" in call.args]
+    assert len(registrations) == 1
+    assert f"RUNNER_LABELS=ci-image-{profile}" in registrations[0].args
+    assert registrations[0].stdin == f"{TOKEN}\n"
+    assert TOKEN not in result.stdout + result.stderr
+
+
+def test_profile_honors_registry_and_namespace_overrides(sandbox: ProvisionSandbox) -> None:
+    result = _run_profile(
+        sandbox,
+        REGISTRY="registry.example",
+        NAMESPACE="custom-ns",
+        GITHUB_ORG="registration-org",
+    )
+
+    assert result.returncode == 0, result.stderr
+    image = _profile_image("base", registry="registry.example", namespace="custom-ns")
+    repo = image.rsplit(":", 1)[0]
+    assert sandbox.container_image("ci-5") == f"{repo}@{IMAGE_DIGEST}"
+    registration = next(call for call in _run_calls(sandbox) if "--register-only" in call.args)
+    assert "RUNNER_URL=https://github.com/registration-org" in registration.args
+
+
+def test_profile_accepts_numeric_non_root_image_user(sandbox: ProvisionSandbox) -> None:
+    result = _run_profile(sandbox, STUB_IMAGE_USER="1001")
+
+    assert result.returncode == 0, result.stderr
+    assert sandbox.container_exists("ci-5")
+
+
+@pytest.mark.parametrize("profile", ["", "unknown", "latest", "base,python"])
+def test_unknown_profile_fails_before_colima_or_docker(
+    sandbox: ProvisionSandbox, profile: str
+) -> None:
+    result = sandbox.run(PROFILE=profile, RUNNER_TOKEN=TOKEN)
+
+    assert result.returncode != 0
+    assert "PROFILE must be one of base, node-deno, python, rust-go" in result.stderr
+    assert sandbox.calls("colima") == []
+    assert sandbox.calls("docker") == []
+
+
+@pytest.mark.parametrize("override", ["IMAGE_TAG", "RUNNER_LABELS"])
+@pytest.mark.parametrize("value", ["custom", ""])
+def test_profile_rejects_independent_image_and_label_overrides(
+    sandbox: ProvisionSandbox, override: str, value: str
+) -> None:
+    result = sandbox.run(PROFILE="base", RUNNER_TOKEN=TOKEN, **{override: value})
+
+    assert result.returncode != 0
+    assert f"{override} cannot be set when PROFILE is set" in result.stderr
+    assert sandbox.calls("colima") == []
+    assert sandbox.calls("docker") == []
+
+
+def test_unset_profile_preserves_legacy_build_image_and_labels(
+    sandbox: ProvisionSandbox,
+) -> None:
+    result = sandbox.run(
+        RUNNER_TOKEN=TOKEN,
+        RUNNER_NAME_PREFIX="ci-",
+        RUNNER_COUNT="1",
+    )
+
+    assert result.returncode == 0, result.stderr
+    legacy_image = "github-runner-linux-x64:2.338.2-nonroot"
+    assert sandbox.container_image("ci-5") == legacy_image
+
+    call_args = [call.args for call in sandbox.calls("docker")]
+    assert ["build", "-t", legacy_image, str(SCRIPT.parent / "colima-ci")] in call_args
+    assert not any(args[:1] == ["pull"] for args in call_args)
+    registrations = [call for call in sandbox.calls("docker") if "--register-only" in call.args]
+    assert len(registrations) == 1
+    assert "RUNNER_LABELS=ubuntu-latest" in registrations[0].args
+
+
+@pytest.mark.parametrize("cli_args", [(), ("--recreate",)])
+@pytest.mark.parametrize("with_volume", [False, True])
+def test_profile_existing_container_is_refused_without_any_mutation(
+    sandbox: ProvisionSandbox, cli_args: tuple[str, ...], with_volume: bool
+) -> None:
+    sandbox.seed_container("ci-5", running=True, with_volume=with_volume)
+
+    result = _run_profile(sandbox, *cli_args)
+
+    assert result.returncode != 0
+    assert "existing container: ci-5" in result.stderr
+    assert "idle node" in result.stderr
+    assert "separately reviewed migration" in result.stderr
+    assert "docker rm -f ci-5" in result.stderr
+    _assert_no_docker_writes(sandbox)
+    assert sandbox.removed_containers() == []
+    assert sandbox.container_image("ci-5") == "old-image:root-leaking"
+
+
+@pytest.mark.parametrize("cli_args", [(), ("--recreate",)])
+@pytest.mark.parametrize("registered", [False, True])
+def test_profile_existing_volume_is_refused_even_when_unregistered(
+    sandbox: ProvisionSandbox, cli_args: tuple[str, ...], registered: bool
+) -> None:
+    sandbox.seed_volume("ci-5", registered=registered)
+
+    result = _run_profile(sandbox, *cli_args)
+
+    assert result.returncode != 0
+    assert "existing state volume: ci-5-runner" in result.stderr
+    assert "docker volume rm ci-5-runner" in result.stderr
+    assert "separately reviewed migration" in result.stderr
+    _assert_no_docker_writes(sandbox)
+    assert not sandbox.container_exists("ci-5")
+    volume = sandbox.state_dir / "volumes" / "ci-5-runner"
+    assert volume.is_dir()
+    assert (volume / ".runner").exists() is registered
+
+
+def test_profile_checks_all_targets_before_creating_the_first(
+    sandbox: ProvisionSandbox,
+) -> None:
+    sandbox.seed_volume("ci-6", registered=False)
+
+    result = _run_profile(sandbox, RUNNER_COUNT="2")
+
+    assert result.returncode != 0
+    assert "existing state volume: ci-6-runner" in result.stderr
+    _assert_no_docker_writes(sandbox)
+    assert not sandbox.container_exists("ci-5")
+    assert not (sandbox.state_dir / "volumes" / "ci-5-runner").exists()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "Error response from daemon: permission denied",
+        "Error response from daemon: temporary transport failure",
+        "Error response from daemon: permission denied: no such volume",
+        "not found",
+        "",
+    ],
+)
+def test_profile_volume_inspection_errors_fail_closed(
+    sandbox: ProvisionSandbox, error: str
+) -> None:
+    result = _run_profile(sandbox, STUB_VOLUME_INSPECT_ERROR=error)
+
+    assert result.returncode != 0
+    assert "could not confirm state volume ci-5-runner is absent" in result.stderr
+    _assert_no_docker_writes(sandbox)
+    assert not sandbox.container_exists("ci-5")
+
+
+def test_profile_unexpected_volume_status_fails_even_with_not_found_text(
+    sandbox: ProvisionSandbox,
+) -> None:
+    result = _run_profile(
+        sandbox,
+        STUB_VOLUME_INSPECT_ERROR="Error response from daemon: no such volume: ci-5-runner",
+        STUB_VOLUME_INSPECT_STATUS="2",
+    )
+
+    assert result.returncode != 0
+    assert "docker volume inspect exited 2" in result.stderr
+    _assert_no_docker_writes(sandbox)
+    assert not sandbox.container_exists("ci-5")
+
+
+@pytest.mark.parametrize(
+    "not_found_output",
+    [
+        'Error response from daemon: volume name "ci-5-runner" not found',
+        "Error response from daemon: no such volume: ci-5-runner",
+        "Error response from daemon: get ci-5-runner: no such volume",
+    ],
+)
+def test_profile_accepts_recognized_volume_not_found_responses(
+    sandbox: ProvisionSandbox, not_found_output: str
+) -> None:
+    result = _run_profile(sandbox, STUB_VOLUME_NOT_FOUND_OUTPUT=not_found_output)
+
+    assert result.returncode == 0, result.stderr
+    assert sandbox.container_exists("ci-5")
+
+
+def test_profile_requires_token_before_pull_or_creation(sandbox: ProvisionSandbox) -> None:
+    result = _run_profile(sandbox, RUNNER_TOKEN=None)
+
+    assert result.returncode != 0
+    assert "RUNNER_TOKEN is required for PROFILE=base" in result.stderr
+    _assert_no_docker_writes(sandbox)
+    assert not sandbox.container_exists("ci-5")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"STUB_IMAGE_USER": "root"}, "Config.User"),
+        ({"STUB_IMAGE_ENV": "CI_IMAGE_PROFILE=python"}, "unexpected environment entry"),
+        ({"STUB_IMAGE_ENV": "PATH=/usr/bin"}, "exactly one CI_IMAGE_PROFILE=base"),
+        (
+            {"STUB_IMAGE_ENV": "CI_IMAGE_PROFILE=base\nCI_IMAGE_PROFILE=base"},
+            "exactly one CI_IMAGE_PROFILE=base",
+        ),
+        ({"STUB_IMAGE_VERSION": "v9.9.9"}, "org.opencontainers.image.version"),
+        ({"STUB_IMAGE_ARCH": "arm64"}, "platform"),
+        ({"STUB_IMAGE_OS": "darwin"}, "platform"),
+        ({"STUB_IMAGE_REPO_DIGESTS": ""}, "matching RepoDigests"),
+        (
+            {"STUB_IMAGE_REPO_DIGESTS": f"ghcr.io/other/ci-base@{IMAGE_DIGEST}"},
+            "matching RepoDigests",
+        ),
+        (
+            {"STUB_IMAGE_REPO_DIGESTS": "ghcr.io/example-org/ci-base@sha256:bad"},
+            "invalid RepoDigests digest",
+        ),
+        ({"STUB_IMAGE_INSPECT_ERROR": "permission denied"}, "could not inspect pulled image"),
+    ],
+)
+def test_profile_rejects_invalid_pulled_artifact_before_creation(
+    sandbox: ProvisionSandbox, overrides: dict[str, str], message: str
+) -> None:
+    result = _run_profile(sandbox, **overrides)
+
+    assert result.returncode != 0
+    assert message in result.stderr
+    _assert_no_docker_writes(sandbox, pull_allowed=True)
+    assert not sandbox.container_exists("ci-5")
+
+
+def test_profile_pull_failure_is_fail_closed(sandbox: ProvisionSandbox) -> None:
+    result = _run_profile(sandbox, STUB_PULL_ERROR="daemon unavailable")
+
+    assert result.returncode != 0
+    assert "docker pull failed" in result.stderr
+    _assert_no_docker_writes(sandbox, pull_allowed=True)
+    assert not sandbox.container_exists("ci-5")
+
+
+def test_profile_zero_targets_needs_no_token_and_creates_nothing(sandbox: ProvisionSandbox) -> None:
+    result = _run_profile(sandbox, RUNNER_COUNT="0", RUNNER_TOKEN=None)
+
+    assert result.returncode == 0, result.stderr
+    _assert_no_docker_writes(sandbox, pull_allowed=True)
+    assert not sandbox.container_exists("ci-5")
+    assert not (sandbox.state_dir / "volumes" / "ci-5-runner").exists()
