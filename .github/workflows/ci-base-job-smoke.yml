@@ -42,6 +42,9 @@ jobs:
     name: ci-base-job smoke (${{ inputs.platform }})
     runs-on: ${{ inputs.platform }}
     timeout-minutes: 15
+    defaults:
+      run:
+        shell: sh
     container:
       image: ghcr.io/${{ github.repository_owner }}/ci-base-job:v0.1.0
       credentials:
@@ -61,7 +64,11 @@ jobs:
             command -v "$tool"
           done
           test "$(node --version)" = "v26.15.1"
-          grep -q '^Python 3\.12\.' <<< "$(python3 --version)"
+          py_version="$(python3 --version 2>&1)"
+          case "$py_version" in
+            "Python 3.12."*) ;;
+            *) echo "unexpected python3 version: $py_version" >&2; exit 1 ;;
+          esac
 
       - uses: actions/setup-node@v4
         with:
