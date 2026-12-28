@@ -622,10 +622,10 @@ All commands accept `--env-file` to specify a custom `.env` path.
 
 ## CI Pipelines
 
-Ten GitHub Actions workflows (9 CI workflows + 1 scheduled fleet heartbeat)
-guard the repository — zero external dependencies required. All Python CI
-workflows use `uv` and run the same commands locally and in CI (no Poetry,
-no custom pipeline runner).
+Twelve GitHub Actions workflows (10 CI workflows + 1 scheduled fleet heartbeat
++ 1 manual hosted job-image pilot) guard the repository. The Python CI workflows
+use `uv` and run the same commands locally and in CI (no Poetry, no custom
+pipeline runner).
 
 | Workflow | Check context(s) | Required on `main` | What it does |
 |---|---|---|---|
@@ -638,6 +638,8 @@ no custom pipeline runner).
 | **ty** (`ty.yml`) | `ty` | Yes | `uv run ty check github_runners_for_repo` |
 | **deptry-pip-audit** (`deptry-pip-audit.yml`) | `deptry-pip-audit` | Yes | `uv run deptry .` + `uv run pip-audit` |
 | **secrets-scan** (`secrets-scan.yml`) | `secrets-scan` | Optional (advisory) | `gitleaks detect` over full git history with `.gitleaks.toml` |
+| **ci-images** (`ci-images.yml`) | `ci-images validate (<platform>)`, `ci-images publish` | No (PR validation and push release) | Multi-arch runner/job image validation and immutable publishing |
+| **ci-base-job-smoke** (`ci-base-job-smoke.yml`) | `ci-base-job smoke (<platform>)` | No (manual pilot) | Hosted job-container contract pilot; platform input defaults to AMD64 |
 | **runner-health** (`runner-health.yml`) | `heartbeat (<tier>)` | Scheduled / manual | 15-minute self-hosted tier liveness, isolation & starvation probe |
 
 The 8 required logical gates report **10 required branch-protection status-check
@@ -681,8 +683,8 @@ scripts/                   # Host-side Colima x64 container-fleet provisioning (
 tools/                     # check_pr_link.py, check_cov_threshold_drift.py, check_runner_tiers.py, check_runner_isolation.py, ci_queue_probe.py
 tests/                     # Pytest suite (mocked unit tests + sandbox tests for shell scripts and probes)
 specs/                     # Architecture and pipeline documentation
-.archgate/                 # 6 ADRs + companion .rules.ts + archgate rule type definitions
-.github/                   # CODEOWNERS + PR/issue templates + 10 GH Actions workflows (9 CI + 1 heartbeat)
+.archgate/                 # 8 ADRs + companion .rules.ts + archgate rule type definitions
+.github/                   # CODEOWNERS + PR/issue templates + 12 workflows (10 CI + 1 heartbeat + 1 manual pilot)
 ```
 
 ## Development

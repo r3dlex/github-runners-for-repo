@@ -8,14 +8,18 @@ PROFILE="${1:-}"
 BUMP="${2:-}"
 WRITE="${3:-}"
 BASE_PROFILE="base"
+JOB_BASE_PROFILE="base-job"
 
 usage() {
   echo "usage: version.sh <profile> [major|minor|patch] [--write]" >&2
-  echo "  profile: ${BASE_PROFILE} | node-deno | python | rust-go" >&2
+  echo "  profile: ${BASE_PROFILE} | node-deno | python | rust-go | ${JOB_BASE_PROFILE}" >&2
 }
 
 case "${PROFILE}" in
-  "${BASE_PROFILE}" | node-deno | python | rust-go) ;;
+  "${BASE_PROFILE}" | node-deno | python | rust-go)
+    VERSION_FILE="${ROOT}/profiles/${PROFILE}/VERSION" ;;
+  "${JOB_BASE_PROFILE}")
+    VERSION_FILE="${ROOT}/job-profiles/base/VERSION" ;;
   *) usage; exit 2 ;;
 esac
 
@@ -32,7 +36,6 @@ if [[ -z "${BUMP}" && -n "${WRITE}" ]]; then
   exit 2
 fi
 
-VERSION_FILE="${ROOT}/profiles/${PROFILE}/VERSION"
 if [[ ! -f "${VERSION_FILE}" ]]; then
   echo "error: missing version file: ${VERSION_FILE}" >&2
   exit 1

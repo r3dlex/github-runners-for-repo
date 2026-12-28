@@ -55,7 +55,7 @@ uvx pre-commit run --hook-stage pre-push --all-files
 # Install dependencies
 uv sync
 
-# Run full CI locally (8 local hooks across the 10 GH Actions workflows: 9 CI + 1 heartbeat)
+# Run local gates (8 hooks); workflows: 12 total (10 CI + 1 heartbeat + 1 manual pilot)
 uvx pre-commit run --all-files
 uvx pre-commit run --hook-stage pre-push --all-files
 
@@ -107,16 +107,20 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   └── ci-images/               # Versioned GHCR image profiles and two-phase publisher
 │       ├── build.sh             # Local validation and registry publishing
 │       ├── version.sh           # Semantic-version reader/bump helper
-│       └── profiles/            # base, node-deno, python, rust-go
+│       ├── PUBLISH_PROFILE      # Reviewed push-release selection (initially base-job)
+│       ├── profiles/            # Runner profiles: base, node-deno, python, rust-go
+│       └── job-profiles/        # Hosted job-container roots: base
 ├── tools/
 │   ├── check_pr_link.py         # AC-21: pr-issue-link CI script
 │   ├── check_cov_threshold_drift.py  # AC-22: coverage drift guard
 │   ├── check_runner_tiers.py    # Fleet heartbeat tier-starvation check
 │   ├── check_runner_isolation.py  # Fleet heartbeat non-root & POSIX chmod probe
+│   ├── check_ci_base_job_registry.py  # ARCH-008 private package/repository and manifest preflight
 │   └── ci_queue_probe.py        # Hybrid lanes: hosted overflow probe (ARCH-006)
 ├── tests/                       # Test suite
 │   ├── test_cli.py
 │   ├── test_ci_images.py      # Image version and profile-contract tests
+│   ├── test_ci_base_job.py    # Hosted job-image, release-selector, and pilot contracts
 │   ├── test_ci_images_publish.py  # Immutable-tag, digest-base, and workflow publish-contract tests
 │   ├── test_config.py
 │   ├── test_disk_cleanup.py     # Sandbox tests for the shell disk-cleanup routine
@@ -126,6 +130,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── test_check_cov_threshold_drift.py
 │   ├── test_check_runner_tiers.py
 │   ├── test_check_runner_isolation.py
+│   ├── test_check_ci_base_job_registry.py  # ARCH-008 registry preflight decision table
 │   ├── test_colima_ci_entrypoint.py  # Sandbox tests for the container fleet entrypoint
 │   ├── test_provision_colima_ci.py   # Sandbox tests for host-side Colima fleet provisioning
 │   ├── test_provision_gh.py     # Sandbox tests for pinned gh install & runner-user check
@@ -139,7 +144,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── adrs/                    # ADR markdown + companion .rules.ts
 │   └── rules.d.ts               # archgate rule type definitions
 ├── .github/
-│   ├── workflows/               # 10 GH Actions workflows (9 CI + 1 heartbeat)
+│   ├── workflows/               # 12 workflows (10 CI + 1 heartbeat + 1 manual pilot)
 │   ├── CODEOWNERS
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── ISSUE_TEMPLATE/          # bug.md + feature.md
@@ -844,28 +849,41 @@ default.
 
 ## CI image publishing
 
-`scripts/ci-images/` contains four independently versioned GHCR profiles; its
-README records the exact toolchain, generated npm/uv lockfiles, SHA-256-verified
-archives, and final uid-1001 assertions. Each profile's `VERSION` file is the
-source of truth. `vX.Y.Z` tags are immutable: before a publishing run builds
+`scripts/ci-images/` contains five independently versioned GHCR profiles in two
+families: four ARCH-007 runner profiles and the independent `ci-base-job` hosted
+job-container root. Its README records the exact toolchain, generated npm/uv
+lockfiles, SHA-256-verified archives, runner uid-1001 assertions, and the job
+image's root/`tail` contract. Each profile's `VERSION` file is the source of truth. `vX.Y.Z` tags are immutable: before a publishing run builds
 or pushes anything, `build.sh` preflights every selected tag. An existing tag
 or unrecognized registry error aborts. Only confirmed not-found responses count as absent.
-`sha-<short-sha>` tags are also published. `latest` is copied from the exact
-successful manifests only after every selected build succeeds. A partial
+`sha-<short-sha>` tags are published only for the four runner profiles; every
+`base-job` release publishes only its immutable version and `latest`. A missing or empty publish
+selector is refused, and `base-job` publishing stamps its source repository.
+`latest` is copied from the exact successful manifests only after every selected build succeeds. A partial
 publish cannot be resumed with the same `VERSION`; it needs a reviewed version
-bump or deliberate registry cleanup.
+bump or deliberate registry cleanup. `scripts/ci-images/PUBLISH_PROFILE` selects
+the push release; its initial `base-job` value does not select or republish the four ARCH-007 runner
+profiles. `all` selects only runner profiles, `job-all` selects job profiles, and `combined-all`
+validates both families.
 
-Derived Dockerfiles require `ARG BASE_IMAGE` with no default. Pushed derived
+Derived runner Dockerfiles require `ARG BASE_IMAGE` with no default. Pushed derived
 builds require an immutable digest base, and derived-only `PUSH=1` requires an
 explicit digest-pinned `BASE_IMAGE`. Each derived image installs the current
 shared entrypoint at `/home/runner/.local/bin/entrypoint.sh` with mode 0755 and uses it as
-`ENTRYPOINT`.
+`ENTRYPOINT`. `ci-base-job` is an independent root: it has no runner payload,
+registration entrypoint, `ENTRYPOINT`, or `CMD`, and must never derive from a
+runner image.
 
 `.github/workflows/ci-images.yml` separates read-only `validate` jobs for
 `pull_request`/`workflow_dispatch` (`contents: read`, `persist-credentials: false`,
-separate linux/amd64 and `linux/arm64` builds) from the push-only `publish` job
-(job-level `packages: write`, multi-arch manifest). Both are hosted-only;
-validation never receives `packages: write`.
+separate linux/amd64 and `linux/arm64` builds, defaulting to
+`combined-all`) from the push-only `publish` job (job-level `packages: write`,
+multi-arch manifest, profile set read from `PUBLISH_PROFILE`). Both are hosted-only;
+validation never receives `packages: write`. Validation defaults to `combined-all`, and each platform leg
+has a 30-minute cap, so larger selections must be timed or split.
+
+The manual pilot's registry preflight lives in `tools/check_ci_base_job_registry.py` with decision-table
+tests in `tests/test_check_ci_base_job_registry.py`; workflow YAML only invokes it.
 
 `scripts/provision-colima-ci.sh` now has an opt-in, presence-based `PROFILE`
 knob (`base`, `node-deno`, `python`, `rust-go`). `PROFILE=""` is rejected and
@@ -882,11 +900,12 @@ byte-identical and require exactly one matching `ci-image-*` selector; their
 token comments acknowledge `config.sh --token` in the short-lived process argv.
 
 Existing `[self-hosted, Linux]` lanes still match every Linux runner. Do not
-claim profile labels isolate those lanes. New profile-specific workflow routing
-must wait until matching labeled runners are confirmed online; this scaffold changes no
-org workflow routing. It does not authorize image publication by itself, live
-runner replacement, or restarts. After review, the first merge may publish
-`v0.1.0`/`latest` through the push workflow.
+claim profile labels isolate those lanes. ARCH-008 changes no org workflow
+routing, runner group, live runner, replacement, or restart. The root
+`ci-base-job` image is only for ephemeral GitHub-hosted Linux job containers;
+`.github/workflows/ci-base-job-smoke.yml` is a manual, non-required pilot whose
+platform input defaults to AMD64. Run AMD64 first and select ARM64 only after org
+Actions policy and budget headroom are confirmed. Never use the job image on persistent self-hosted or Colima runners.
 
 ## The fleet heartbeat
 
@@ -1006,7 +1025,7 @@ workflow or a hidden flag. The pattern is:
 
 1. **Author an ADR.** Create `.archgate/adrs/ARCH-NNN-<slug>.md` (decision
    record) and a sibling `.archgate/adrs/ARCH-NNN-<slug>.rules.ts` (the
-   archgate-enforced rule). Follow the format used by the existing 7 ADRs
+   archgate-enforced rule). Follow the format used by the existing 8 ADRs
    (see `ARCH-001-pr-only-and-issue-link.md` for the template: context,
    decision, consequences). Use the next available `ARCH-NNN` number.
 2. **Add the workflow.** If the change introduces a new required check,
@@ -1020,9 +1039,10 @@ workflow or a hidden flag. The pattern is:
 4. **Update docs.** Reflect the new check in `AGENTS.md` and
    `docs/branch-protection.md`, and reference the new ADR.
 
-The 7 ADRs currently in force are: `ARCH-001-pr-only-and-issue-link`,
+The 8 ADRs currently in force are: `ARCH-001-pr-only-and-issue-link`,
 `ARCH-002-main-branch-protection` (single-maintainer caveat included),
 `ARCH-003-uv-only-toolchain`, `ARCH-004-coverage-floor-95`,
 `ARCH-005-stacked-pr-phasing`, `ARCH-006-hybrid-lane-overflow`,
-`ARCH-007-ci-image-profiles-ghcr`. See [`docs/branch-protection.md`](docs/branch-protection.md)
+`ARCH-007-ci-image-profiles-ghcr`,
+`ARCH-008-combined-base-ci-standard`. See [`docs/branch-protection.md`](docs/branch-protection.md)
 for the live policy, the rollback snippet, and the audit log.

@@ -1,7 +1,8 @@
 # CI image profiles
 
-Versioned, multi-arch GitHub Actions runner images for the r3dlex fleet. Sources
-live here; published images live in GitHub Container Registry under
+Versioned, multi-arch GitHub Actions runner images and ephemeral GitHub-hosted
+job-container images for the r3dlex fleet. Sources live here; published
+images live in GitHub Container Registry under
 `ghcr.io/r3dlex/ci-<profile>`.
 
 ## Profiles
@@ -9,6 +10,7 @@ live here; published images live in GitHub Container Registry under
 | Profile | Exact toolchain |
 | --- | --- |
 | `ci-base` | Ubuntu 24.04 (digest-pinned), non-root runner (uid 1001), actions/runner 2.338.2, git, gh 2.103.3, Node 26.15.1, pnpm 12.29.0, uv 0.14.0, Deno 2.9.9, Lefthook 2.3.3, Trivy 0.77.0, Biome 2.6.11, archgate 0.63.0 |
+| `ci-base-job` | The same pinned base toolchain as ci-base; root, no runner payload or registration entrypoint, no ENTRYPOINT/CMD, and a tail assertion; ephemeral GitHub-hosted Linux job containers only |
 | `ci-node-deno` | The base plus TypeScript 5.7.2, tsx 4.19.2, and esbuild 0.24.0 from the generated `package-lock.json` (npm 11.21.3) |
 | `ci-python` | The base plus Python 3.12.8, pytest 8.3.4, ruff 0.8.4, and mypy 1.13.0 from the generated `uv.lock` (uv 0.14.0) |
 | `ci-rust-go` | The base plus Go 1.23.4 and Rust 1.83.0 (rustc and cargo) |
@@ -21,16 +23,19 @@ npm dependencies with lifecycle scripts disabled, and the python profile
 installs with `uv sync --locked`.
 
 The Dockerfiles and generated lockfiles pin the exact versions listed above.
-Every profile's final `RUN` asserts that the runtime uid is 1001 and that
-required tools are available. No image sets `RUNNER_ALLOW_RUNASROOT`. All four
-`linux/arm64` profile builds have passed locally.
+Every runner profile's final `RUN` asserts uid 1001 and required tools. No
+runner image sets `RUNNER_ALLOW_RUNASROOT`. `ci-base-job` instead asserts uid 0,
+required tools, and `tail`; it has no runner payload or registration entrypoint.
+The four runner `linux/arm64` profile builds have passed locally.
 
 ## Versions and tags
 
-Each profile's `VERSION` file is the source of truth; all four start at `0.1.0`.
+Each profile's `VERSION` file is the source of truth; all five start at `0.1.0`.
 The build does not query Git tags or guess a version from the registry.
-`build.sh` takes the profile as its first argument (`all`, `base`, `node-deno`,
-`python`, or `rust-go`); `all` is the default.
+`build.sh` takes `all`, `job-all`, `combined-all`, `base`, `base-job`,
+`node-deno`, `python`, or `rust-go`. Local `all` remains the default and
+selects only the four runner profiles; `job-all` selects job profiles and
+`combined-all` selects both families.
 
 ```shell
 # Print the current tag
@@ -50,10 +55,17 @@ Published tags have distinct contracts:
   not-found response counts as absent. Authentication, transport, rate-limit,
   and ambiguous errors never authorize a push.
 - `sha-<short-sha>` identifies the source revision and is published alongside
-  the version tag.
+  the version tag for the four ARCH-007 runner profiles. The ARCH-008 `base-job`
+  profile permanently omits that tag; every base-job release publishes only
+  `vX.Y.Z` and `latest`.
 - `latest` is copied from the exact successful versioned manifests only after
   every selected build succeeds. A failed derived build therefore cannot move
   `latest` to a partially published set.
+
+The push workflow refuses a missing or empty `PUBLISH_PROFILE`. A `base-job`
+publish also requires `SOURCE_URL` (Actions supplies it from the workflow
+repository) and stamps `org.opencontainers.image.source`, allowing GHCR to link
+the private package to that repository.
 
 A partial publish cannot be resumed by rerunning the same `VERSION`: the
 preflight will refuse the tags that already exist. Recovery requires a reviewed
@@ -85,14 +97,15 @@ that process boundary.
 
 ```shell
 # Local --load builds accept exactly one platform; run once per platform.
-PUSH=0 PLATFORMS=linux/amd64 bash scripts/ci-images/build.sh all
-PUSH=0 PLATFORMS=linux/arm64 bash scripts/ci-images/build.sh all
-uv run pytest tests/test_ci_images.py tests/test_ci_images_publish.py -q
+PUSH=0 PLATFORMS=linux/amd64 bash scripts/ci-images/build.sh combined-all
+PUSH=0 PLATFORMS=linux/arm64 bash scripts/ci-images/build.sh combined-all
+uv run pytest tests/test_ci_base_job.py tests/test_ci_images.py tests/test_ci_images_publish.py -q
 uv run pytest tests/test_provision_colima_ci.py tests/test_colima_ci_entrypoint.py -q
-actionlint .github/workflows/ci-images.yml
+actionlint .github/workflows/ci-images.yml .github/workflows/ci-base-job-smoke.yml
 ```
 
-Local builds load the base as `ci-base:local` and pass that tag to derived profiles.
+Local builds load the runner base as `ci-base:local` and the independent job
+base as `ci-base-job:local`; derived runner profiles receive the runner base tag.
 They never push and never create `latest`. A single derived profile can be validated
 against an existing base by setting `BASE_IMAGE`; unlike a pushed derived-only build,
 local validation does not require a digest-pinned base.
@@ -111,10 +124,25 @@ local validation does not require a digest-pinned base.
   publishes the multi-arch manifest for `linux/amd64,linux/arm64`.
 
 The workflow is intentionally outside the hybrid self-hosted/overflow lanes and
-must never run on a self-hosted runner. The scaffold does not authorize image
-publication by itself. After review, the first merge to `main` may publish `v0.1.0` and
-`latest` for every profile through the push-only workflow. Version bumps are reviewed
-source changes, not automated commits.
+must never run on a self-hosted runner. Push publishing reads
+`scripts/ci-images/PUBLISH_PROFILE`; its initial `base-job` value selects only that
+profile, publishing `ci-base-job:v0.1.0` and then `latest` without selecting or
+republishing the four ARCH-007 runner profiles. Changing that selection is a reviewed
+source change with deliberate `VERSION` bumps. Publishing and each validation platform
+leg have a 30-minute cap, so larger selections must be timed or split.
+
+## Hosted job-container pilot
+
+`ci-base-job` is private by default. Consumers need package access plus
+`packages: read`, or reviewed explicit credentials holding `read:packages`.
+`.github/workflows/ci-base-job-smoke.yml` is manual and non-required, with a
+platform input that defaults to `ubuntu-24.04`. Its preflight invokes
+`tools/check_ci_base_job_registry.py`, tested by
+`tests/test_check_ci_base_job_registry.py`, to require private visibility, the exact
+owner/repository link, and both Linux manifests before smoke. Run AMD64 first; select
+`ubuntu-24.04-arm` only after org Actions policy and budget headroom are
+confirmed. Do not use the root job image on persistent self-hosted or
+containerized Colima runners; see `docs/ci-standard.md`.
 
 ## Fleet pull and PROFILE rollout
 

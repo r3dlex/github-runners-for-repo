@@ -144,6 +144,7 @@ def run_fake_build(
     profile: str = "all",
     platforms: str | None = "linux/amd64",
     base_image: str | None = None,
+    source_url: str | None = "https://github.com/r3dlex/github-runners-for-repo",
     metadata: str | None = None,
     existing: str = "",
     inspect_output: str | None = None,
@@ -164,6 +165,9 @@ def run_fake_build(
     for key in (
         "PLATFORMS",
         "BASE_IMAGE",
+        "SOURCE_URL",
+        "GITHUB_REPOSITORY",
+        "GITHUB_SERVER_URL",
         "FAKE_DOCKER_METADATA",
         "FAKE_DOCKER_ARCH",
         "FAKE_DOCKER_INSPECT_OUTPUT",
@@ -174,6 +178,8 @@ def run_fake_build(
         env["PLATFORMS"] = platforms
     if base_image is not None:
         env["BASE_IMAGE"] = base_image
+    if source_url is not None:
+        env["SOURCE_URL"] = source_url
     if metadata is not None:
         env["FAKE_DOCKER_METADATA"] = metadata
     if inspect_output is not None:
@@ -580,3 +586,122 @@ def test_workflow_uses_buildx_drivers_that_match_their_outputs() -> None:
         r"        with:\n(?:          .+\n)*          driver: docker-container\n",
         publish,
     )
+
+
+def test_base_job_publishes_as_an_independent_root_profile() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        executable, log = fake_docker(Path(temporary))
+        result = run_fake_build(executable, log, "1", profile="base-job")
+        assert result.returncode == 0, result.stderr
+        lines = log_lines(log)
+        builds = builds_of(lines)
+        assert len(builds) == 1
+        assert "job-profiles/base/Dockerfile" in builds[0]
+        assert "--push" in builds[0]
+        assert "BASE_IMAGE=" not in builds[0]
+        assert "ci-base-job:local" not in builds[0]
+        assert "ci-base-job:sha-" not in builds[0]
+        assert (
+            "org.opencontainers.image.source="
+            "https://github.com/r3dlex/github-runners-for-repo" in builds[0]
+        )
+        inspects = inspects_of(lines)
+        assert len(inspects) == 1
+        assert "ci-base-job:v0.1.0" in inspects[0]
+        assert not any("ci-base:v0.1.0" in line for line in inspects)
+        creates = creates_of(lines)
+        assert len(creates) == 1
+        assert "ci-base-job:latest" in creates[0]
+        assert "ci-base-job:v0.1.0" in creates[0]
+
+
+def test_combined_all_builds_runner_and_job_families() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        executable, log = fake_docker(Path(temporary))
+        result = run_fake_build(
+            executable, log, "1", profile="combined-all", metadata=VALID_METADATA
+        )
+        assert result.returncode == 0, result.stderr
+        lines = log_lines(log)
+        builds = builds_of(lines)
+        assert len(builds) == 5
+        job_builds = [line for line in builds if "job-profiles/base/Dockerfile" in line]
+        assert len(job_builds) == 1
+        assert "BASE_IMAGE=" not in job_builds[0]
+        assert "ci-base-job:sha-" not in job_builds[0]
+        runner_builds = [line for line in builds if "job-profiles/" not in line]
+        assert len(runner_builds) == 4
+        assert all(":sha-1234567" in line for line in runner_builds)
+        derived = [line for line in builds if "BASE_IMAGE=" in line]
+        assert len(derived) == 3
+        assert all("ci-base@sha256:" in line for line in derived)
+        assert len(creates_of(lines)) == 5
+
+
+def test_base_job_local_build_uses_its_own_local_tag() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        executable, log = fake_docker(Path(temporary))
+        result = run_fake_build(executable, log, "0", profile="base-job")
+        assert result.returncode == 0, result.stderr
+        lines = log_lines(log)
+        builds = builds_of(lines)
+        assert len(builds) == 1
+        assert "--load" in builds[0]
+        assert "ci-base-job:local" in builds[0]
+        assert "BASE_IMAGE=" not in builds[0]
+        assert inspects_of(lines) == []
+        assert creates_of(lines) == []
+
+
+def test_unknown_job_profile_is_refused_before_docker() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        executable, log = fake_docker(Path(temporary))
+        result = run_fake_build(executable, log, "0", profile="job-python")
+        assert result.returncode != 0
+        assert "unknown profile" in result.stderr
+        assert builds_of(log_lines(log)) == []
+
+
+def test_empty_profile_selector_is_refused_before_docker() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        executable, log = fake_docker(Path(temporary))
+        result = run_fake_build(executable, log, "1", profile="")
+        assert result.returncode != 0
+        assert "must not be empty" in result.stderr
+        assert log_lines(log) == []
+
+
+def test_base_job_publish_requires_a_source_repository() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        executable, log = fake_docker(Path(temporary))
+        result = run_fake_build(executable, log, "1", profile="base-job", source_url=None)
+        assert result.returncode != 0
+        assert "SOURCE_URL" in result.stderr
+        assert log_lines(log) == []
+
+
+def test_combined_publish_validates_source_before_any_registry_work() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        executable, log = fake_docker(Path(temporary))
+        result = run_fake_build(
+            executable,
+            log,
+            "1",
+            profile="combined-all",
+            source_url=None,
+            metadata=VALID_METADATA,
+        )
+        assert result.returncode != 0
+        assert "SOURCE_URL" in result.stderr
+        assert log_lines(log) == []
+
+
+def test_base_job_existing_tag_uses_the_independent_version_script() -> None:
+    with tempfile.TemporaryDirectory() as temporary:
+        executable, log = fake_docker(Path(temporary))
+        existing = f"{REGISTRY}/{NAMESPACE}/ci-base-job:v0.1.0"
+        result = run_fake_build(executable, log, "1", profile="base-job", existing=existing)
+        assert result.returncode != 0
+        assert "bash scripts/ci-images/version.sh base-job patch --write" in result.stderr
+        assert "profiles/base-job/VERSION" not in result.stderr
+        assert builds_of(log_lines(log)) == []
