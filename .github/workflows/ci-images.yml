@@ -14,13 +14,16 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: 'Profile to validate (or "all")'
+        description: 'Profile set to validate'
         required: true
-        default: 'all'
+        default: 'combined-all'
         type: choice
         options:
           - all
+          - job-all
+          - combined-all
           - base
+          - base-job
           - node-deno
           - python
           - rust-go
@@ -74,7 +77,7 @@ jobs:
         env:
           PUSH: "0"
           PLATFORMS: ${{ matrix.platform }}
-          PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'all' }}
+          PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'combined-all' }}
         run: bash scripts/ci-images/build.sh "${PROFILE}"
 
   # Push-only publishing: the single job that receives packages:write, scoped
@@ -109,8 +112,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build images and publish versioned tags
+      - name: Build the reviewed release selection and publish versioned tags
         env:
           PUSH: "1"
           PLATFORMS: linux/amd64,linux/arm64
-        run: bash scripts/ci-images/build.sh all
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if ! selector="$(cat scripts/ci-images/PUBLISH_PROFILE)"; then
+            echo "error: cannot read scripts/ci-images/PUBLISH_PROFILE" >&2
+            exit 1
+          fi
+          if [[ -z "${selector}" ]]; then
+            echo "error: scripts/ci-images/PUBLISH_PROFILE is empty" >&2
+            exit 1
+          fi
+          bash scripts/ci-images/build.sh "${selector}"

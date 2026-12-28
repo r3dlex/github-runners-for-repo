@@ -19,7 +19,7 @@ This brownfield repo runs **autobahn** directly — no hosted issue tracker, no 
 - archgate for ADR compliance.
 
 ## CI / verification
-- GitHub Actions: 10 workflows (9 CI + 1 scheduled `runner-health` heartbeat), enforcing 8 required logical gates across 10 required status-check contexts (`test` reports `test (3.11)`, `test (3.12)`, `test (3.13)`) + 1 optional (`secrets-scan`).
+- GitHub Actions: 12 workflows (10 CI + 1 scheduled `runner-health` heartbeat + 1 manual `ci-base-job-smoke` pilot), enforcing 8 required logical gates across 10 required status-check contexts (`test` reports `test (3.11)`, `test (3.12)`, `test (3.13)`) + 1 optional (`secrets-scan`).
 - Pre-commit mirrors the 6 fast hooks locally (`lint`, `test`, `build`, `archgate`, `pr-issue-link`, `ty`); pre-push adds `coverage` + `deptry-pip-audit`.
 - All 10 required status-check contexts must pass before merge.
 

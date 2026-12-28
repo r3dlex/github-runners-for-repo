@@ -9,11 +9,20 @@ NAMESPACE="${NAMESPACE:-r3dlex}"
 DOCKER_BIN="${DOCKER_BIN:-docker}"
 PUSH="${PUSH:-0}"
 PLATFORMS="${PLATFORMS:-}"
-PROFILE="${1:-all}"
+PROFILE="${1-all}"
 BASE_PROFILE="base"
+JOB_BASE_PROFILE="base-job"
 PROFILES=("${BASE_PROFILE}" node-deno python rust-go)
+JOB_PROFILES=("${JOB_BASE_PROFILE}")
+SOURCE_URL="${SOURCE_URL:-}"
+if [[ -z "${SOURCE_URL}" && -n "${GITHUB_REPOSITORY:-}" ]]; then
+  SOURCE_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}"
+fi
 
 die() { echo "error: $*" >&2; exit 1; }
+
+[[ $# -le 1 ]] || die "usage: build.sh [profile]"
+[[ -n "${PROFILE}" ]] || die "profile selector must not be empty; refusing to fall back to 'all'"
 
 case "${PUSH}" in
   1 | true | TRUE) PUSH=1 ;;
@@ -23,9 +32,19 @@ esac
 
 case "${PROFILE}" in
   all) SELECTED=("${PROFILES[@]}") ;;
-  "${BASE_PROFILE}" | node-deno | python | rust-go) SELECTED=("${PROFILE}") ;;
-  *) die "unknown profile '${PROFILE}' (expected all, ${BASE_PROFILE}, node-deno, python, or rust-go)" ;;
+  job-all) SELECTED=("${JOB_PROFILES[@]}") ;;
+  combined-all) SELECTED=("${PROFILES[@]}" "${JOB_PROFILES[@]}") ;;
+  "${BASE_PROFILE}" | node-deno | python | rust-go | "${JOB_BASE_PROFILE}") SELECTED=("${PROFILE}") ;;
+  *) die "unknown profile '${PROFILE}' (expected all, job-all, combined-all, ${BASE_PROFILE}, node-deno, python, rust-go, or ${JOB_BASE_PROFILE})" ;;
 esac
+
+if [[ "${PUSH}" -eq 1 ]]; then
+  for selected_profile in "${SELECTED[@]}"; do
+    if [[ "${selected_profile}" == "${JOB_BASE_PROFILE}" && -z "${SOURCE_URL}" ]]; then
+      die "publishing ${JOB_BASE_PROFILE} requires SOURCE_URL or GITHUB_REPOSITORY so the package links to its workflow repository"
+    fi
+  done
+fi
 
 if [[ -z "${PLATFORMS}" ]]; then
   if [[ "${PUSH}" -eq 1 ]]; then
@@ -104,6 +123,27 @@ is_absent_inspect_error() {
 
 image_for() { printf '%s/%s/ci-%s' "${REGISTRY}" "${NAMESPACE}" "${1}"; }
 
+is_root_profile() {
+  case "${1}" in
+    "${BASE_PROFILE}" | "${JOB_BASE_PROFILE}") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+is_derived_runner_profile() {
+  case "${1}" in
+    node-deno | python | rust-go) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+dockerfile_for() {
+  case "${1}" in
+    "${JOB_BASE_PROFILE}") printf '%s/job-profiles/base/Dockerfile' "${ROOT}" ;;
+    *) printf '%s/profiles/%s/Dockerfile' "${ROOT}" "${1}" ;;
+  esac
+}
+
 build_one() {
   local profile="${1}"
   local base_ref="${2:-}"
@@ -114,26 +154,32 @@ build_one() {
   local args=(
     buildx build
     --platform "${PLATFORMS}"
-    --file "${ROOT}/profiles/${profile}/Dockerfile"
+    --file "$(dockerfile_for "${profile}")"
     --metadata-file "${metadata}"
     --label "org.opencontainers.image.version=${version}"
     --label "org.opencontainers.image.revision=${SHA}"
     -t "${image}:${version}"
-    -t "${image}:sha-${SHORT_SHA}"
   )
+  if [[ "${profile}" == "${JOB_BASE_PROFILE}" ]]; then
+    if [[ -n "${SOURCE_URL}" ]]; then
+      args+=(--label "org.opencontainers.image.source=${SOURCE_URL}")
+    fi
+  else
+    args+=(-t "${image}:sha-${SHORT_SHA}")
+  fi
   if [[ "${PUSH}" -eq 1 ]]; then
     args+=(--push)
   else
     args+=(--load)
   fi
-  if [[ "${profile}" != "${BASE_PROFILE}" ]]; then
+  if ! is_root_profile "${profile}"; then
     [[ -n "${base_ref}" ]] || die "no base image reference for ${profile}"
     if [[ "${PUSH}" -eq 1 ]] && ! is_digest_pinned "${base_ref}"; then
       die "refusing to push ${profile} from the mutable base reference '${base_ref}'; expected an immutable <image>@sha256:<64 hex> reference"
     fi
     args+=(--build-arg "BASE_IMAGE=${base_ref}")
   elif [[ "${PUSH}" -eq 0 ]]; then
-    args+=(-t "ci-${BASE_PROFILE}:local")
+    args+=(-t "ci-${profile}:local")
   fi
   printf 'Building %s:%s for %s\n' "${image}" "${version}" "${PLATFORMS}"
   "${DOCKER_BIN}" "${args[@]}" "${ROOT}"
@@ -151,7 +197,7 @@ derived_selected=0
 for profile in "${SELECTED[@]}"; do
   if [[ "${profile}" == "${BASE_PROFILE}" ]]; then
     builds_base=1
-  else
+  elif is_derived_runner_profile "${profile}"; then
     derived_selected=1
   fi
 done
@@ -162,7 +208,7 @@ done
 #   preflighted up front and an existing tag aborts the run — a late
 #   collision must never leave a partially published set behind.
 if [[ "${PUSH}" -eq 1 ]]; then
-  if [[ "${builds_base}" -eq 0 ]]; then
+  if [[ "${builds_base}" -eq 0 && "${derived_selected}" -eq 1 ]]; then
     [[ -n "${BASE_IMAGE:-}" ]] || die "publishing '${PROFILE}' with PUSH=1 does not build the ${BASE_PROFILE} image; pass BASE_IMAGE pinned to an immutable digest (ci-${BASE_PROFILE}@sha256:<64 hex>)"
     is_digest_pinned "${base_ref}" || die "BASE_IMAGE must be digest-pinned (@sha256:<64 hex>) when publishing '${PROFILE}' without building the base (got '${base_ref}')"
   fi
@@ -179,7 +225,7 @@ if [[ "${PUSH}" -eq 1 ]]; then
       if [[ -z "${inspect_output//[[:space:]]/}" ]]; then
         inspect_output='<no inspect output>'
       fi
-      die "refusing to overwrite the existing tag ${inspect_ref}; bump scripts/ci-images/profiles/${profile}/VERSION (bash scripts/ci-images/version.sh ${profile} patch --write) and re-run; inspect output: ${inspect_output}"
+      die "refusing to overwrite the existing tag ${inspect_ref}; bump the profile VERSION (bash scripts/ci-images/version.sh ${profile} patch --write) and re-run; inspect output: ${inspect_output}"
     fi
     if [[ "${inspect_status}" -eq 1 ]] && is_absent_inspect_error "${inspect_output}" "${inspect_ref}"; then
       continue
@@ -218,10 +264,14 @@ for profile in "${SELECTED[@]}"; do
   if [[ "${profile}" == "${BASE_PROFILE}" ]]; then
     continue
   fi
-  build_one "${profile}" "${base_ref}"
+  if is_derived_runner_profile "${profile}"; then
+    build_one "${profile}" "${base_ref}"
+  else
+    build_one "${profile}" ""
+  fi
 done
 
-# This is deliberately a separate phase: a failed derived image must not move
+# This is deliberately a separate phase: a failed selected image must not move
 # latest to a partially published set. imagetools copies the exact manifest.
 if [[ "${PUSH}" -eq 1 ]]; then
   for profile in "${SELECTED[@]}"; do

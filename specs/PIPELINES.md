@@ -2,7 +2,7 @@
 
 ## Overview
 
-Nine GitHub Actions CI workflows run on every pull request, and — all but `pr-issue-link.yml`, which only has a PR to check — on every push to `main` (`runner-health.yml` is the tenth workflow — a heartbeat, not a gate). All are zero-install: they use `astral-sh/setup-uv@v4` + `uv sync --frozen` + `uv run <tool>` — no Poetry, no custom pipeline-runner library, no pre-configured runners or external services required.
+Ten GitHub Actions CI workflows run on every pull request, and — all but `pr-issue-link.yml`, which only has a PR to check — on every push to `main` (`runner-health.yml` is the eleventh workflow — a heartbeat, not a gate). `ci-base-job-smoke.yml` is the twelfth workflow: a manual, non-required hosted job-image pilot, not a CI gate. The Python CI workflows use `astral-sh/setup-uv@v4` + `uv sync --frozen` + `uv run <tool>` — no Poetry, no custom pipeline-runner library, no pre-configured runners or external services required.
 
 The same `uv run` commands run locally via pre-commit (see `.pre-commit-config.yaml` and `AGENTS.md`) and in CI. Local and CI parity is enforced: if a check is green on a maintainer's machine, it will be green in CI.
 
@@ -43,7 +43,7 @@ Builds the wheel and verifies the entry point exists in the build output.
 
 ### archgate (`archgate.yml`)
 
-Runs `archgate check` against the 6 ADRs at `.archgate/adrs/`.
+Runs `archgate check` against the 8 ADRs at `.archgate/adrs/`.
 
 - **Runs:** `archgate check` (uses `archgate/setup-action@v1`; archgate v0.43+ ships a bundled TS runtime)
 - **Fails on:** any ADR rule violation
@@ -94,7 +94,7 @@ It's the upstream first-party action for `uv`. It caches `~/.cache/uv` keyed on 
 **Why `uv sync --frozen` in CI?**
 `--frozen` means "do not modify the lockfile" — it asserts the committed `uv.lock` is in sync with `pyproject.toml`. If they drift, the install fails fast.
 
-**Why nine workflows and not one?**
+**Why ten CI workflows and not one?** The manual `ci-base-job-smoke.yml` pilot is deliberately outside branch protection.
 Each concern (style, correctness, packaging, types, dependencies, governance, PR hygiene) has a distinct failure mode and fix path. Splitting them gives faster feedback — a lint failure doesn't block seeing test results — and lets branch protection require each as a separate gate.
 
 **Why matrix only on tests?**

@@ -1,0 +1,156 @@
+"""Contract tests for the combined base CI standard (ARCH-008)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+IMAGE_ROOT = ROOT / "scripts" / "ci-images"
+JOB_DOCKERFILE = IMAGE_ROOT / "job-profiles" / "base" / "Dockerfile"
+RUNNER_DOCKERFILE = IMAGE_ROOT / "profiles" / "base" / "Dockerfile"
+JOB_VERSION = IMAGE_ROOT / "job-profiles" / "base" / "VERSION"
+VERSION_SCRIPT = IMAGE_ROOT / "version.sh"
+SELECTOR = IMAGE_ROOT / "PUBLISH_PROFILE"
+WORKFLOW = ROOT / ".github" / "workflows" / "ci-images.yml"
+PILOT = ROOT / ".github" / "workflows" / "ci-base-job-smoke.yml"
+GUIDE = ROOT / "docs" / "ci-standard.md"
+ADR = ROOT / ".archgate" / "adrs" / "ARCH-008-combined-base-ci-standard.md"
+
+
+def run_command(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(args, cwd=ROOT, text=True, capture_output=True, check=False)
+
+
+def toolchain_block(text: str, end_marker: str) -> list[str]:
+    block = text.split("ARG TARGETARCH\n", 1)[1].split(end_marker, 1)[0]
+    return [
+        line
+        for line in block.splitlines()
+        if line.strip() and not line.lstrip().startswith("#") and not line.startswith("ARG RUNNER_")
+    ]
+
+
+def test_job_image_contract_and_exact_toolchain_parity() -> None:
+    job = JOB_DOCKERFILE.read_text()
+    runner = RUNNER_DOCKERFILE.read_text()
+    assert "ARG TARGETARCH" in job
+    assert toolchain_block(job, "USER root\n") == toolchain_block(runner, "# Dedicated non-root")
+    assert re.search(r"^FROM ubuntu:24.04@sha256:[0-9a-f]{64}$", job, re.MULTILINE)
+    assert re.search(r"^USER root$", job, re.MULTILINE)
+    assert not re.search(r"^(ENTRYPOINT|CMD)", job, re.MULTILINE)
+    assert 'test "$(id -u)" -eq 0' in job
+    assert "command -v tail" in job
+    for forbidden in (
+        "ARG RUNNER_",
+        "CI_IMAGE_PROFILE",
+        "RUNNER_ALLOW_RUNASROOT",
+        "config.sh",
+        "entrypoint.sh",
+        "actions/runner",
+    ):
+        assert forbidden not in job
+
+
+def test_job_version_script_uses_the_independent_job_tree() -> None:
+    assert JOB_VERSION.read_text() == "0.1.0\n"
+    result = run_command("bash", str(VERSION_SCRIPT), "base-job")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "v0.1.0"
+
+    with tempfile.TemporaryDirectory() as temporary:
+        copied = Path(temporary) / "ci-images"
+        shutil.copytree(IMAGE_ROOT, copied)
+        script = copied / "version.sh"
+        result = run_command("bash", str(script), "base-job", "patch", "--write")
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "v0.1.1"
+        assert (copied / "job-profiles" / "base" / "VERSION").read_text() == "0.1.1\n"
+        assert (copied / "profiles" / "base" / "VERSION").read_text() == "0.1.0\n"
+
+
+def test_release_selector_and_workflow_keep_runner_profiles_unselected() -> None:
+    assert SELECTOR.read_text() == "base-job\n"
+    text = WORKFLOW.read_text()
+    assert "default: 'combined-all'" in text
+    assert "|| 'combined-all'" in text
+    assert "- base-job" in text
+    assert 'if ! selector="$(cat scripts/ci-images/PUBLISH_PROFILE)"' in text
+    assert 'if [[ -z "${selector}" ]]' in text
+    assert 'bash scripts/ci-images/build.sh "${selector}"' in text
+    assert "SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}" in text
+    assert 'run: bash scripts/ci-images/build.sh "$(cat' not in text
+    publish = text.split("  publish:", 1)[1]
+    assert "build.sh all" not in publish
+    assert "build.sh combined-all" not in publish
+
+
+def test_manual_hosted_pilot_contract() -> None:
+    text = PILOT.read_text()
+    assert "workflow_dispatch:" in text
+    assert not re.search(r"^\s*(push|pull_request):", text, re.MULTILINE)
+    assert ":latest" not in text
+    assert "self-hosted" not in text
+    assert "matrix:" not in text
+    assert "python3 -c" not in text
+    assert "gh api" not in text
+    assert "docker buildx imagetools" not in text
+
+    tag = f"ci-base-job:v{JOB_VERSION.read_text().strip()}"
+    owner_expression = "${{ github.repository_owner }}"
+    for required in (
+        "default: 'ubuntu-24.04'",
+        "runs-on: ${{ inputs.platform }}",
+        "ubuntu-24.04",
+        "ubuntu-24.04-arm",
+        "packages: read",
+        "persist-credentials: false",
+        "actions/checkout@v4",
+        "actions/setup-node@v4",
+        "actions/setup-python@v5",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_WORKSPACE",
+        "command -v tail",
+        "timeout-minutes: 15",
+        "needs: preflight",
+        "Verify the registry contract",
+        "python3 tools/check_ci_base_job_registry.py --image",
+        'test "$(node --version)" = "v26.15.1"',
+        "grep -q '^Python 3\\.12\\.' <<< \"$(python3 --version)\"",
+    ):
+        assert required in text
+
+    assert f"image: ghcr.io/{owner_expression}/{tag}" in text
+    assert f"--image ghcr.io/{owner_expression}/{tag}" in text
+    assert text.index("Verify the image contract") < text.index("actions/setup-node@v4")
+    assert text.index("Verify the image contract") < text.index("actions/setup-python@v5")
+    assert text.index("\n  preflight:") < text.index("\n  smoke:")
+    assert text.index("Verify the registry contract") < text.index("\n  smoke:")
+
+
+def test_combined_standard_documents_consumers_and_limits() -> None:
+    guide = GUIDE.read_text()
+    for required in (
+        "without requiring Superman initialization",
+        "ci-base-job",
+        "ubuntu-24.04-arm",
+        "matching sets, not ordered fallback lists",
+        "macOS remains native",
+        "Cloud Run",
+        "private by default",
+    ):
+        assert required in guide
+    adr = ADR.read_text()
+    for required in (
+        "Status\nProposed",
+        "Do not re-base runner images in v1",
+        "PUBLISH_PROFILE",
+        "No live runner",
+        "tail -f /dev/null",
+    ):
+        assert required in adr

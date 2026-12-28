@@ -1,0 +1,88 @@
+name: ci-base-job-smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Hosted Linux platform for this manual pilot'
+        required: true
+        default: 'ubuntu-24.04'
+        type: choice
+        options:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  preflight:
+    name: ci-base-job registry preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify the registry contract
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/check_ci_base_job_registry.py --image ghcr.io/${{ github.repository_owner }}/ci-base-job:v0.1.0
+
+  smoke:
+    needs: preflight
+    name: ci-base-job smoke (${{ inputs.platform }})
+    runs-on: ${{ inputs.platform }}
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/${{ github.repository_owner }}/ci-base-job:v0.1.0
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify the image contract
+        run: |
+          test "$(id -u)" -eq 0
+          command -v tail
+          test -z "${CI_IMAGE_PROFILE:-}"
+          for tool in git gh node pnpm uv deno lefthook trivy biome archgate; do
+            command -v "$tool"
+          done
+          test "$(node --version)" = "v26.15.1"
+          grep -q '^Python 3\.12\.' <<< "$(python3 --version)"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Exercise workspace and file commands
+        run: |
+          test -w "$GITHUB_WORKSPACE"
+          printf '%s\n' 'workspace-ok' > "$GITHUB_WORKSPACE/ci-base-job-workspace.txt"
+          printf '%s\n' 'CI_BASE_JOB_SMOKE=ok' >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/ci-base-job-bin"
+          printf '%s\n' '#!/bin/sh' 'printf "%s\n" "ci-base-job-path-ok"' > "$RUNNER_TEMP/ci-base-job-bin/ci-base-job-smoke"
+          chmod +x "$RUNNER_TEMP/ci-base-job-bin/ci-base-job-smoke"
+          printf '%s\n' "$RUNNER_TEMP/ci-base-job-bin" >> "$GITHUB_PATH"
+
+      - name: Verify file-command results
+        run: |
+          test "${CI_BASE_JOB_SMOKE:-}" = ok
+          test "$(ci-base-job-smoke)" = ci-base-job-path-ok
+          grep -qx workspace-ok "$GITHUB_WORKSPACE/ci-base-job-workspace.txt"
