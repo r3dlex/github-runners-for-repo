@@ -1,0 +1,116 @@
+name: ci-images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/ci-images/**'
+      - '.github/workflows/ci-images.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/ci-images/**'
+      - '.github/workflows/ci-images.yml'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Profile to validate (or "all")'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - base
+          - node-deno
+          - python
+          - rust-go
+
+# Read-only by default: packages:write is granted only to the push-only
+# publish job below, at job level, so a pull_request or workflow_dispatch
+# run never receives it. Publishing is intentionally hosted-only — this is
+# an image-release workflow, not a hybrid-lane CI check; never run it on
+# the fleet.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Validation for pull_request and workflow_dispatch, with the read-only
+  # token above and no registry login. Multi-platform --load is unsupported,
+  # so each platform is validated as its own single-platform build (QEMU
+  # emulates linux/arm64 on the hosted x64 runner); the publish job below
+  # keeps the multi-arch manifest.
+  validate:
+    name: ci-images validate (${{ matrix.platform }})
+    if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU for the arm64 validation build
+        if: ${{ matrix.platform == 'linux/arm64' }}
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          # Derived builds must resolve the locally loaded ci-base:local tag.
+          driver: docker
+
+      - name: Validate the single-platform build
+        env:
+          PUSH: "0"
+          PLATFORMS: ${{ matrix.platform }}
+          PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'all' }}
+        run: bash scripts/ci-images/build.sh "${PROFILE}"
+
+  # Push-only publishing: the single job that receives packages:write, scoped
+  # at job level. It runs solely on pushes to main, stays on a hosted runner,
+  # and keeps the multi-arch manifest.
+  publish:
+    name: ci-images publish
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU for the multi-arch publishing build
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          # Multi-arch publishing requires the container driver.
+          driver: docker-container
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build images and publish versioned tags
+        env:
+          PUSH: "1"
+          PLATFORMS: linux/amd64,linux/arm64
+        run: bash scripts/ci-images/build.sh all

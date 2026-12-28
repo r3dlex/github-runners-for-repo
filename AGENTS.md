@@ -102,8 +102,12 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │       └── install-disk-cleanup.sh  # Installs the routine + its two systemd units
 ├── scripts/                     # Container-fleet node provisioning (host-side, not shipped)
 │   ├── colima-ci/Dockerfile     # Fixed NON-ROOT x64 runner image (uid 1001, digest-pinned)
-│   ├── colima-ci/entrypoint.sh  # Bin recovery, --register-only via stdin, then exec run.sh
-│   └── provision-colima-ci.sh   # Colima VM (XDG/sshfs), image build, N capped containers (--recreate), autostart unit
+│   ├── colima-ci/entrypoint.sh  # Shared bin recovery, profile-selector checks, --register-only via stdin, then exec run.sh
+│   ├── provision-colima-ci.sh   # Colima VM, legacy image build or fresh-only PROFILE rollout, capped containers, autostart unit
+│   └── ci-images/               # Versioned GHCR image profiles and two-phase publisher
+│       ├── build.sh             # Local validation and registry publishing
+│       ├── version.sh           # Semantic-version reader/bump helper
+│       └── profiles/            # base, node-deno, python, rust-go
 ├── tools/
 │   ├── check_pr_link.py         # AC-21: pr-issue-link CI script
 │   ├── check_cov_threshold_drift.py  # AC-22: coverage drift guard
@@ -112,6 +116,8 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   └── ci_queue_probe.py        # Hybrid lanes: hosted overflow probe (ARCH-006)
 ├── tests/                       # Test suite
 │   ├── test_cli.py
+│   ├── test_ci_images.py      # Image version and profile-contract tests
+│   ├── test_ci_images_publish.py  # Immutable-tag, digest-base, and workflow publish-contract tests
 │   ├── test_config.py
 │   ├── test_disk_cleanup.py     # Sandbox tests for the shell disk-cleanup routine
 │   ├── test_github_api.py
@@ -836,6 +842,52 @@ hosted probe and canonical only ever take the work when the fleet could
 not serve a leg in time (or the leg failed on the fleet), never as the
 default.
 
+## CI image publishing
+
+`scripts/ci-images/` contains four independently versioned GHCR profiles; its
+README records the exact toolchain, generated npm/uv lockfiles, SHA-256-verified
+archives, and final uid-1001 assertions. Each profile's `VERSION` file is the
+source of truth. `vX.Y.Z` tags are immutable: before a publishing run builds
+or pushes anything, `build.sh` preflights every selected tag. An existing tag
+or unrecognized registry error aborts. Only confirmed not-found responses count as absent.
+`sha-<short-sha>` tags are also published. `latest` is copied from the exact
+successful manifests only after every selected build succeeds. A partial
+publish cannot be resumed with the same `VERSION`; it needs a reviewed version
+bump or deliberate registry cleanup.
+
+Derived Dockerfiles require `ARG BASE_IMAGE` with no default. Pushed derived
+builds require an immutable digest base, and derived-only `PUSH=1` requires an
+explicit digest-pinned `BASE_IMAGE`. Each derived image installs the current
+shared entrypoint at `/home/runner/.local/bin/entrypoint.sh` with mode 0755 and uses it as
+`ENTRYPOINT`.
+
+`.github/workflows/ci-images.yml` separates read-only `validate` jobs for
+`pull_request`/`workflow_dispatch` (`contents: read`, `persist-credentials: false`,
+separate linux/amd64 and `linux/arm64` builds) from the push-only `publish` job
+(job-level `packages: write`, multi-arch manifest). Both are hosted-only;
+validation never receives `packages: write`.
+
+`scripts/provision-colima-ci.sh` now has an opt-in, presence-based `PROFILE`
+knob (`base`, `node-deno`, `python`, `rust-go`). `PROFILE=""` is rejected and
+unset `PROFILE` preserves the legacy build/default labels. Profile mode derives
+the versioned image and exclusive `ci-image-<profile>` selector, rejects
+`IMAGE_TAG`/`RUNNER_LABELS` overrides, remains x64-only, pulls explicit
+linux/amd64, verifies `Config.User`, `CI_IMAGE_PROFILE`, OCI version,
+architecture and `RepoDigests`, then registers/runs by immutable digest.
+Rollout is fresh-only: any existing target container or volume is refused even
+with `--recreate`, profile mode never executes `docker rm -f` or reuses
+volumes, and volume inspection errors fail closed. Manual removal/migration on
+an idle node is a separate reviewed operation. The two entrypoints remain
+byte-identical and require exactly one matching `ci-image-*` selector; their
+token comments acknowledge `config.sh --token` in the short-lived process argv.
+
+Existing `[self-hosted, Linux]` lanes still match every Linux runner. Do not
+claim profile labels isolate those lanes. New profile-specific workflow routing
+must wait until matching labeled runners are confirmed online; this scaffold changes no
+org workflow routing. It does not authorize image publication by itself, live
+runner replacement, or restarts. After review, the first merge may publish
+`v0.1.0`/`latest` through the push workflow.
+
 ## The fleet heartbeat
 
 `.github/workflows/runner-health.yml` runs one leg per runner tier
@@ -954,7 +1006,7 @@ workflow or a hidden flag. The pattern is:
 
 1. **Author an ADR.** Create `.archgate/adrs/ARCH-NNN-<slug>.md` (decision
    record) and a sibling `.archgate/adrs/ARCH-NNN-<slug>.rules.ts` (the
-   archgate-enforced rule). Follow the format used by the existing 6 ADRs
+   archgate-enforced rule). Follow the format used by the existing 7 ADRs
    (see `ARCH-001-pr-only-and-issue-link.md` for the template: context,
    decision, consequences). Use the next available `ARCH-NNN` number.
 2. **Add the workflow.** If the change introduces a new required check,
@@ -968,8 +1020,9 @@ workflow or a hidden flag. The pattern is:
 4. **Update docs.** Reflect the new check in `AGENTS.md` and
    `docs/branch-protection.md`, and reference the new ADR.
 
-The 6 ADRs currently in force are: `ARCH-001-pr-only-and-issue-link`,
+The 7 ADRs currently in force are: `ARCH-001-pr-only-and-issue-link`,
 `ARCH-002-main-branch-protection` (single-maintainer caveat included),
 `ARCH-003-uv-only-toolchain`, `ARCH-004-coverage-floor-95`,
-`ARCH-005-stacked-pr-phasing`, `ARCH-006-hybrid-lane-overflow`. See [`docs/branch-protection.md`](docs/branch-protection.md)
+`ARCH-005-stacked-pr-phasing`, `ARCH-006-hybrid-lane-overflow`,
+`ARCH-007-ci-image-profiles-ghcr`. See [`docs/branch-protection.md`](docs/branch-protection.md)
 for the live policy, the rollback snippet, and the audit log.

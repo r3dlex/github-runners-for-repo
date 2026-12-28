@@ -11,6 +11,40 @@ if [[ "$#" -ne 0 ]]; then
   exit 1
 fi
 
+if [[ -n "${CI_IMAGE_PROFILE+x}" ]]; then
+  case "$CI_IMAGE_PROFILE" in
+    base | node-deno | python | rust-go) ;;
+    *)
+      echo "error: unknown profile '$CI_IMAGE_PROFILE' in CI_IMAGE_PROFILE (expected base, node-deno, python, or rust-go)" >&2
+      exit 1
+      ;;
+  esac
+  profile_label="ci-image-$CI_IMAGE_PROFILE"
+  if [[ -n "${RUNNER_LABELS+x}" ]]; then
+    profile_selector_count=0
+    IFS=',' read -r -a profile_label_tokens <<<"$RUNNER_LABELS"
+    if [[ "${#profile_label_tokens[@]}" -gt 0 ]]; then
+      for profile_label_token in "${profile_label_tokens[@]}"; do
+        # Whitespace-padded selector lookalikes are near-misses, not unrelated
+        # labels; never silently ignore them during routing validation.
+        if [[ "$profile_label_token" =~ ^[[:space:]]*ci-image- ]]; then
+          profile_selector_count=$((profile_selector_count + 1))
+          if [[ "$profile_label_token" != "$profile_label" ]]; then
+            echo "error: RUNNER_LABELS contains conflicting profile selector '$profile_label_token'; expected exactly '$profile_label' for CI_IMAGE_PROFILE=$CI_IMAGE_PROFILE" >&2
+            exit 1
+          fi
+        fi
+      done
+    fi
+    if [[ "$profile_selector_count" -ne 1 ]]; then
+      echo "error: RUNNER_LABELS must contain exactly one ci-image-* selector, '$profile_label', when CI_IMAGE_PROFILE=$CI_IMAGE_PROFILE" >&2
+      exit 1
+    fi
+  else
+    RUNNER_LABELS="$profile_label"
+  fi
+fi
+
 # RUNNER_ROOT is a seam for the sandbox tests; the image never sets it.
 cd "${RUNNER_ROOT:-/home/runner/actions-runner}"
 
@@ -69,6 +103,8 @@ if [[ ! -f .runner ]]; then
 
   unset RUNNER_TOKEN RUNNER_TOKEN_FILE
 
+  # config.sh receives --token in this short-lived process's argv; stdin only
+  # keeps the token out of the Docker CLI and long-lived container boundary.
   ./config.sh \
     --url "$runner_url" \
     --token "$token" \

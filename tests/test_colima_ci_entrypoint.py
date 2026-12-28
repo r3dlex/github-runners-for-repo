@@ -26,6 +26,10 @@ from pathlib import Path
 import pytest
 
 ENTRYPOINT = Path(__file__).resolve().parents[1] / "scripts" / "colima-ci" / "entrypoint.sh"
+SHARED_ENTRYPOINT = (
+    Path(__file__).resolve().parents[1] / "scripts" / "ci-images" / "shared" / "entrypoint.sh"
+)
+PROFILES = ("base", "node-deno", "python", "rust-go")
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="the entrypoint needs bash")
 
@@ -305,3 +309,104 @@ def test_an_intact_bin_is_left_alone(runner_root: Path) -> None:
     assert (runner_root / "run.bin").read_text().strip() == "intact"
     assert (runner_root / "bin").stat().st_ino == before
     assert not (runner_root / "bin").is_symlink()
+
+
+def test_entrypoint_copies_are_byte_identical() -> None:
+    assert ENTRYPOINT.read_bytes() == SHARED_ENTRYPOINT.read_bytes()
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_profile_defaults_registration_label(runner_root: Path, profile: str) -> None:
+    result = _start(
+        runner_root,
+        "--register-only",
+        stdin=f"{TOKEN}\n",
+        CI_IMAGE_PROFILE=profile,
+        RUNNER_LABELS=None,
+    )
+
+    assert result.returncode == 0, result.stderr
+    args = _args(runner_root)
+    assert args[args.index("--labels") + 1] == f"ci-image-{profile}"
+    assert TOKEN not in result.stdout + result.stderr
+
+
+def test_profile_allows_unrelated_labels_with_one_exact_selector(runner_root: Path) -> None:
+    labels = "ubuntu-latest,ci-image-node-deno,linux,x64"
+    result = _start(
+        runner_root,
+        "--register-only",
+        stdin=f"{TOKEN}\n",
+        CI_IMAGE_PROFILE="node-deno",
+        RUNNER_LABELS=labels,
+    )
+
+    assert result.returncode == 0, result.stderr
+    args = _args(runner_root)
+    assert args[args.index("--labels") + 1] == labels
+
+
+@pytest.mark.parametrize(
+    ("labels", "message"),
+    [
+        ("ubuntu-latest", "exactly one ci-image-* selector"),
+        ("", "exactly one ci-image-* selector"),
+        (" ci-image-python", "conflicting profile selector"),
+        ("ci-image-python, ci-image-base", "conflicting profile selector"),
+        ("ci-image-python,\tci-image-base", "conflicting profile selector"),
+        ("ci-image-python-extra", "conflicting profile selector"),
+        ("ubuntu-latest,ci-image-python2", "conflicting profile selector"),
+        ("ci-image-python,ci-image-base", "conflicting profile selector"),
+        ("ci-image-base,ci-image-python", "conflicting profile selector"),
+        ("ci-image-python,ci-image-python", "exactly one ci-image-* selector"),
+        ("ci-image-python-extra,ci-image-python", "conflicting profile selector"),
+    ],
+)
+def test_profile_rejects_missing_conflicting_duplicate_and_near_miss_selectors(
+    runner_root: Path, labels: str, message: str
+) -> None:
+    result = _start(
+        runner_root,
+        "--register-only",
+        stdin=f"{TOKEN}\n",
+        CI_IMAGE_PROFILE="python",
+        RUNNER_LABELS=labels,
+    )
+
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert "ci-image-python" in result.stderr
+    assert not (runner_root / "config.args").exists()
+    assert not (runner_root / "run.token").exists()
+
+
+@pytest.mark.parametrize("profile", ["", "unknown", "latest"])
+def test_entrypoint_rejects_unknown_profile(runner_root: Path, profile: str) -> None:
+    result = _start(
+        runner_root,
+        "--register-only",
+        stdin=f"{TOKEN}\n",
+        CI_IMAGE_PROFILE=profile,
+        RUNNER_LABELS=None,
+    )
+
+    assert result.returncode != 0
+    assert "unknown profile" in result.stderr
+    assert not (runner_root / "config.args").exists()
+    assert not (runner_root / "run.token").exists()
+
+
+def test_profile_label_mismatch_fails_even_when_already_registered(
+    runner_root: Path,
+) -> None:
+    (runner_root / ".runner").write_text("already registered\n")
+
+    result = _start(
+        runner_root,
+        CI_IMAGE_PROFILE="base",
+        RUNNER_LABELS="ubuntu-latest",
+    )
+
+    assert result.returncode != 0
+    assert "exactly one ci-image-* selector" in result.stderr
+    assert not (runner_root / "run.token").exists()
