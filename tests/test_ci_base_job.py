@@ -121,9 +121,13 @@ def test_manual_hosted_pilot_contract() -> None:
         "Verify the registry contract",
         "python3 tools/check_ci_base_job_registry.py --image",
         'test "$(node --version)" = "v26.15.1"',
-        "grep -q '^Python 3\\.12\\.' <<< \"$(python3 --version)\"",
+        "shell: sh",
+        'py_version="$(python3 --version 2>&1)"',
+        '"Python 3.12."*) ;;',
     ):
         assert required in text
+
+    assert "<<<" not in text
 
     assert f"image: ghcr.io/{owner_expression}/{tag}" in text
     assert f"--image ghcr.io/{owner_expression}/{tag}" in text
