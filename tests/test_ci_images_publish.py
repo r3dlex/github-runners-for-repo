@@ -560,3 +560,23 @@ def test_workflow_separates_validation_from_publishing_permissions() -> None:
     assert 'PUSH: "1"' in publish
 
     assert "self-hosted" not in text
+
+
+def test_workflow_uses_buildx_drivers_that_match_their_outputs() -> None:
+    jobs = _job_blocks(WORKFLOW.read_text())
+    validate = jobs["validate"]
+    publish = jobs["publish"]
+
+    # A container-driver builder cannot resolve the daemon-local ci-base:local
+    # tag loaded by the base build; validation must use the docker driver.
+    assert re.search(
+        r"Set up Docker Buildx\n        uses: docker/setup-buildx-action@v3\n"
+        r"        with:\n(?:          .+\n)*          driver: docker\n",
+        validate,
+    )
+    # Publishing still needs the container driver for its multi-arch manifest.
+    assert re.search(
+        r"Set up Docker Buildx\n        uses: docker/setup-buildx-action@v3\n"
+        r"        with:\n(?:          .+\n)*          driver: docker-container\n",
+        publish,
+    )

@@ -103,11 +103,12 @@ local validation does not require a digest-pinned base.
 
 - `validate` runs for `pull_request` and `workflow_dispatch` with `contents: read`,
   `persist-credentials: false`, no registry login, and separate single-platform
-  `linux/amd64` and `linux/arm64` builds. Validation never
+  `linux/amd64` and `linux/arm64` builds on Buildx's `docker` driver, so derived
+  profiles can resolve the locally loaded `ci-base:local` base. Validation never
   receives `packages: write`.
-- `publish` runs only for pushes to `main`. It alone receives job-level
-  `packages: write`, logs in to GHCR, and publishes the multi-arch manifest for
-  `linux/amd64,linux/arm64`.
+- `publish` runs only for pushes to `main` and uses the `docker-container`
+  driver. It alone receives job-level `packages: write`, logs in to GHCR, and
+  publishes the multi-arch manifest for `linux/amd64,linux/arm64`.
 
 The workflow is intentionally outside the hybrid self-hosted/overflow lanes and
 must never run on a self-hosted runner. The scaffold does not authorize image
