@@ -22,11 +22,16 @@ Runner order remains: self-hosted fleet, GitHub-hosted, Cloud Run
 
 ## Decision
 
-1. The overflow probe runs on `[self-hosted, Linux]`. There is no hosted
-   rescue. If the fleet probe cannot start, the required check fails closed.
+1. The overflow probe and the GCP watch jobs run on
+   `[self-hosted, r3dlex-control]`. That label is served only by runners
+   that do not carry `Linux`, so the wait never occupies a build slot.
+   There is no hosted rescue. If the probe cannot start, the required
+   check stays pending and visible. It does not pass.
 2. The required check always runs (`if: ${{ !cancelled() }}`) on
-   `[self-hosted, Linux]` and fails when the fleet leg failed and no overflow
-   rerun passed. Overflow work is skipped when the probe said `false`.
+   `[self-hosted, Linux]`. It needs the primary and the overflow jobs, not
+   the probe, and it reads the result once after those jobs finish. It
+   fails when the fleet leg failed and no overflow rerun passed. Overflow
+   work is skipped when the probe said `false`.
 3. Overflow work prefers `ubuntu-24.04`, then `[self-hosted, Linux, X64, gcp-x64-run]`,
    then `[self-hosted, Linux, X64, gcp-x64-vm]`. GCP labels stay opt-in; they
    are never added to the generic primary. A GCP job that has not started

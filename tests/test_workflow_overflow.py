@@ -87,7 +87,10 @@ def test_required_checks_always_run_on_the_fleet() -> None:
         assert _single_runs_on(canonical) == "[self-hosted, Linux]"
         assert "tools/ci_overflow_verdict.py" in canonical
         assert "--primary" in canonical
-        assert _NEEDS.findall(canonical) == []
+        assert "--once" in canonical
+        needs = _NEEDS.findall(canonical)[0]
+        assert "overflow-probe" not in needs
+        assert "self-hosted" in needs
         assert "ubuntu-24.04" not in _single_runs_on(canonical)
 
     blocks = _job_blocks(_workflow_text("test.yml"))
@@ -96,8 +99,11 @@ def test_required_checks_always_run_on_the_fleet() -> None:
         assert _job_name(canonical) == f"test ({version})"
         assert _JOB_IF.findall(canonical) == ["${{ !cancelled() }}"]
         assert _single_runs_on(canonical) == "[self-hosted, Linux]"
-        assert _NEEDS.findall(canonical) == []
+        needs = _NEEDS.findall(canonical)[0]
+        assert "overflow-probe" not in needs
+        assert "_test-self-hosted" in needs
         assert "--primary" in canonical
+        assert "--once" in canonical
 
 
 def test_gcp_lanes_do_not_rerun_a_real_hosted_failure() -> None:
@@ -121,7 +127,7 @@ def test_gcp_watchdogs_bound_a_queued_overflow_job() -> None:
         watches = [job_id for job_id in blocks if job_id.endswith("watch") or "-watch-" in job_id]
         assert watches, filename
         for job_id in watches:
-            assert _single_runs_on(blocks[job_id]) == "[self-hosted, Linux]"
+            assert _single_runs_on(blocks[job_id]) == "[self-hosted, r3dlex-control]"
             assert "--grace 600" in blocks[job_id]
 
 
@@ -138,7 +144,7 @@ def test_primary_is_self_hosted_linux_and_never_fails_the_run() -> None:
 def test_probe_is_self_hosted_only() -> None:
     for filename in [*NON_MATRIX_CI, "test.yml"]:
         probe = _job_blocks(_workflow_text(filename))[f"_{Path(filename).stem}-overflow-probe"]
-        assert _single_runs_on(probe) == "[self-hosted, Linux]"
+        assert _single_runs_on(probe) == "[self-hosted, r3dlex-control]"
         assert "tools/ci_queue_probe.py" in probe
 
 

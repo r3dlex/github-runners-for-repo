@@ -15,6 +15,7 @@ REPO = Path(__file__).resolve().parents[1]
 DISPATCH = REPO / "scripts" / "dispatch-runner-health.sh"
 INSTALL = REPO / "scripts" / "install-runner-health-dispatch.sh"
 LABELS = REPO / "scripts" / "enable-x64-overflow-labels.sh"
+CONTROL = REPO / "scripts" / "provision-control-runner-label.sh"
 
 
 def test_dispatch_requires_a_token() -> None:
@@ -263,3 +264,66 @@ def test_label_script_skips_busy_runners_and_keeps_token_off_argv() -> None:
     assert not any(path.endswith("/runners/6/labels") for path in _RunnerHandler.posted)
     script = LABELS.read_text()
     assert 'python3 - "$org" "$token"' not in script
+
+
+class _ControlHandler(BaseHTTPRequestHandler):
+    posted: list[str] = []
+
+    def log_message(self, *_args) -> None:
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        runners = [
+            {
+                "id": 1,
+                "name": "r3dlex-linux-x64-1",
+                "busy": False,
+                "labels": [{"name": "self-hosted"}, {"name": "Linux"}],
+            },
+            {
+                "id": 9,
+                "name": "r3dlex-control-1",
+                "busy": False,
+                "labels": [{"name": "self-hosted"}],
+            },
+        ]
+        body = json.dumps({"runners": runners}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.posted.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b"[]")
+
+
+def test_control_label_script_refuses_linux_runners_and_keeps_token_off_argv() -> None:
+    _ControlHandler.posted = []
+    server = HTTPServer(("127.0.0.1", 0), _ControlHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        env = os.environ.copy()
+        env["GH_TOKEN"] = "super-secret-token"
+        env["GH_API"] = f"http://{host}:{port}"
+        completed = subprocess.run(
+            ["bash", str(CONTROL), "--apply"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    finally:
+        server.shutdown()
+    assert completed.returncode == 0, completed.stderr
+    assert "super-secret-token" not in completed.stdout
+    assert "super-secret-token" not in completed.stderr
+    assert "r3dlex-linux-x64-1: has Linux; refuse" in completed.stdout
+    assert any(path.endswith("/runners/9/labels") for path in _ControlHandler.posted)
+    assert not any(path.endswith("/runners/1/labels") for path in _ControlHandler.posted)

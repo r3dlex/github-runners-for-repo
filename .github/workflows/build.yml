@@ -71,7 +71,7 @@ jobs:
   # served leg is watched to completion.
   _build-overflow-probe:
     name: "build (overflow-probe)"
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -221,7 +221,7 @@ jobs:
     name: "build (gcp-x64-run watch)"
     needs: [_build-overflow-probe, _build-hosted]
     if: ${{ always() && !cancelled() && needs._build-overflow-probe.outputs.overflow_build != 'false' && needs._build-hosted.result != 'success' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -312,7 +312,7 @@ jobs:
     name: "build (gcp-x64-vm watch)"
     needs: [_build-overflow-probe, _build-overflow-gcp-watch, _build-hosted]
     if: ${{ always() && !cancelled() && needs._build-overflow-probe.outputs.overflow_build != 'false' && needs._build-hosted.result != 'success' && needs._build-overflow-gcp-watch.outputs.executed != 'true' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -344,9 +344,10 @@ jobs:
 
   build:
     name: "build"
+    needs: [_build-self-hosted, _build-hosted, _build-overflow-gcp-watch, _build-overflow-gcp-vm-watch]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 160
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -370,10 +371,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_overflow_verdict.py \
+          python3 tools/ci_overflow_verdict.py --once \
             --primary "Build (self-hosted)" \
             --step "Upload dist-fleet artifact" \
             --hosted-job "build (hosted overflow)" \
             --gcp-job "build (gcp-x64-run overflow)" \
-            --vm-job "build (gcp-x64-vm overflow)" \
-            --grace 900
+            --vm-job "build (gcp-x64-vm overflow)"

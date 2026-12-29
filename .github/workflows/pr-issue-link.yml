@@ -60,7 +60,7 @@ jobs:
   # leg is watched to completion.
   _pr-issue-link-overflow-probe:
     name: "pr-issue-link (overflow-probe)"
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -202,7 +202,7 @@ jobs:
     name: "pr-issue-link (gcp-x64-run watch)"
     needs: [_pr-issue-link-overflow-probe, _pr-issue-link-hosted]
     if: ${{ always() && !cancelled() && needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false' && needs._pr-issue-link-hosted.result != 'success' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -289,7 +289,7 @@ jobs:
     name: "pr-issue-link (gcp-x64-vm watch)"
     needs: [_pr-issue-link-overflow-probe, _pr-issue-link-overflow-gcp-watch, _pr-issue-link-hosted]
     if: ${{ always() && !cancelled() && needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false' && needs._pr-issue-link-hosted.result != 'success' && needs._pr-issue-link-overflow-gcp-watch.outputs.executed != 'true' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -321,9 +321,10 @@ jobs:
 
   pr-issue-link:
     name: "pr-issue-link"
+    needs: [_pr-issue-link-self-hosted, _pr-issue-link-hosted, _pr-issue-link-overflow-gcp-watch, _pr-issue-link-overflow-gcp-vm-watch]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 160
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -347,10 +348,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_overflow_verdict.py \
+          python3 tools/ci_overflow_verdict.py --once \
             --primary "pr-issue-link (self-hosted)" \
             --step "Run check_pr_link.py" \
             --hosted-job "pr-issue-link (hosted overflow)" \
             --gcp-job "pr-issue-link (gcp-x64-run overflow)" \
-            --vm-job "pr-issue-link (gcp-x64-vm overflow)" \
-            --grace 900
+            --vm-job "pr-issue-link (gcp-x64-vm overflow)"

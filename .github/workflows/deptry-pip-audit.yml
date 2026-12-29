@@ -52,7 +52,7 @@ jobs:
   # completion.
   _deptry-pip-audit-overflow-probe:
     name: "deptry-pip-audit (overflow-probe)"
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -166,7 +166,7 @@ jobs:
     name: "deptry-pip-audit (gcp-x64-run watch)"
     needs: [_deptry-pip-audit-overflow-probe, _deptry-pip-audit-hosted]
     if: ${{ always() && !cancelled() && needs._deptry-pip-audit-overflow-probe.outputs.overflow_deptry-pip-audit != 'false' && needs._deptry-pip-audit-hosted.result != 'success' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -239,7 +239,7 @@ jobs:
     name: "deptry-pip-audit (gcp-x64-vm watch)"
     needs: [_deptry-pip-audit-overflow-probe, _deptry-pip-audit-overflow-gcp-watch, _deptry-pip-audit-hosted]
     if: ${{ always() && !cancelled() && needs._deptry-pip-audit-overflow-probe.outputs.overflow_deptry-pip-audit != 'false' && needs._deptry-pip-audit-hosted.result != 'success' && needs._deptry-pip-audit-overflow-gcp-watch.outputs.executed != 'true' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -271,9 +271,10 @@ jobs:
 
   deptry-pip-audit:
     name: "deptry-pip-audit"
+    needs: [_deptry-pip-audit-self-hosted, _deptry-pip-audit-hosted, _deptry-pip-audit-overflow-gcp-watch, _deptry-pip-audit-overflow-gcp-vm-watch]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 160
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -297,10 +298,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_overflow_verdict.py \
+          python3 tools/ci_overflow_verdict.py --once \
             --primary "deptry-pip-audit (self-hosted)" \
             --step "pip-audit" \
             --hosted-job "deptry-pip-audit (hosted overflow)" \
             --gcp-job "deptry-pip-audit (gcp-x64-run overflow)" \
-            --vm-job "deptry-pip-audit (gcp-x64-vm overflow)" \
-            --grace 900
+            --vm-job "deptry-pip-audit (gcp-x64-vm overflow)"

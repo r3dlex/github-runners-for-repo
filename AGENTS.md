@@ -777,13 +777,12 @@ full leg set per matrix entry):
   the whole Linux fleet drains the queue. `continue-on-error: true` keeps a fleet failure
   from failing the run; nothing may trust the job result the flag produces,
   which is why the probe reads STEP conclusions from the jobs API instead.
-- The PROBE `_X-overflow-probe` on `[self-hosted, Linux]` — a tiny fleet job
+- The PROBE `_X-overflow-probe` on `[self-hosted, r3dlex-control]` — a watcher that must not occupy a Linux build slot
   (`timeout-minutes: 60`, `permissions: contents: read + actions: read`, never
   `continue-on-error`) that starts IN PARALLEL with the primary and runs
   `tools/ci_queue_probe.py` (stdlib-only) to watch every primary leg through
-  the run's own jobs API. There is no hosted rescue: if the fleet probe
-  cannot start, the required check fails closed rather than booting a
-  hosted job on the healthy path. Per leg: queued past the 900s grace →
+  the run's own jobs API. There is no hosted rescue. If the probe cannot
+  start, the required check stays pending and visible. Per leg: queued past the 900s grace →
   overflow; the primary's LAST work step concluded success →
   `overflow_<key>=false`; otherwise `overflow_<key>=true`. It always exits 0.
   Its step (`id: queue`) writes the decisions into `$GITHUB_OUTPUT` and
@@ -794,16 +793,21 @@ full leg set per matrix entry):
   watchdogs fail closed if a GCP job has not started within 600s.
 - The CANONICAL required check keeps its display name, runs
   `if: ${{ !cancelled() }}` on `[self-hosted, Linux]`, and reports the
-  verdict from `tools/ci_overflow_verdict.py`. It does not need the probe.
-  It is never skipped. A healthy fleet path boots zero GitHub-hosted jobs.
+  verdict from `tools/ci_overflow_verdict.py --once`. It needs the primary
+  and the overflow jobs, not the probe, and it starts only after those
+  jobs finish. It does not poll. It is never skipped. A healthy fleet path
+  boots zero GitHub-hosted jobs.
 
 Keep these invariants: the required check always runs, the probe always
 exits 0, and overflow work is skipped when the probe said `false`.
 
 Routing invariants: `ubuntu-24.04` is hosted-only on purpose — no self-hosted
 runner carries that label (verified against the live org), so overflow work
-cannot bounce back onto the fleet. The probe and the required check run on
-`[self-hosted, Linux]`. The minis deliberately do
+cannot bounce back onto the fleet. The probe and the GCP watch jobs run on
+`[self-hosted, r3dlex-control]`. Control runners must not carry `Linux`.
+Provision that label with `scripts/provision-control-runner-label.sh`
+(dry-run by default). The required check still runs on `[self-hosted, Linux]`,
+but only after its needs finish, so it does not hold a build slot while waiting. The minis deliberately do
 not carry `ubuntu-latest` (the X64 and ARM64-standard pools do), so
 `[self-hosted, Linux]` is the label set every Linux tier matches; the minis
 ship no host Python, but the workflow steps self-provision via uv. A quiet

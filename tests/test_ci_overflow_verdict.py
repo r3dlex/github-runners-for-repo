@@ -71,6 +71,21 @@ def test_main_fleet_path() -> None:
     assert main(["--overflow", "false"]) == 0
 
 
+def test_once_fails_closed_when_no_lane_served_the_leg() -> None:
+    from tools.ci_overflow_verdict import decide_from_jobs
+
+    decision = decide_from_jobs(
+        [],
+        primary="Lint (self-hosted)",
+        step="Ruff format check",
+        hosted_job="lint (hosted overflow)",
+        gcp_job="lint (gcp-x64-run overflow)",
+        vm_job="lint (gcp-x64-vm overflow)",
+        grace_expired=True,
+    )
+    assert decision is None
+
+
 def test_watch_passes_when_the_primary_step_succeeded() -> None:
     from tools.ci_overflow_verdict import decide_from_jobs
 

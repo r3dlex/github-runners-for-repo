@@ -562,7 +562,10 @@ when the runner should only see a single repository.
 > `config.py` and intentionally omits `r3dlex-org` by default. Idle
 > x64-5..8 may receive `r3dlex-org` later with
 > `scripts/enable-x64-overflow-labels.sh` (dry-run by default, busy
-> runners skipped). Add a custom opt-in label via
+> runners skipped). Probe and GCP-watch jobs use `r3dlex-control`.
+> That label belongs only on runners that do not carry `Linux`;
+> `scripts/provision-control-runner-label.sh` refuses a Linux runner.
+> Register the control runner separately, with the owner's OK. Add a custom opt-in label via
 > `RUNNER_LABELS` / `gh-runners labels` or isolate runners in a custom
 > `RUNNER_GROUP` when you need dedicated routing.
 

@@ -127,17 +127,17 @@ required-check names — the branch-protection contract — do not change.
   offers no per-job cancel here, so the queued primary still runs when a
   runner frees: overflow **adds** fleet load. It never hides a failure —
   the probe answers only "did the fleet serve the leg in time".
-- *Each workflow occupies one extra fleet runner for the probe.* A full
-  pull-request push therefore queues more fleet jobs than the primaries
-  alone. The 900 s grace exists so that burst does not look like a wedged
-  fleet.
-- *The required check needs a fleet runner.* It does not need the probe.
-  If neither the fleet nor an overflow lane serves the leg before the
-  deadline, the check fails closed rather than booting hosted.
-- 18 extra job definitions (20 job check-runs) per pull request (a probe
-  and a primary per workflow, with `test.yml`'s primary expanding to 3
-  matrix legs), and the pattern is per-repository YAML with no reusable
-  component yet.
+- *Each workflow has one probe, and that probe waits on `r3dlex-control`.*
+  The wait does not occupy a Linux build slot. A full pull-request push
+  starts one probe per workflow plus the primaries. The 900 s grace exists
+  so a late primary can still finish on the fleet.
+- *The required check is a short job.* It needs the primary and the
+  overflow jobs, starts only after they finish, and reads the verdict
+  once. It does not poll on a build slot. If the probe cannot start, the
+  check stays pending rather than passing.
+- A pull request starts a primary, a probe, hosted overflow, two GCP
+  overflow jobs, and two GCP watch jobs per workflow, plus three test
+  legs. The pattern is per-repository YAML with no reusable component yet.
 
 **Risks:** a pickup slower than the grace takes a healthy leg over
 (observable in the probe's log as `overflow_<key>=true` on a leg that then
@@ -150,11 +150,10 @@ succeeds on the fleet — raise `--grace` if it recurs); a fleet-side failure
 
 - `.archgate/adrs/ARCH-006-hybrid-lane-overflow.rules.ts` —
   `hybrid-lane-polarity` checks every CI workflow, on the parsed YAML:
-  the lanes exist, the probe runs on the fleet and is never absorbed, the primary
+  the lanes exist, the probe runs on `r3dlex-control` and is never absorbed, the primary
   is `[self-hosted, Linux]` + `continue-on-error` with no `outputs`, the
-  canonical needs only the probe, is never skipped, and gates every work
-  step on the inverted condition with keys the probe actually decides; the
-  heartbeat has no hosted lane.
+  canonical needs the primary and the overflow jobs, is never skipped, and
+  reads the verdict once; the heartbeat has no hosted lane.
 - `tests/test_workflow_overflow.py` — the same invariants as text, plus
   the required display names against the documented branch-protection
   context list (`docs/branch-protection.md`).

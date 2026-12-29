@@ -44,7 +44,7 @@ jobs:
   # leg is watched to completion.
   _archgate-overflow-probe:
     name: "archgate (overflow-probe)"
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -130,7 +130,7 @@ jobs:
     name: "archgate (gcp-x64-run watch)"
     needs: [_archgate-overflow-probe, _archgate-hosted]
     if: ${{ always() && !cancelled() && needs._archgate-overflow-probe.outputs.overflow_archgate != 'false' && needs._archgate-hosted.result != 'success' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -189,7 +189,7 @@ jobs:
     name: "archgate (gcp-x64-vm watch)"
     needs: [_archgate-overflow-probe, _archgate-overflow-gcp-watch, _archgate-hosted]
     if: ${{ always() && !cancelled() && needs._archgate-overflow-probe.outputs.overflow_archgate != 'false' && needs._archgate-hosted.result != 'success' && needs._archgate-overflow-gcp-watch.outputs.executed != 'true' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -221,9 +221,10 @@ jobs:
 
   archgate:
     name: "archgate"
+    needs: [_archgate-self-hosted, _archgate-hosted, _archgate-overflow-gcp-watch, _archgate-overflow-gcp-vm-watch]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 160
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -247,10 +248,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_overflow_verdict.py \
+          python3 tools/ci_overflow_verdict.py --once \
             --primary "archgate (self-hosted)" \
             --step "archgate check" \
             --hosted-job "archgate (hosted overflow)" \
             --gcp-job "archgate (gcp-x64-run overflow)" \
-            --vm-job "archgate (gcp-x64-vm overflow)" \
-            --grace 900
+            --vm-job "archgate (gcp-x64-vm overflow)"

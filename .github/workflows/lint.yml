@@ -52,7 +52,7 @@ jobs:
   # because a served leg is watched to completion.
   _lint-overflow-probe:
     name: "lint (overflow-probe)"
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -166,7 +166,7 @@ jobs:
     name: "lint (gcp-x64-run watch)"
     needs: [_lint-overflow-probe, _lint-hosted]
     if: ${{ always() && !cancelled() && needs._lint-overflow-probe.outputs.overflow_lint != 'false' && needs._lint-hosted.result != 'success' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -239,7 +239,7 @@ jobs:
     name: "lint (gcp-x64-vm watch)"
     needs: [_lint-overflow-probe, _lint-overflow-gcp-watch, _lint-hosted]
     if: ${{ always() && !cancelled() && needs._lint-overflow-probe.outputs.overflow_lint != 'false' && needs._lint-hosted.result != 'success' && needs._lint-overflow-gcp-watch.outputs.executed != 'true' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -271,9 +271,10 @@ jobs:
 
   lint:
     name: "lint"
+    needs: [_lint-self-hosted, _lint-hosted, _lint-overflow-gcp-watch, _lint-overflow-gcp-vm-watch]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 160
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -297,10 +298,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_overflow_verdict.py \
+          python3 tools/ci_overflow_verdict.py --once \
             --primary "Lint (self-hosted)" \
             --step "Ruff format check" \
             --hosted-job "lint (hosted overflow)" \
             --gcp-job "lint (gcp-x64-run overflow)" \
-            --vm-job "lint (gcp-x64-vm overflow)" \
-            --grace 900
+            --vm-job "lint (gcp-x64-vm overflow)"

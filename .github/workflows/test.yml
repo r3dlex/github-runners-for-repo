@@ -83,7 +83,7 @@ jobs:
   # polling headroom, because the probe watches a served leg to completion.
   _test-overflow-probe:
     name: "test (overflow-probe)"
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -246,7 +246,7 @@ jobs:
     name: "test (gcp-x64-run watch) (3.11)"
     needs: [_test-overflow-probe, _test-hosted-311]
     if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-hosted-311.result != 'success' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -309,7 +309,7 @@ jobs:
     name: "test (gcp-x64-run watch) (3.12)"
     needs: [_test-overflow-probe, _test-hosted-312]
     if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-hosted-312.result != 'success' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -372,7 +372,7 @@ jobs:
     name: "test (gcp-x64-run watch) (3.13)"
     needs: [_test-overflow-probe, _test-hosted-313]
     if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-hosted-313.result != 'success' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -435,7 +435,7 @@ jobs:
     name: "test (gcp-x64-vm watch) (3.11)"
     needs: [_test-overflow-probe, _test-overflow-gcp-watch-311, _test-hosted-311]
     if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-hosted-311.result != 'success' && needs._test-overflow-gcp-watch-311.outputs.executed != 'true' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -498,7 +498,7 @@ jobs:
     name: "test (gcp-x64-vm watch) (3.12)"
     needs: [_test-overflow-probe, _test-overflow-gcp-watch-312, _test-hosted-312]
     if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-hosted-312.result != 'success' && needs._test-overflow-gcp-watch-312.outputs.executed != 'true' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -561,7 +561,7 @@ jobs:
     name: "test (gcp-x64-vm watch) (3.13)"
     needs: [_test-overflow-probe, _test-overflow-gcp-watch-313, _test-hosted-313]
     if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-hosted-313.result != 'success' && needs._test-overflow-gcp-watch-313.outputs.executed != 'true' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -593,9 +593,10 @@ jobs:
 
   test-311:
     name: "test (3.11)"
+    needs: [_test-self-hosted, _test-hosted-311, _test-overflow-gcp-watch-311, _test-overflow-gcp-vm-watch-311]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 160
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -619,18 +620,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_overflow_verdict.py \
+          python3 tools/ci_overflow_verdict.py --once \
             --primary "Test (self-hosted) (3.11)" \
             --step "Test" \
             --hosted-job "test (hosted overflow) (3.11)" \
             --gcp-job "test (gcp-x64-run overflow) (3.11)" \
-            --vm-job "test (gcp-x64-vm overflow) (3.11)" \
-            --grace 900
+            --vm-job "test (gcp-x64-vm overflow) (3.11)"
   test-312:
     name: "test (3.12)"
+    needs: [_test-self-hosted, _test-hosted-312, _test-overflow-gcp-watch-312, _test-overflow-gcp-vm-watch-312]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 160
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -654,18 +655,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_overflow_verdict.py \
+          python3 tools/ci_overflow_verdict.py --once \
             --primary "Test (self-hosted) (3.12)" \
             --step "Test" \
             --hosted-job "test (hosted overflow) (3.12)" \
             --gcp-job "test (gcp-x64-run overflow) (3.12)" \
-            --vm-job "test (gcp-x64-vm overflow) (3.12)" \
-            --grace 900
+            --vm-job "test (gcp-x64-vm overflow) (3.12)"
   test-313:
     name: "test (3.13)"
+    needs: [_test-self-hosted, _test-hosted-313, _test-overflow-gcp-watch-313, _test-overflow-gcp-vm-watch-313]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 160
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -689,10 +690,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_overflow_verdict.py \
+          python3 tools/ci_overflow_verdict.py --once \
             --primary "Test (self-hosted) (3.13)" \
             --step "Test" \
             --hosted-job "test (hosted overflow) (3.13)" \
             --gcp-job "test (gcp-x64-run overflow) (3.13)" \
-            --vm-job "test (gcp-x64-vm overflow) (3.13)" \
-            --grace 900
+            --vm-job "test (gcp-x64-vm overflow) (3.13)"

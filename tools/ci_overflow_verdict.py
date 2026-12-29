@@ -202,6 +202,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--watch", type=int, default=probe.DEFAULT_WATCH_SECONDS)
     parser.add_argument("--overflow-budget", type=int, default=DEFAULT_OVERFLOW_BUDGET_SECONDS)
     parser.add_argument("--poll", type=float, default=DEFAULT_POLL_SECONDS)
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="read the jobs API once; the required check uses this after its needs finish",
+    )
     args = parser.parse_args(argv)
     if args.grace is None:
         args.grace = probe.default_grace_seconds()
@@ -210,13 +215,45 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def decide_once(
+    args: argparse.Namespace,
+    *,
+    fetch=None,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    """Read the finished run once. The required check does not poll."""
+    env = env if env is not None else os.environ
+    repo = env.get("GITHUB_REPOSITORY", "")
+    run_id = env.get("GITHUB_RUN_ID", "")
+    token = env.get("GITHUB_TOKEN", "")
+    if not repo or not run_id or not token:
+        return 1, "run identity missing; required check fails closed"
+    fetch_jobs = fetch if fetch is not None else probe._fetch_run_jobs
+    try:
+        jobs = fetch_jobs(repo, run_id, token)
+    except Exception as error:  # noqa: BLE001 — fail closed
+        return 1, f"jobs API unreachable: {error}"
+    decision = decide_from_jobs(
+        jobs,
+        primary=args.primary,
+        step=args.step,
+        hosted_job=args.hosted_job,
+        gcp_job=args.gcp_job,
+        vm_job=args.vm_job,
+        grace_expired=True,
+    )
+    if decision is not None:
+        return decision
+    return 1, "neither the fleet nor an overflow lane served the leg"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     if args.primary:
         if not args.step or not args.hosted_job or not args.gcp_job or not args.vm_job:
             print("watch mode needs --step, --hosted-job, --gcp-job, and --vm-job", file=sys.stderr)
             return 2
-        code, message = watch_verdict(args)
+        code, message = decide_once(args) if args.once else watch_verdict(args)
     else:
         code, message = verdict(
             overflow=args.overflow,

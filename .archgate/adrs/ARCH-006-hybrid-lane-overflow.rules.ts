@@ -21,6 +21,7 @@ const CI_WORKFLOWS = [
 const HOSTED_ONLY = "ubuntu-24.04";
 const HOSTED_ALIAS = "ubuntu-latest";
 const PRIMARY_LABELS = ["self-hosted", "Linux"];
+const CONTROL_LABELS = ["self-hosted", "r3dlex-control"];
 const NEVER_SKIPPED = "${{ !cancelled() }}";
 const MIN_PROBE_TIMEOUT_MINUTES = 60;
 
@@ -86,15 +87,15 @@ export default {
             continue;
           }
 
-          // The probe runs on the fleet so a healthy pool decides overflow
-          // without hosted minutes. There is no hosted rescue. The probe
-          // must never be absorbed.
+          // The probe waits on the control label so it never occupies a
+          // Linux build slot. There is no hosted rescue. The probe must
+          // never be absorbed.
           const probeRunsOn = probe["runs-on"];
           const probeLabels = Array.isArray(probeRunsOn) ? probeRunsOn : [probeRunsOn];
-          if (JSON.stringify(probeLabels) !== JSON.stringify(PRIMARY_LABELS)) {
+          if (JSON.stringify(probeLabels) !== JSON.stringify(CONTROL_LABELS)) {
             fail(
               `the probe runs on ${JSON.stringify(probeRunsOn)}`,
-              `Set the probe's runs-on to [${PRIMARY_LABELS.join(", ")}].`,
+              `Set the probe's runs-on to [${CONTROL_LABELS.join(", ")}].`,
             );
           }
           if (jobs[`_${base}-overflow-rescue`]) {
@@ -192,10 +193,13 @@ export default {
             const vmId = `_${base}-overflow-gcp-vm${suffix}`;
             const needs = canonicalJob.needs;
             const needsIds = needs === undefined ? [] : Array.isArray(needs) ? needs : [needs];
-            if (needsIds.includes(probeId) || needsIds.includes(primaryId)) {
+            const gcpWatchId = gcpId.replace("-overflow-gcp-run", "-overflow-gcp-watch");
+            const vmWatchId = vmId.replace("-overflow-gcp-vm", "-overflow-gcp-vm-watch");
+            const requiredNeeds = [primaryId, hostedId, gcpWatchId, vmWatchId];
+            if (needsIds.includes(probeId) || JSON.stringify(needsIds) !== JSON.stringify(requiredNeeds)) {
               fail(
                 `the canonical ${canonicalId} needs ${JSON.stringify(needs ?? null)}`,
-                "The required check must not need the probe or the primary: a queued probe would hang it. Read the primary's served marker from the jobs API.",
+                `The required check must need ${requiredNeeds.join(", ")} and never the probe, so it starts only after those jobs finish.`,
               );
             }
             const canonicalIf = text(canonicalJob.if) ?? "";
@@ -236,16 +240,32 @@ export default {
             if (!vm || !vmLabels.includes("gcp-x64-vm")) {
               fail("the e2-micro overflow lane is missing", `Add ${vmId} on gcp-x64-vm.`);
             }
+            for (const watchId of [gcpWatchId, vmWatchId]) {
+              const watch = jobs[watchId];
+              const watchRunsOn = watch?.["runs-on"];
+              const watchLabels = Array.isArray(watchRunsOn) ? watchRunsOn : [watchRunsOn];
+              if (!watch || JSON.stringify(watchLabels) !== JSON.stringify(CONTROL_LABELS)) {
+                fail(
+                  `${watchId} runs on ${JSON.stringify(watchRunsOn ?? null)}`,
+                  `Run ${watchId} on [${CONTROL_LABELS.join(", ")}] so the wait does not occupy a Linux build slot.`,
+                );
+              }
+            }
             if (canonicalJob["continue-on-error"]) {
               fail("the canonical is absorbed by continue-on-error", "The required check must be able to fail.");
             }
             const canonicalSteps = stepsOf(canonicalJob);
             const verdict = canonicalSteps.find((step) => text(step.name) === "Verdict");
             const verdictRun = text(verdict?.run) ?? "";
-            if (!verdict || !verdictRun.includes("tools/ci_overflow_verdict.py") || !verdictRun.includes("--primary")) {
+            if (
+              !verdict ||
+              !verdictRun.includes("tools/ci_overflow_verdict.py") ||
+              !verdictRun.includes("--primary") ||
+              !verdictRun.includes("--once")
+            ) {
               fail(
-                "the canonical does not read the primary served marker",
-                "Run tools/ci_overflow_verdict.py --primary so the required check does not need the probe.",
+                "the canonical does not read the primary served marker once",
+                "Run tools/ci_overflow_verdict.py --once --primary after the primary and overflow jobs finish.",
               );
             }
           }

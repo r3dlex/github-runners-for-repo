@@ -48,7 +48,7 @@ jobs:
   # headroom, because a served leg is watched to completion.
   _ty-overflow-probe:
     name: "ty (overflow-probe)"
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -156,7 +156,7 @@ jobs:
     name: "ty (gcp-x64-run watch)"
     needs: [_ty-overflow-probe, _ty-hosted]
     if: ${{ always() && !cancelled() && needs._ty-overflow-probe.outputs.overflow_ty != 'false' && needs._ty-hosted.result != 'success' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -226,7 +226,7 @@ jobs:
     name: "ty (gcp-x64-vm watch)"
     needs: [_ty-overflow-probe, _ty-overflow-gcp-watch, _ty-hosted]
     if: ${{ always() && !cancelled() && needs._ty-overflow-probe.outputs.overflow_ty != 'false' && needs._ty-hosted.result != 'success' && needs._ty-overflow-gcp-watch.outputs.executed != 'true' }}
-    runs-on: [self-hosted, Linux]
+    runs-on: [self-hosted, r3dlex-control]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -258,9 +258,10 @@ jobs:
 
   ty:
     name: "ty"
+    needs: [_ty-self-hosted, _ty-hosted, _ty-overflow-gcp-watch, _ty-overflow-gcp-vm-watch]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 160
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -284,10 +285,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_overflow_verdict.py \
+          python3 tools/ci_overflow_verdict.py --once \
             --primary "ty (self-hosted)" \
             --step "ty check" \
             --hosted-job "ty (hosted overflow)" \
             --gcp-job "ty (gcp-x64-run overflow)" \
-            --vm-job "ty (gcp-x64-vm overflow)" \
-            --grace 900
+            --vm-job "ty (gcp-x64-vm overflow)"
