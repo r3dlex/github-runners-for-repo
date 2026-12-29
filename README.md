@@ -564,8 +564,13 @@ when the runner should only see a single repository.
 > `scripts/enable-x64-overflow-labels.sh` (dry-run by default, busy
 > runners skipped). Probe and GCP-watch jobs use `r3dlex-control`.
 > That label belongs only on runners that do not carry `Linux`;
-> `scripts/provision-control-runner-label.sh` refuses a Linux runner.
-> Register the control runner separately, with the owner's OK. Add a custom opt-in label via
+> `scripts/provision-control-runner-label.sh` refuses a Linux runner and
+> lists both org runners and repo-scoped runners for this repository.
+> A repo-scoped control runner with labels exactly `self-hosted,
+> r3dlex-control` is supported. The live one is `r3dlex-control-1`
+> (repo runner id 33). One control runner serializes the probes, which
+> is acceptable because they do not hold build slots. Register the
+> control runner separately, with the owner's OK. Add a custom opt-in label via
 > `RUNNER_LABELS` / `gh-runners labels` or isolate runners in a custom
 > `RUNNER_GROUP` when you need dedicated routing.
 

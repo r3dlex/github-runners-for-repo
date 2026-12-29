@@ -128,9 +128,13 @@ required-check names — the branch-protection contract — do not change.
   runner frees: overflow **adds** fleet load. It never hides a failure —
   the probe answers only "did the fleet serve the leg in time".
 - *Each workflow has one probe, and that probe waits on `r3dlex-control`.*
-  The wait does not occupy a Linux build slot. A full pull-request push
-  starts one probe per workflow plus the primaries. The 900 s grace exists
-  so a late primary can still finish on the fleet.
+  The wait does not occupy a Linux build slot. A repo-scoped control
+  runner with labels exactly `self-hosted, r3dlex-control` is supported.
+  The live runner is `r3dlex-control-1` (repo runner id 33). One control
+  runner serializes the probes; that is acceptable because the probes do
+  not hold build slots. A full pull-request push starts one probe per
+  workflow plus the primaries. The 900 s grace exists so a late primary
+  can still finish on the fleet.
 - *The required check is a short job.* It needs the primary and the
   overflow jobs, starts only after they finish, and reads the verdict
   once. It does not poll on a build slot. If the probe cannot start, the

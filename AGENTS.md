@@ -805,8 +805,13 @@ Routing invariants: `ubuntu-24.04` is hosted-only on purpose — no self-hosted
 runner carries that label (verified against the live org), so overflow work
 cannot bounce back onto the fleet. The probe and the GCP watch jobs run on
 `[self-hosted, r3dlex-control]`. Control runners must not carry `Linux`.
-Provision that label with `scripts/provision-control-runner-label.sh`
-(dry-run by default). The required check still runs on `[self-hosted, Linux]`,
+A repo-scoped control runner with labels exactly `self-hosted` and
+`r3dlex-control` is supported. The live one is `r3dlex-control-1`
+(repo runner id 33) on `r3dlex/github-runners-for-repo`. A single control
+runner serializes the probes. That is acceptable because the probes do
+not hold build slots. `scripts/provision-control-runner-label.sh` lists
+both org runners and that repository's runners, stays dry-run by default,
+and prints no token. The required check still runs on `[self-hosted, Linux]`,
 but only after its needs finish, so it does not hold a build slot while waiting. The minis deliberately do
 not carry `ubuntu-latest` (the X64 and ARM64-standard pools do), so
 `[self-hosted, Linux]` is the label set every Linux tier matches; the minis

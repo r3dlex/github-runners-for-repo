@@ -25,6 +25,10 @@ Runner order remains: self-hosted fleet, GitHub-hosted, Cloud Run
 1. The overflow probe and the GCP watch jobs run on
    `[self-hosted, r3dlex-control]`. That label is served only by runners
    that do not carry `Linux`, so the wait never occupies a build slot.
+   A repo-scoped runner with those two labels is supported. The live
+   runner is `r3dlex-control-1` (repo runner id 33). One control runner
+   serializes the probes, which is acceptable because they do not hold
+   build slots.
    There is no hosted rescue. If the probe cannot start, the required
    check stays pending and visible. It does not pass.
 2. The required check always runs (`if: ${{ !cancelled() }}`) on

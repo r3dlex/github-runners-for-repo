@@ -6,6 +6,10 @@
 # Linux label: build jobs request Linux, and a runner that has both labels
 # would still take build work.
 #
+# Lists both org runners and repo-scoped runners for
+# r3dlex/github-runners-for-repo. The live control runner r3dlex-control-1
+# is repo-scoped, so an org-only listing does not see it.
+#
 # Dry-run by default. Pass --apply to add the label. The token is read from
 # GH_TOKEN or GITHUB_TOKEN and is never placed on argv. Busy runners are
 # skipped. This script does not install a runner and does not remove Linux.
@@ -29,14 +33,17 @@ if [ -z "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
 fi
 
 GITHUB_ORG="${GITHUB_ORG:-r3dlex}" \
+GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-r3dlex/github-runners-for-repo}" \
 GH_API="${GH_API:-https://api.github.com}" \
 APPLY="$apply" \
 python3 - <<'PY'
 import json
 import os
+import urllib.error
 import urllib.request
 
 org = os.environ.get("GITHUB_ORG", "r3dlex")
+repo = os.environ.get("GITHUB_REPOSITORY", "r3dlex/github-runners-for-repo")
 token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 api = os.environ.get("GH_API", "https://api.github.com")
 apply = os.environ.get("APPLY") == "1"
@@ -54,30 +61,47 @@ def call(method: str, url: str, body: dict | None = None) -> dict:
         raw = response.read()
     return json.loads(raw) if raw else {}
 
-payload = call("GET", f"{api}/orgs/{org}/actions/runners?per_page=100")
-runners = payload.get("runners") or []
-if not runners:
-    raise SystemExit("no org runners returned")
+def list_runners(scope: str, url: str) -> list[dict]:
+    try:
+        payload = call("GET", url)
+    except urllib.error.HTTPError as error:
+        print(f"{scope}: listing failed ({error.code})")
+        return []
+    runners = payload.get("runners") or []
+    print(f"{scope}: {len(runners)} runner(s)")
+    return runners
 
-for runner in runners:
-    name = runner.get("name") or ""
-    labels = [item.get("name") for item in runner.get("labels") or []]
-    if label in labels:
-        print(f"{name}: already has {label}")
-        continue
-    if "Linux" in labels:
-        print(f"{name}: has Linux; refuse to add {label}")
-        continue
-    if runner.get("busy"):
-        print(f"{name}: busy; skip")
-        continue
-    if not apply:
-        print(f"{name}: would add {label}")
-        continue
-    call(
-        "POST",
-        f"{api}/orgs/{org}/actions/runners/{runner['id']}/labels",
-        {"labels": [label]},
-    )
-    print(f"{name}: added {label}")
+org_runners = list_runners("org", f"{api}/orgs/{org}/actions/runners?per_page=100")
+repo_runners = list_runners("repo", f"{api}/repos/{repo}/actions/runners?per_page=100")
+if not org_runners and not repo_runners:
+    raise SystemExit("no org or repo runners returned")
+
+seen: set[tuple[str, int]] = set()
+for scope, runners, label_url in (
+    ("org", org_runners, lambda runner_id: f"{api}/orgs/{org}/actions/runners/{runner_id}/labels"),
+    ("repo", repo_runners, lambda runner_id: f"{api}/repos/{repo}/actions/runners/{runner_id}/labels"),
+):
+    for runner in runners:
+        runner_id = int(runner["id"])
+        key = (scope, runner_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        name = runner.get("name") or ""
+        labels = [item.get("name") for item in runner.get("labels") or []]
+        prefix = f"{scope} {name} (id {runner_id})"
+        if label in labels:
+            print(f"{prefix}: already has {label}")
+            continue
+        if "Linux" in labels:
+            print(f"{prefix}: has Linux; refuse to add {label}")
+            continue
+        if runner.get("busy"):
+            print(f"{prefix}: busy; skip")
+            continue
+        if not apply:
+            print(f"{prefix}: would add {label}")
+            continue
+        call("POST", label_url(runner_id), {"labels": [label]})
+        print(f"{prefix}: added {label}")
 PY

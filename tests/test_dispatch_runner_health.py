@@ -273,20 +273,30 @@ class _ControlHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:  # noqa: N802
-        runners = [
-            {
-                "id": 1,
-                "name": "r3dlex-linux-x64-1",
-                "busy": False,
-                "labels": [{"name": "self-hosted"}, {"name": "Linux"}],
-            },
-            {
-                "id": 9,
-                "name": "r3dlex-control-1",
-                "busy": False,
-                "labels": [{"name": "self-hosted"}],
-            },
-        ]
+        if "/repos/" in self.path:
+            runners = [
+                {
+                    "id": 33,
+                    "name": "r3dlex-control-1",
+                    "busy": False,
+                    "labels": [{"name": "self-hosted"}, {"name": "r3dlex-control"}],
+                }
+            ]
+        else:
+            runners = [
+                {
+                    "id": 1,
+                    "name": "r3dlex-linux-x64-1",
+                    "busy": False,
+                    "labels": [{"name": "self-hosted"}, {"name": "Linux"}],
+                },
+                {
+                    "id": 9,
+                    "name": "org-control-candidate",
+                    "busy": False,
+                    "labels": [{"name": "self-hosted"}],
+                },
+            ]
         body = json.dumps({"runners": runners}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -324,6 +334,10 @@ def test_control_label_script_refuses_linux_runners_and_keeps_token_off_argv() -
     assert completed.returncode == 0, completed.stderr
     assert "super-secret-token" not in completed.stdout
     assert "super-secret-token" not in completed.stderr
-    assert "r3dlex-linux-x64-1: has Linux; refuse" in completed.stdout
+    assert "org r3dlex-linux-x64-1 (id 1): has Linux; refuse" in completed.stdout
+    assert "repo r3dlex-control-1 (id 33): already has r3dlex-control" in completed.stdout
     assert any(path.endswith("/runners/9/labels") for path in _ControlHandler.posted)
     assert not any(path.endswith("/runners/1/labels") for path in _ControlHandler.posted)
+    assert not any(
+        "/repos/" in path and path.endswith("/labels") for path in _ControlHandler.posted
+    )
