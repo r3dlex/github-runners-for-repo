@@ -76,11 +76,12 @@ export default {
           const primaryId = `_${base}-self-hosted`;
           const probe = jobs[probeId];
           const primary = jobs[primaryId];
-          const canonical = jobs[base];
-          if (!probe || !primary || !canonical) {
+          const canonicalIds = base === "test" ? ["test-311", "test-312", "test-313"] : [base];
+          const canonical = jobs[canonicalIds[0]];
+          if (!probe || !primary || canonicalIds.some((id) => !jobs[id])) {
             fail(
               `a lane is missing (probe ${probe ? "ok" : "MISSING"}, primary ${primary ? "ok" : "MISSING"}, canonical ${canonical ? "ok" : "MISSING"})`,
-              `Restore the three lanes: ${primaryId}, ${probeId} and ${base}.`,
+              `Restore the three lanes: ${primaryId}, ${probeId} and ${canonicalIds.join(", ")}.`,
             );
             continue;
           }
@@ -182,72 +183,61 @@ export default {
 
           // The canonical is the required check. It is skipped only when a
           // probe literally said false; otherwise it aggregates overflow lanes.
-          const needs = canonical.needs;
-          const needsIds = Array.isArray(needs) ? needs : [needs];
-          const requiredNeeds = [
-            probeId,
-            `_${base}-overflow-rescue`,
-            `_${base}-hosted`,
-            `_${base}-overflow-gcp-run`,
-            `_${base}-overflow-gcp-vm`,
-          ];
-          if (JSON.stringify(needsIds) !== JSON.stringify(requiredNeeds)) {
-            fail(
-              `the canonical needs ${JSON.stringify(needs ?? null)}`,
-              `The canonical must need ${requiredNeeds.join(", ")} and never the primary.`,
-            );
-          }
-          const canonicalIf = text(canonical.if) ?? "";
-          if (!canonicalIf.includes("always()") || !canonicalIf.includes("!cancelled()") || !canonicalIf.includes("== 'false'")) {
-            fail(
-              `the canonical's job-level if is ${JSON.stringify(text(canonical.if))}`,
-              "Skip the required check only when a probe literally said false; otherwise run the verdict with always() && !cancelled().",
-            );
-          }
-          const hosted = jobs[`_${base}-hosted`];
-          if (!hosted || hosted["runs-on"] !== HOSTED_ONLY) {
-            fail(
-              "the hosted overflow work lane is missing or not hosted-only",
-              `Keep _${base}-hosted on ${HOSTED_ONLY} as the first overflow work lane.`,
-            );
-          }
-          const gcp = jobs[`_${base}-overflow-gcp-run`];
-          const vm = jobs[`_${base}-overflow-gcp-vm`];
-          const gcpLabels = Array.isArray(gcp?.["runs-on"]) ? gcp?.["runs-on"] : [];
-          const vmLabels = Array.isArray(vm?.["runs-on"]) ? vm?.["runs-on"] : [];
-          if (!gcp || !gcpLabels.includes("gcp-x64-run")) {
-            fail("the Cloud Run overflow lane is missing", `Add _${base}-overflow-gcp-run on gcp-x64-run.`);
-          }
-          if (!vm || !vmLabels.includes("gcp-x64-vm")) {
-            fail("the e2-micro overflow lane is missing", `Add _${base}-overflow-gcp-vm on gcp-x64-vm.`);
-          }
-          if (canonical["continue-on-error"]) {
-            fail("the canonical is absorbed by continue-on-error", "The required check must be able to fail.");
-          }
-          const canonicalSteps = stepsOf(canonical);
-          const verdict = canonicalSteps.find((step) => text(step.name) === "Verdict");
-          if (!verdict || !(text(verdict.run) ?? "").includes("tools/ci_overflow_verdict.py")) {
-            fail(
-              "the canonical does not run tools/ci_overflow_verdict.py",
-              "Keep Verdict as the required check's decision step.",
-            );
-          }
-          const matrix = mapping(mapping(canonical.strategy)?.matrix);
-          if (matrix !== null) {
-            const include = matrix.include;
-            const matrixKeys = Array.isArray(include)
-              ? include.map((entry) => text(mapping(entry)?.key))
-              : [];
-            const validMatrixKeys = matrixKeys.filter((key): key is string => key !== null && key.length > 0);
+          // test.yml unrolls the matrix because GitHub rejects `matrix` in a
+          // job-level `if`.
+          for (const canonicalId of canonicalIds) {
+            const canonicalJob = jobs[canonicalId];
+            const suffix = canonicalId === base ? "" : `-${canonicalId.slice("test-".length)}`;
+            const hostedId = `_${base}-hosted${suffix}`;
+            const gcpId = `_${base}-overflow-gcp-run${suffix}`;
+            const vmId = `_${base}-overflow-gcp-vm${suffix}`;
+            const needs = canonicalJob.needs;
+            const needsIds = Array.isArray(needs) ? needs : [needs];
+            const requiredNeeds = [probeId, `_${base}-overflow-rescue`, hostedId, gcpId, vmId];
+            if (JSON.stringify(needsIds) !== JSON.stringify(requiredNeeds)) {
+              fail(
+                `the canonical ${canonicalId} needs ${JSON.stringify(needs ?? null)}`,
+                `The canonical must need ${requiredNeeds.join(", ")} and never the primary.`,
+              );
+            }
+            const canonicalIf = text(canonicalJob.if) ?? "";
             if (
-              matrixKeys.length === 0 ||
-              validMatrixKeys.length !== validMatrixKeys.length ||
-              new Set(validMatrixKeys).size !== validMatrixKeys.length ||
-              JSON.stringify([...validMatrixKeys].sort()) !== JSON.stringify([...legKeys].sort())
+              !canonicalIf.includes("always()") ||
+              !canonicalIf.includes("!cancelled()") ||
+              !canonicalIf.includes("== 'false'") ||
+              canonicalIf.includes("matrix.")
             ) {
               fail(
-                `canonical matrix keys ${JSON.stringify(matrixKeys)} do not match probe --leg keys ${JSON.stringify(legKeys)}`,
-                "Keep strategy.matrix.include[].key equal to the probe's --leg keys.",
+                `the canonical's job-level if is ${JSON.stringify(text(canonicalJob.if))}`,
+                "Skip the required check only when a probe literally said false; otherwise run the verdict with always() && !cancelled(). Do not use matrix in a job-level if.",
+              );
+            }
+            const hosted = jobs[hostedId];
+            if (!hosted || hosted["runs-on"] !== HOSTED_ONLY) {
+              fail(
+                "the hosted overflow work lane is missing or not hosted-only",
+                `Keep ${hostedId} on ${HOSTED_ONLY} as the first overflow work lane.`,
+              );
+            }
+            const gcp = jobs[gcpId];
+            const vm = jobs[vmId];
+            const gcpLabels = Array.isArray(gcp?.["runs-on"]) ? gcp?.["runs-on"] : [];
+            const vmLabels = Array.isArray(vm?.["runs-on"]) ? vm?.["runs-on"] : [];
+            if (!gcp || !gcpLabels.includes("gcp-x64-run")) {
+              fail("the Cloud Run overflow lane is missing", `Add ${gcpId} on gcp-x64-run.`);
+            }
+            if (!vm || !vmLabels.includes("gcp-x64-vm")) {
+              fail("the e2-micro overflow lane is missing", `Add ${vmId} on gcp-x64-vm.`);
+            }
+            if (canonicalJob["continue-on-error"]) {
+              fail("the canonical is absorbed by continue-on-error", "The required check must be able to fail.");
+            }
+            const canonicalSteps = stepsOf(canonicalJob);
+            const verdict = canonicalSteps.find((step) => text(step.name) === "Verdict");
+            if (!verdict || !(text(verdict.run) ?? "").includes("tools/ci_overflow_verdict.py")) {
+              fail(
+                "the canonical does not run tools/ci_overflow_verdict.py",
+                "Keep Verdict as the required check's decision step.",
               );
             }
           }

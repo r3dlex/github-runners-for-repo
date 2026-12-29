@@ -77,20 +77,35 @@ def _single_runs_on(block: str) -> str:
     return matches[0]
 
 
+def _overflow_job_ids(filename: str) -> list[str]:
+    base = Path(filename).stem
+    if filename == "test.yml":
+        ids = [f"_{base}-self-hosted", f"_{base}-overflow-probe", f"_{base}-overflow-rescue"]
+        for key in ("311", "312", "313"):
+            ids.extend(
+                [
+                    f"_{base}-hosted-{key}",
+                    f"_{base}-overflow-gcp-run-{key}",
+                    f"_{base}-overflow-gcp-vm-{key}",
+                    f"test-{key}",
+                ]
+            )
+        return ids
+    return [
+        f"_{base}-self-hosted",
+        f"_{base}-overflow-probe",
+        f"_{base}-overflow-rescue",
+        f"_{base}-hosted",
+        f"_{base}-overflow-gcp-run",
+        f"_{base}-overflow-gcp-vm",
+        base,
+    ]
+
+
 def test_every_ci_workflow_has_the_overflow_lanes() -> None:
     for filename in [*NON_MATRIX_CI, "test.yml"]:
-        text = _workflow_text(filename)
-        base = Path(filename).stem
-        blocks = _job_blocks(text)
-        for job_id in (
-            f"_{base}-self-hosted",
-            f"_{base}-overflow-probe",
-            f"_{base}-overflow-rescue",
-            f"_{base}-hosted",
-            f"_{base}-overflow-gcp-run",
-            f"_{base}-overflow-gcp-vm",
-            base,
-        ):
+        blocks = _job_blocks(_workflow_text(filename))
+        for job_id in _overflow_job_ids(filename):
             assert job_id in blocks, f"{filename}: missing {job_id}"
 
 
@@ -145,26 +160,58 @@ def test_required_check_skips_only_when_a_probe_said_false() -> None:
             assert dep in needs, f"{filename}: canonical needs {dep}"
         assert "tools/ci_overflow_verdict.py" in canonical, filename
 
-    canonical = _job_blocks(_workflow_text("test.yml"))["test"]
-    assert _job_name(canonical) == "test (${{ matrix.python-version }})"
-    condition = _JOB_IF.findall(canonical)[0]
-    assert "always()" in condition and "== 'false'" in condition
+    blocks = _job_blocks(_workflow_text("test.yml"))
+    for key, version in zip(("311", "312", "313"), TEST_LEGS, strict=True):
+        canonical = blocks[f"test-{key}"]
+        assert _job_name(canonical) == f"test ({version})"
+        condition = _JOB_IF.findall(canonical)[0]
+        assert "always()" in condition and "== 'false'" in condition
+        assert "matrix." not in condition
 
 
 def test_overflow_order_is_hosted_then_cloud_run_then_vm() -> None:
     for filename in [*NON_MATRIX_CI, "test.yml"]:
         base = Path(filename).stem
         blocks = _job_blocks(_workflow_text(filename))
-        assert _single_runs_on(blocks[f"_{base}-hosted"]) == "ubuntu-24.04", filename
-        assert "gcp-x64-run" in _single_runs_on(blocks[f"_{base}-overflow-gcp-run"]), filename
-        assert "gcp-x64-vm" in _single_runs_on(blocks[f"_{base}-overflow-gcp-vm"]), filename
-        assert "ubuntu-latest" not in _single_runs_on(blocks[f"_{base}-hosted"]), filename
+        hosted_ids = (
+            [f"_{base}-hosted-{key}" for key in ("311", "312", "313")]
+            if filename == "test.yml"
+            else [f"_{base}-hosted"]
+        )
+        gcp_ids = (
+            [f"_{base}-overflow-gcp-run-{key}" for key in ("311", "312", "313")]
+            if filename == "test.yml"
+            else [f"_{base}-overflow-gcp-run"]
+        )
+        vm_ids = (
+            [f"_{base}-overflow-gcp-vm-{key}" for key in ("311", "312", "313")]
+            if filename == "test.yml"
+            else [f"_{base}-overflow-gcp-vm"]
+        )
+        for job_id in hosted_ids:
+            assert _single_runs_on(blocks[job_id]) == "ubuntu-24.04", filename
+            assert "ubuntu-latest" not in _single_runs_on(blocks[job_id]), filename
+        for job_id in gcp_ids:
+            assert "gcp-x64-run" in _single_runs_on(blocks[job_id]), filename
+        for job_id in vm_ids:
+            assert "gcp-x64-vm" in _single_runs_on(blocks[job_id]), filename
 
 
 def test_canonical_display_names_keep_the_required_contexts() -> None:
     for filename, (_display, canonical_name) in NON_MATRIX_CI.items():
         block = _job_blocks(_workflow_text(filename))[Path(filename).stem]
         assert _job_name(block) == canonical_name, filename
+    blocks = _job_blocks(_workflow_text("test.yml"))
+    for key, version in zip(("311", "312", "313"), TEST_LEGS, strict=True):
+        assert _job_name(blocks[f"test-{key}"]) == f"test ({version})"
+
+
+def test_job_level_if_never_uses_matrix_context() -> None:
+    """GitHub rejects `matrix` in a job-level if: Unrecognized named-value."""
+    for filename in [*NON_MATRIX_CI, "test.yml"]:
+        for job_id, block in _job_blocks(_workflow_text(filename)).items():
+            for condition in _JOB_IF.findall(block):
+                assert "matrix." not in condition, f"{filename} {job_id}: {condition}"
 
 
 def test_health_heartbeat_stays_self_hosted_only() -> None:
