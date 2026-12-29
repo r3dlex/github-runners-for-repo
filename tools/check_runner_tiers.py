@@ -246,6 +246,7 @@ def wait_for_tiers(
     poll_seconds: int = DEFAULT_POLL_SECONDS,
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] | None = None,
 ) -> list[Verdict]:
     """Wait until every tier is served, or until the grace period is over.
 
@@ -255,25 +256,33 @@ def wait_for_tiers(
     healthy. The check returns as soon as every tier is served, so the
     healthy case costs one API read.
 
-    The wait is bounded by the NUMBER OF POLLS, not by the job's
-    timestamp. A job whose `created_at` the API did not report, or
-    reported in a shape that cannot be parsed, has no age to measure,
-    and a wait that is measured against the job's age never ends. The
-    bound is the grace period expressed in polls, so the wait lasts
-    about as long as the grace and no longer, whatever the API says.
+    The wait is bounded by a wall-clock deadline, not by the job's
+    timestamp and not by the poll count alone. A job whose `created_at`
+    the API did not report, or reported in a shape that cannot be
+    parsed, has no age to measure, and a wait measured against the
+    job's age never ends. The deadline is read once, before the loop,
+    off a monotonic clock: the grace period plus one poll. Each API
+    read carries its own timeout, so a slow read can push the wait past
+    the grace by at most one call - the wait stays well inside the
+    workflow's job timeout instead of hanging until the job is killed.
+    The poll count remains as a secondary bound, so a clock that
+    stands still still cannot loop forever.
     """
     max_polls = max(1, math.ceil(grace_seconds / poll_seconds)) if poll_seconds > 0 else 1
+    clock = monotonic if monotonic is not None else time.monotonic
+    deadline = clock() + grace_seconds + poll_seconds
     polls = 0
     while True:
         jobs = fetch()
         verdicts = evaluate(tiers, jobs, now(), grace_seconds)
         if not any(verdict.state == "waiting" for verdict in verdicts):
             return verdicts
-        if polls >= max_polls:
-            # The grace period is over and the tier is still waiting.
-            # A tier that nobody picked up for the whole grace period
-            # is starved, whatever the API could or could not say about
-            # how long the job has been waiting.
+        if polls >= max_polls or clock() >= deadline:
+            # The grace period is over - by the poll count or by the
+            # wall-clock deadline, whichever came first - and the tier
+            # is still waiting. A tier that nobody picked up for the
+            # whole grace period is starved, whatever the API could or
+            # could not say about how long the job has been waiting.
             return [
                 Verdict(
                     verdict.tier,
