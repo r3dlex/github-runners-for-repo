@@ -491,12 +491,12 @@ for test/build/lint work, 40 minutes for the `*-overflow-probe` watchers, and
 
 ### Hybrid lanes and GitHub-hosted overflow
 
-Every Linux CI workflow uses the three-lane hybrid contract (ARCH-006): the
+Every Linux CI workflow uses the hybrid contract (ARCH-006, ARCH-009): the
 self-hosted fleet is the preferred primary pool (`[self-hosted, Linux]`), a
-parallel hosted probe (`ubuntu-24.04`) watches queue pickup and primary step
-completion via `tools/ci_queue_probe.py`, and the canonical required-check job
-runs on `ubuntu-24.04` only if the fleet did not serve the leg within the 60 s
-queue grace (or the fleet leg failed). The fleet heartbeat
+parallel self-hosted probe watches queue pickup and primary step completion
+via `tools/ci_queue_probe.py`, and a hosted rescue decides overflow only when
+that probe cannot start. Overflow work prefers GitHub-hosted, then Cloud Run
+(`gcp-x64-run`), then the e2-micro (`gcp-x64-vm`). The fleet heartbeat
 (`runner-health.yml`) stays strictly self-hosted so it observes the real runner
 tiers rather than standing in for them.
 

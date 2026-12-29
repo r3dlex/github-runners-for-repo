@@ -10,3 +10,6 @@ self-hosted-runner:
     - r3dlex-linux-arm64
     - mac-arm64
     - dpua-validation
+    - gcp-x64
+    - gcp-x64-run
+    - gcp-x64-vm

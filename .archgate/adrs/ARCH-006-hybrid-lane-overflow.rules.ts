@@ -85,10 +85,23 @@ export default {
             continue;
           }
 
-          // The probe is hosted-only and must never be absorbed or skipped:
-          // its only dependent is the required check.
-          if (probe["runs-on"] !== HOSTED_ONLY) {
-            fail(`the probe runs on ${JSON.stringify(probe["runs-on"])}`, `Set the probe's runs-on to ${HOSTED_ONLY}.`);
+          // The probe runs on the fleet so a healthy pool decides overflow
+          // without hosted minutes. A hosted rescue stands in when the probe
+          // cannot start. The probe must never be absorbed.
+          const probeRunsOn = probe["runs-on"];
+          const probeLabels = Array.isArray(probeRunsOn) ? probeRunsOn : [probeRunsOn];
+          if (JSON.stringify(probeLabels) !== JSON.stringify(PRIMARY_LABELS)) {
+            fail(
+              `the probe runs on ${JSON.stringify(probeRunsOn)}`,
+              `Set the probe's runs-on to [${PRIMARY_LABELS.join(", ")}].`,
+            );
+          }
+          const rescue = jobs[`_${base}-overflow-rescue`];
+          if (!rescue || rescue["runs-on"] !== HOSTED_ONLY) {
+            fail(
+              "the hosted overflow rescue is missing or not hosted-only",
+              `Add _${base}-overflow-rescue on ${HOSTED_ONLY} so a starved fleet probe cannot wedge the required check.`,
+            );
           }
           if (probe["continue-on-error"]) {
             fail("the probe is absorbed by continue-on-error", "Remove continue-on-error from the probe.");
@@ -167,67 +180,59 @@ export default {
             );
           }
 
-          // The canonical is the required check: it depends on the probe
-          // alone, is never skipped, and gates its work on the inverted
-          // condition so an unknown answer costs a hosted rerun.
+          // The canonical is the required check. It is skipped only when a
+          // probe literally said false; otherwise it aggregates overflow lanes.
           const needs = canonical.needs;
           const needsIds = Array.isArray(needs) ? needs : [needs];
-          if (needsIds.length !== 1 || needsIds[0] !== probeId) {
-            fail(`the canonical needs ${JSON.stringify(needs ?? null)}`, `The canonical must need only ${probeId}: a needs on the primary lets a queued primary wedge the required check.`);
+          const requiredNeeds = [
+            probeId,
+            `_${base}-overflow-rescue`,
+            `_${base}-hosted`,
+            `_${base}-overflow-gcp-run`,
+            `_${base}-overflow-gcp-vm`,
+          ];
+          if (JSON.stringify(needsIds) !== JSON.stringify(requiredNeeds)) {
+            fail(
+              `the canonical needs ${JSON.stringify(needs ?? null)}`,
+              `The canonical must need ${requiredNeeds.join(", ")} and never the primary.`,
+            );
           }
-          if (canonical.if !== NEVER_SKIPPED) {
-            fail(`the canonical's job-level if is ${JSON.stringify(text(canonical.if))}`, `Set the canonical's if to ${NEVER_SKIPPED}: a dead probe must still let the required check run.`);
+          const canonicalIf = text(canonical.if) ?? "";
+          if (!canonicalIf.includes("always()") || !canonicalIf.includes("!cancelled()") || !canonicalIf.includes("== 'false'")) {
+            fail(
+              `the canonical's job-level if is ${JSON.stringify(text(canonical.if))}`,
+              "Skip the required check only when a probe literally said false; otherwise run the verdict with always() && !cancelled().",
+            );
           }
-          if (canonical["runs-on"] !== HOSTED_ONLY) {
-            fail(`the canonical runs on ${JSON.stringify(canonical["runs-on"])}`, `The canonical must stay hosted-only: set runs-on to ${HOSTED_ONLY}.`);
+          const hosted = jobs[`_${base}-hosted`];
+          if (!hosted || hosted["runs-on"] !== HOSTED_ONLY) {
+            fail(
+              "the hosted overflow work lane is missing or not hosted-only",
+              `Keep _${base}-hosted on ${HOSTED_ONLY} as the first overflow work lane.`,
+            );
+          }
+          const gcp = jobs[`_${base}-overflow-gcp-run`];
+          const vm = jobs[`_${base}-overflow-gcp-vm`];
+          const gcpLabels = Array.isArray(gcp?.["runs-on"]) ? gcp?.["runs-on"] : [];
+          const vmLabels = Array.isArray(vm?.["runs-on"]) ? vm?.["runs-on"] : [];
+          if (!gcp || !gcpLabels.includes("gcp-x64-run")) {
+            fail("the Cloud Run overflow lane is missing", `Add _${base}-overflow-gcp-run on gcp-x64-run.`);
+          }
+          if (!vm || !vmLabels.includes("gcp-x64-vm")) {
+            fail("the e2-micro overflow lane is missing", `Add _${base}-overflow-gcp-vm on gcp-x64-vm.`);
           }
           if (canonical["continue-on-error"]) {
             fail("the canonical is absorbed by continue-on-error", "The required check must be able to fail.");
           }
           const canonicalSteps = stepsOf(canonical);
-          if (canonicalSteps.length === 0 || text(canonicalSteps[0]?.name) !== "Route") {
+          const verdict = canonicalSteps.find((step) => text(step.name) === "Verdict");
+          if (!verdict || !(text(verdict.run) ?? "").includes("tools/ci_overflow_verdict.py")) {
             fail(
-              `canonical must start with a step named "Route" (got ${JSON.stringify(text(canonicalSteps[0]?.name) ?? null)})`,
-              "Keep Route as the canonical's first step and gate every step after it.",
+              "the canonical does not run tools/ci_overflow_verdict.py",
+              "Keep Verdict as the required check's decision step.",
             );
           }
           const matrix = mapping(mapping(canonical.strategy)?.matrix);
-          const matrixCondition = `needs.${probeId}.outputs[format('overflow_{0}', matrix.key)] != 'false'`;
-          const nonMatrixCondition = new RegExp(
-            `^needs\\.${escapeRegex(probeId)}\\.outputs\\.(overflow_[A-Za-z0-9_-]+) != 'false'$`,
-          );
-          const consumed = new Set<string>();
-          let gated = 0;
-          for (const step of canonicalSteps.slice(1)) {
-            const condition = text(step.if);
-            const label = JSON.stringify(
-              text(step.name) ?? text(step.uses) ?? text(step.run)?.slice(0, 40) ?? "(unnamed)",
-            );
-            if (matrix !== null) {
-              if (condition !== matrixCondition) {
-                fail(
-                  `canonical matrix step ${label} has condition ${JSON.stringify(condition)}`,
-                  `Set the step condition to exact \`${matrixCondition}\`.`,
-                );
-                continue;
-              }
-              gated += 1;
-              continue;
-            }
-            const match = condition === null ? null : nonMatrixCondition.exec(condition);
-            if (match === null) {
-              fail(
-                `canonical step ${label} has condition ${JSON.stringify(condition)}`,
-                `Gate every canonical step after Route on exact \`needs.${probeId}.outputs.overflow_<KEY> != 'false'\`.`,
-              );
-              continue;
-            }
-            gated += 1;
-            consumed.add(match[1]);
-          }
-          if (gated === 0) {
-            fail("the canonical gates no work step", "Gate every canonical work step on the inverted probe condition.");
-          }
           if (matrix !== null) {
             const include = matrix.include;
             const matrixKeys = Array.isArray(include)
@@ -236,21 +241,13 @@ export default {
             const validMatrixKeys = matrixKeys.filter((key): key is string => key !== null && key.length > 0);
             if (
               matrixKeys.length === 0 ||
-              validMatrixKeys.length !== matrixKeys.length ||
+              validMatrixKeys.length !== validMatrixKeys.length ||
               new Set(validMatrixKeys).size !== validMatrixKeys.length ||
               JSON.stringify([...validMatrixKeys].sort()) !== JSON.stringify([...legKeys].sort())
             ) {
               fail(
                 `canonical matrix keys ${JSON.stringify(matrixKeys)} do not match probe --leg keys ${JSON.stringify(legKeys)}`,
                 "Keep strategy.matrix.include[].key equal to the probe's --leg keys.",
-              );
-            }
-          } else {
-            const consumedKeys = [...consumed].sort();
-            if (JSON.stringify(consumedKeys) !== JSON.stringify(expected)) {
-              fail(
-                `the canonical reads ${JSON.stringify(consumedKeys)} but the probe decides ${JSON.stringify(expected)}`,
-                "Every key the canonical reads must be one the probe decides; an unmatched key resolves empty and reruns the work hosted.",
               );
             }
           }

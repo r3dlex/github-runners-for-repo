@@ -115,6 +115,13 @@ jobs:
             echo "docker: not installed on this runner (informational)"
           fi
 
+      - name: Linux x64 contract tooling and env presence
+        # Extra tools are required on linux-x64 only. The arm64-mini
+        # containers ship almost no host toolchain, so applying the x64
+        # contract there would keep that tier red. Env checks report
+        # presence only and never print values.
+        run: python3 tools/check_runner_tooling.py --tier "${{ matrix.tier }}"
+
       - name: Platform assertion
         run: |
           set -euo pipefail

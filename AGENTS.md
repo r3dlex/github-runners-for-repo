@@ -777,11 +777,12 @@ full leg set per matrix entry):
   the whole Linux fleet drains the queue. `continue-on-error: true` keeps a fleet failure
   from failing the run; nothing may trust the job result the flag produces,
   which is why the probe reads STEP conclusions from the jobs API instead.
-- The PROBE `_X-overflow-probe` on `ubuntu-24.04` — a tiny hosted job
+- The PROBE `_X-overflow-probe` on `[self-hosted, Linux]` — a tiny fleet job
   (`timeout-minutes: 40`, `permissions: contents: read + actions: read`, never
   `continue-on-error`) that starts IN PARALLEL with the primary and runs
   `tools/ci_queue_probe.py` (stdlib-only) to watch every primary leg through
-  the run's own jobs API. Per leg: queued past the 60s grace → hosted takes
+  the run's own jobs API. A hosted `_X-overflow-rescue` on `ubuntu-24.04`
+  stands in only when that fleet probe cannot start (ARCH-009). Per leg: queued past the 60s grace → hosted takes
   over; the primary's LAST work step concluded success → the fleet served the
   leg (`overflow_<key>=false`); that step failed/skipped/missing on a completed
   leg, the leg still unseen or the API still unreachable when the grace ran
@@ -1039,10 +1040,11 @@ workflow or a hidden flag. The pattern is:
 4. **Update docs.** Reflect the new check in `AGENTS.md` and
    `docs/branch-protection.md`, and reference the new ADR.
 
-The 8 ADRs currently in force are: `ARCH-001-pr-only-and-issue-link`,
+The 9 ADRs currently in force are: `ARCH-001-pr-only-and-issue-link`,
 `ARCH-002-main-branch-protection` (single-maintainer caveat included),
 `ARCH-003-uv-only-toolchain`, `ARCH-004-coverage-floor-95`,
 `ARCH-005-stacked-pr-phasing`, `ARCH-006-hybrid-lane-overflow`,
 `ARCH-007-ci-image-profiles-ghcr`,
-`ARCH-008-combined-base-ci-standard`. See [`docs/branch-protection.md`](docs/branch-protection.md)
+`ARCH-008-combined-base-ci-standard`,
+`ARCH-009-self-hosted-probe-and-gcp-overflow`. See [`docs/branch-protection.md`](docs/branch-protection.md)
 for the live policy, the rollback snippet, and the audit log.
