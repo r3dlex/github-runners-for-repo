@@ -97,11 +97,10 @@ export default {
               `Set the probe's runs-on to [${PRIMARY_LABELS.join(", ")}].`,
             );
           }
-          const rescue = jobs[`_${base}-overflow-rescue`];
-          if (!rescue || rescue["runs-on"] !== HOSTED_ONLY) {
+          if (jobs[`_${base}-overflow-rescue`]) {
             fail(
-              "the hosted overflow rescue is missing or not hosted-only",
-              `Add _${base}-overflow-rescue on ${HOSTED_ONLY} so a starved fleet probe cannot wedge the required check.`,
+              "a hosted overflow rescue is present",
+              "Do not boot a hosted rescue on the healthy path; fail closed on the fleet probe.",
             );
           }
           if (probe["continue-on-error"]) {
@@ -193,7 +192,9 @@ export default {
             const vmId = `_${base}-overflow-gcp-vm${suffix}`;
             const needs = canonicalJob.needs;
             const needsIds = Array.isArray(needs) ? needs : [needs];
-            const requiredNeeds = [probeId, `_${base}-overflow-rescue`, hostedId, gcpId, vmId];
+            const gcpWatchId = gcpId.replace("-overflow-gcp-run", "-overflow-gcp-watch");
+            const vmWatchId = vmId.replace("-overflow-gcp-vm", "-overflow-gcp-vm-watch");
+            const requiredNeeds = [probeId, hostedId, gcpWatchId, vmWatchId];
             if (JSON.stringify(needsIds) !== JSON.stringify(requiredNeeds)) {
               fail(
                 `the canonical ${canonicalId} needs ${JSON.stringify(needs ?? null)}`,
@@ -201,15 +202,18 @@ export default {
               );
             }
             const canonicalIf = text(canonicalJob.if) ?? "";
-            if (
-              !canonicalIf.includes("always()") ||
-              !canonicalIf.includes("!cancelled()") ||
-              !canonicalIf.includes("== 'false'") ||
-              canonicalIf.includes("matrix.")
-            ) {
+            if (canonicalIf !== NEVER_SKIPPED || canonicalIf.includes("matrix.")) {
               fail(
                 `the canonical's job-level if is ${JSON.stringify(text(canonicalJob.if))}`,
-                "Skip the required check only when a probe literally said false; otherwise run the verdict with always() && !cancelled(). Do not use matrix in a job-level if.",
+                "Keep the required check running with if: ${{ !cancelled() }}. Do not skip it.",
+              );
+            }
+            const canonicalRunsOn = canonicalJob["runs-on"];
+            const canonicalLabels = Array.isArray(canonicalRunsOn) ? canonicalRunsOn : [canonicalRunsOn];
+            if (JSON.stringify(canonicalLabels) !== JSON.stringify(PRIMARY_LABELS)) {
+              fail(
+                `the canonical runs on ${JSON.stringify(canonicalRunsOn)}`,
+                "Run the required check on [self-hosted, Linux] so a healthy fleet path boots no hosted job.",
               );
             }
             const hosted = jobs[hostedId];
@@ -221,6 +225,12 @@ export default {
             }
             const gcp = jobs[gcpId];
             const vm = jobs[vmId];
+            if (gcp && !(text(gcp.if) ?? "").includes("outputs.executed != 'true'")) {
+              fail(
+                `${gcpId} can rerun a real hosted failure`,
+                `Gate ${gcpId} on the hosted job's executed output.`,
+              );
+            }
             const gcpLabels = Array.isArray(gcp?.["runs-on"]) ? gcp?.["runs-on"] : [];
             const vmLabels = Array.isArray(vm?.["runs-on"]) ? vm?.["runs-on"] : [];
             if (!gcp || !gcpLabels.includes("gcp-x64-run")) {

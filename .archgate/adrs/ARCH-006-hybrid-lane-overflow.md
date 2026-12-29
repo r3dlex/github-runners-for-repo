@@ -39,14 +39,13 @@ three lanes per leg:
 1. **PRIMARY** `_<name>-self-hosted` on `[self-hosted, Linux]`, the whole
    Linux fleet, with `continue-on-error: true`. Nothing may trust its job
    result (no `outputs:`); the probe reads *step* conclusions instead.
-2. **PROBE** `_<name>-overflow-probe` on `ubuntu-24.04` — a label no
-   self-hosted runner in this org carries, so it can never bounce back
-   onto the fleet — runs `tools/ci_queue_probe.py` (stdlib-only), never
-   carries `continue-on-error`, and always exits 0.
-3. **CANONICAL** `<name>` — unchanged job id and display name, so the
-   branch-protection required contexts do not move — `needs` *only* the
-   probe, runs `if: ${{ !cancelled() }}` on `ubuntu-24.04`, and gates
-   every work step on `needs._<name>-overflow-probe.outputs.overflow_<key> != 'false'`.
+2. **PROBE** `_<name>-overflow-probe` on `[self-hosted, Linux]` runs
+   `tools/ci_queue_probe.py` (stdlib-only), never carries
+   `continue-on-error`, and always exits 0. There is no hosted rescue.
+3. **CANONICAL** required check — unchanged display name — runs
+   `if: ${{ !cancelled() }}` on `[self-hosted, Linux]` and reports
+   `tools/ci_overflow_verdict.py`. Overflow work is a separate lane and
+   is skipped when the probe said `false`.
 
 Per leg the probe writes `overflow_<key>=false` **only** when the primary's
 last step concluded `success`; it writes `true` when the leg was still

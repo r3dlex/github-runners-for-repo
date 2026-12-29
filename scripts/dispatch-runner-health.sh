@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
 # dispatch-runner-health.sh — keep the fleet heartbeat on a ~15 min cadence.
 #
-# GitHub's `schedule` event is best-effort. On this repository the
-# runner-health cron `7,22,37,52 * * * *` created only a handful of runs
-# per day (issue #81 offset the minute; it did not restore the cadence).
-# workflow_dispatch starts immediately, and the heartbeat jobs themselves
-# stay self-hosted, so this dispatcher spends no GitHub-hosted minutes.
-#
-# Install as a host timer; never stop actions.runner.* services.
+# GitHub's `schedule` event is best-effort. workflow_dispatch starts
+# immediately, and the heartbeat jobs themselves stay self-hosted.
 #
 # Required env:
 #   GH_TOKEN or GITHUB_TOKEN  token with actions:write on the repo
@@ -29,6 +24,11 @@ if [ -z "$token" ]; then
   exit 2
 fi
 
+if ! [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+  echo "RUNNER_HEALTH_REF is not a safe ref" >&2
+  exit 2
+fi
+
 auth_header="Authorization: Bearer ${token}"
 accept_header="Accept: application/vnd.github+json"
 version_header="X-GitHub-Api-Version: 2022-11-28"
@@ -41,6 +41,7 @@ runs_json="$(
     "${api}/repos/${repo}/actions/workflows/runner-health.yml/runs?per_page=1"
 )"
 
+set +e
 python3 - "$runs_json" "$max_age" <<'PY'
 import json
 import sys
@@ -56,10 +57,10 @@ if not created:
     raise SystemExit(0)
 stamp = datetime.fromisoformat(created.replace("Z", "+00:00"))
 age = (datetime.now(timezone.utc) - stamp).total_seconds()
-# Exit 10 means "recent enough; do not dispatch".
 raise SystemExit(10 if age < max_age else 0)
 PY
 status=$?
+set -e
 if [ "$status" -eq 10 ]; then
   echo "runner-health ran recently; skip dispatch"
   exit 0
@@ -69,10 +70,12 @@ if [ "$status" -ne 0 ]; then
   exit "$status"
 fi
 
-curl -fsSL -X POST \
+payload="$(python3 -c 'import json,os; print(json.dumps({"ref": os.environ["RUNNER_HEALTH_REF"]}))')"
+RUNNER_HEALTH_REF="$ref" payload="$payload" curl -fsSL -X POST \
   -H "$auth_header" \
   -H "$accept_header" \
   -H "$version_header" \
+  -H "Content-Type: application/json" \
   "${api}/repos/${repo}/actions/workflows/runner-health.yml/dispatches" \
-  -d "{\"ref\":\"${ref}\"}"
+  -d "$payload"
 echo "dispatched runner-health on ${repo}@${ref}"

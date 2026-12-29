@@ -1,12 +1,4 @@
-"""The hybrid-lane contracts must not be broken by accident.
-
-ARCH-009: the overflow probe runs on the self-hosted fleet so a healthy
-fleet decides overflow without GitHub-hosted minutes. A hosted rescue
-starts in parallel and decides only when the fleet probe cannot start.
-The required check is skipped only when a probe literally said `false`.
-Overflow work prefers GitHub-hosted, then Cloud Run (`gcp-x64-run`), then
-the e2-micro (`gcp-x64-vm`).
-"""
+"""The hybrid-lane contracts must not be broken by accident."""
 
 from __future__ import annotations
 
@@ -44,16 +36,12 @@ def _workflow_text(filename: str) -> str:
 
 def _job_blocks(text: str) -> dict[str, str]:
     lines = text.splitlines()
-    try:
-        jobs_start = lines.index("jobs:") + 1
-    except ValueError:
-        return {}
+    jobs_start = lines.index("jobs:") + 1
     blocks: dict[str, str] = {}
     current: str | None = None
     start = 0
     for index in range(jobs_start, len(lines)):
-        line = lines[index]
-        match = _JOB_KEY.match(line)
+        match = _JOB_KEY.match(lines[index])
         if match is None:
             continue
         if current is not None:
@@ -67,147 +55,101 @@ def _job_blocks(text: str) -> dict[str, str]:
 
 def _job_name(block: str) -> str:
     match = _JOB_NAME.search(block)
-    assert match is not None, "job block has no `name:`"
+    assert match is not None
     return match.group(1).strip('"')
 
 
 def _single_runs_on(block: str) -> str:
     matches = _RUNS_ON.findall(block)
-    assert len(matches) == 1, f"expected exactly one runs-on, got {matches}"
+    assert len(matches) == 1, matches
     return matches[0]
 
 
-def _overflow_job_ids(filename: str) -> list[str]:
-    base = Path(filename).stem
-    if filename == "test.yml":
-        ids = [f"_{base}-self-hosted", f"_{base}-overflow-probe", f"_{base}-overflow-rescue"]
-        for key in ("311", "312", "313"):
-            ids.extend(
-                [
-                    f"_{base}-hosted-{key}",
-                    f"_{base}-overflow-gcp-run-{key}",
-                    f"_{base}-overflow-gcp-vm-{key}",
-                    f"test-{key}",
-                ]
-            )
-        return ids
-    return [
-        f"_{base}-self-hosted",
-        f"_{base}-overflow-probe",
-        f"_{base}-overflow-rescue",
-        f"_{base}-hosted",
-        f"_{base}-overflow-gcp-run",
-        f"_{base}-overflow-gcp-vm",
-        base,
-    ]
-
-
-def test_every_ci_workflow_has_the_overflow_lanes() -> None:
+def test_healthy_path_has_no_hosted_jobs() -> None:
     for filename in [*NON_MATRIX_CI, "test.yml"]:
-        blocks = _job_blocks(_workflow_text(filename))
-        for job_id in _overflow_job_ids(filename):
-            assert job_id in blocks, f"{filename}: missing {job_id}"
+        text = _workflow_text(filename)
+        assert "overflow-rescue" not in text, filename
+        assert "ubuntu-24.04" in text, filename
+        blocks = _job_blocks(text)
+        for job_id, block in blocks.items():
+            runs_on = _single_runs_on(block)
+            if runs_on == "ubuntu-24.04":
+                conditions = _JOB_IF.findall(block)
+                assert conditions, f"{filename} {job_id} is hosted with no if"
+                assert "!= 'false'" in conditions[0], f"{filename} {job_id}"
 
 
-def test_primary_is_self_hosted_linux_and_never_fails_the_run() -> None:
-    for filename, (display_name, _canonical) in NON_MATRIX_CI.items():
-        block = _job_blocks(_workflow_text(filename))[f"_{Path(filename).stem}-self-hosted"]
-        assert _single_runs_on(block) == "[self-hosted, Linux]", filename
-        assert _JOB_CONTINUE_ON_ERROR.findall(block) == ["true"], filename
-        assert _job_name(block) == display_name, filename
-        assert _JOB_OUTPUTS.search(block) is None, f"{filename}: primary publishes outputs"
-        assert _STEP_ID_MARK.search(block) is None, (
-            f"{filename}: primary still marks its own result"
-        )
-
-    test_primary = _job_blocks(_workflow_text("test.yml"))["_test-self-hosted"]
-    assert _single_runs_on(test_primary) == "[self-hosted, Linux]", "test.yml"
-    assert _JOB_CONTINUE_ON_ERROR.findall(test_primary) == ["true"], "test.yml"
-
-
-def test_probe_is_self_hosted_and_rescue_is_hosted() -> None:
-    for filename in [*NON_MATRIX_CI, "test.yml"]:
-        base = Path(filename).stem
-        blocks = _job_blocks(_workflow_text(filename))
-        probe = blocks[f"_{base}-overflow-probe"]
-        rescue = blocks[f"_{base}-overflow-rescue"]
-        assert _single_runs_on(probe) == "[self-hosted, Linux]", filename
-        assert _single_runs_on(rescue) == "ubuntu-24.04", filename
-        assert "tools/ci_queue_probe.py" in probe, filename
-        assert "tools/ci_overflow_rescue.py" in rescue, filename
-        assert "python3" in probe and "setup-python" in probe, filename
-        assert _JOB_CONTINUE_ON_ERROR.search(probe) is None, filename
-        assert _JOB_CONTINUE_ON_ERROR.search(rescue) is None, filename
-
-
-def test_required_check_skips_only_when_a_probe_said_false() -> None:
+def test_required_checks_always_run_on_the_fleet() -> None:
     for filename, (_display, canonical_name) in NON_MATRIX_CI.items():
-        base = Path(filename).stem
-        canonical = _job_blocks(_workflow_text(filename))[base]
-        assert _job_name(canonical) == canonical_name, filename
-        condition = _JOB_IF.findall(canonical)
-        assert condition, filename
-        assert "always()" in condition[0] and "!cancelled()" in condition[0], filename
-        assert "== 'false'" in condition[0], filename
+        canonical = _job_blocks(_workflow_text(filename))[Path(filename).stem]
+        assert _job_name(canonical) == canonical_name
+        assert _JOB_IF.findall(canonical) == ["${{ !cancelled() }}"]
+        assert _single_runs_on(canonical) == "[self-hosted, Linux]"
+        assert "tools/ci_overflow_verdict.py" in canonical
         needs = _NEEDS.findall(canonical)[0]
-        for dep in (
-            f"_{base}-overflow-probe",
-            f"_{base}-overflow-rescue",
-            f"_{base}-hosted",
-            f"_{base}-overflow-gcp-run",
-            f"_{base}-overflow-gcp-vm",
-        ):
-            assert dep in needs, f"{filename}: canonical needs {dep}"
-        assert "tools/ci_overflow_verdict.py" in canonical, filename
+        assert "overflow-rescue" not in needs
+        assert "ubuntu-24.04" not in _single_runs_on(canonical)
 
     blocks = _job_blocks(_workflow_text("test.yml"))
     for key, version in zip(("311", "312", "313"), TEST_LEGS, strict=True):
         canonical = blocks[f"test-{key}"]
         assert _job_name(canonical) == f"test ({version})"
-        condition = _JOB_IF.findall(canonical)[0]
-        assert "always()" in condition and "== 'false'" in condition
-        assert "matrix." not in condition
+        assert _JOB_IF.findall(canonical) == ["${{ !cancelled() }}"]
+        assert _single_runs_on(canonical) == "[self-hosted, Linux]"
 
 
-def test_overflow_order_is_hosted_then_cloud_run_then_vm() -> None:
+def test_gcp_lanes_do_not_rerun_a_real_hosted_failure() -> None:
     for filename in [*NON_MATRIX_CI, "test.yml"]:
-        base = Path(filename).stem
-        blocks = _job_blocks(_workflow_text(filename))
-        hosted_ids = (
-            [f"_{base}-hosted-{key}" for key in ("311", "312", "313")]
-            if filename == "test.yml"
-            else [f"_{base}-hosted"]
-        )
-        gcp_ids = (
-            [f"_{base}-overflow-gcp-run-{key}" for key in ("311", "312", "313")]
-            if filename == "test.yml"
-            else [f"_{base}-overflow-gcp-run"]
-        )
-        vm_ids = (
-            [f"_{base}-overflow-gcp-vm-{key}" for key in ("311", "312", "313")]
-            if filename == "test.yml"
-            else [f"_{base}-overflow-gcp-vm"]
-        )
-        for job_id in hosted_ids:
-            assert _single_runs_on(blocks[job_id]) == "ubuntu-24.04", filename
-            assert "ubuntu-latest" not in _single_runs_on(blocks[job_id]), filename
-        for job_id in gcp_ids:
-            assert "gcp-x64-run" in _single_runs_on(blocks[job_id]), filename
-        for job_id in vm_ids:
-            assert "gcp-x64-vm" in _single_runs_on(blocks[job_id]), filename
+        text = _workflow_text(filename)
+        blocks = _job_blocks(text)
+        gcp_jobs = [
+            job_id for job_id in blocks if "overflow-gcp-run" in job_id and "watch" not in job_id
+        ]
+        assert gcp_jobs, filename
+        for job_id in gcp_jobs:
+            condition = _JOB_IF.findall(blocks[job_id])[0]
+            assert "outputs.executed != 'true'" in condition, f"{filename} {job_id}"
+
+
+def test_gcp_watchdogs_bound_a_queued_overflow_job() -> None:
+    for filename in [*NON_MATRIX_CI, "test.yml"]:
+        text = _workflow_text(filename)
+        assert "tools/ci_overflow_watch.py" in text, filename
+        blocks = _job_blocks(text)
+        watches = [job_id for job_id in blocks if job_id.endswith("watch") or "-watch-" in job_id]
+        assert watches, filename
+        for job_id in watches:
+            assert _single_runs_on(blocks[job_id]) == "[self-hosted, Linux]"
+            assert "--grace 600" in blocks[job_id]
+
+
+def test_primary_is_self_hosted_linux_and_never_fails_the_run() -> None:
+    for filename, (display_name, _canonical) in NON_MATRIX_CI.items():
+        block = _job_blocks(_workflow_text(filename))[f"_{Path(filename).stem}-self-hosted"]
+        assert _single_runs_on(block) == "[self-hosted, Linux]"
+        assert _JOB_CONTINUE_ON_ERROR.findall(block) == ["true"]
+        assert _job_name(block) == display_name
+        assert _JOB_OUTPUTS.search(block) is None
+        assert _STEP_ID_MARK.search(block) is None
+
+
+def test_probe_is_self_hosted_only() -> None:
+    for filename in [*NON_MATRIX_CI, "test.yml"]:
+        probe = _job_blocks(_workflow_text(filename))[f"_{Path(filename).stem}-overflow-probe"]
+        assert _single_runs_on(probe) == "[self-hosted, Linux]"
+        assert "tools/ci_queue_probe.py" in probe
 
 
 def test_canonical_display_names_keep_the_required_contexts() -> None:
     for filename, (_display, canonical_name) in NON_MATRIX_CI.items():
         block = _job_blocks(_workflow_text(filename))[Path(filename).stem]
-        assert _job_name(block) == canonical_name, filename
+        assert _job_name(block) == canonical_name
     blocks = _job_blocks(_workflow_text("test.yml"))
     for key, version in zip(("311", "312", "313"), TEST_LEGS, strict=True):
         assert _job_name(blocks[f"test-{key}"]) == f"test ({version})"
 
 
 def test_job_level_if_never_uses_matrix_context() -> None:
-    """GitHub rejects `matrix` in a job-level if: Unrecognized named-value."""
     for filename in [*NON_MATRIX_CI, "test.yml"]:
         for job_id, block in _job_blocks(_workflow_text(filename)).items():
             for condition in _JOB_IF.findall(block):
@@ -218,12 +160,7 @@ def test_health_heartbeat_stays_self_hosted_only() -> None:
     text = _workflow_text("runner-health.yml")
     assert "overflow-probe" not in text
     assert "check_runner_tooling.py" in text
-    blocks = _job_blocks(text)
-    assert blocks, "runner-health.yml has no jobs"
-    for job_id, block in blocks.items():
+    for job_id, block in _job_blocks(text).items():
         runs_on = _single_runs_on(block)
-        assert runs_on.startswith("[self-hosted,"), (
-            f"runner-health.yml job {job_id} must stay self-hosted, got {runs_on!r}"
-        )
+        assert runs_on.startswith("[self-hosted,")
         assert "ubuntu-24.04" not in runs_on
-        assert "ubuntu-latest" not in runs_on

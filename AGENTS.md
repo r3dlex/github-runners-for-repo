@@ -781,35 +781,24 @@ full leg set per matrix entry):
   (`timeout-minutes: 40`, `permissions: contents: read + actions: read`, never
   `continue-on-error`) that starts IN PARALLEL with the primary and runs
   `tools/ci_queue_probe.py` (stdlib-only) to watch every primary leg through
-  the run's own jobs API. A hosted `_X-overflow-rescue` on `ubuntu-24.04`
-  stands in only when that fleet probe cannot start (ARCH-009). Per leg: queued past the 60s grace → hosted takes
-  over; the primary's LAST work step concluded success → the fleet served the
-  leg (`overflow_<key>=false`); that step failed/skipped/missing on a completed
-  leg, the leg still unseen or the API still unreachable when the grace ran
-  out, or a started leg past the 30m watcher budget → `overflow_<key>=true`.
-  It always exits 0.
+  the run's own jobs API. There is no hosted rescue: if the fleet probe
+  cannot start, the required check fails closed rather than booting a
+  hosted job on the healthy path. Per leg: queued past the 60s grace →
+  overflow; the primary's LAST work step concluded success →
+  `overflow_<key>=false`; otherwise `overflow_<key>=true`. It always exits 0.
   Its step (`id: queue`) writes the decisions into `$GITHUB_OUTPUT` and
-  the probe JOB must publish each one as a job output
-  (`outputs: overflow_<key>: ${{ steps.queue.outputs.overflow_<key> }}`) —
-  without that mapping `needs.*.outputs.overflow_*` resolves empty and
-  every canonical reruns hosted (live-caught on PR #49; the structural
-  test pins it).
-- The CANONICAL `X` — unchanged job id and display name (the branch-protection
-  required context) — `needs` ONLY the probe, runs `if: ${{ !cancelled() }}`
-  on `ubuntu-24.04` (in test.yml: one leg per matrix entry, addressed through
-  `outputs[format('overflow_{0}', matrix.key)]`), and gates EVERY work step on
-  `needs._X-overflow-probe.outputs.overflow_X != 'false'`.
+  the probe JOB must publish each one as a job output.
+- Overflow work runs only when the probe did not say `false`: GitHub-hosted
+  first, then Cloud Run (`gcp-x64-run`), then the e2-micro (`gcp-x64-vm`).
+  A real hosted failure (`executed=true`) is not rerun on GCP. Self-hosted
+  watchdogs fail closed if a GCP job has not started within 600s.
+- The CANONICAL required check keeps its display name, runs
+  `if: ${{ !cancelled() }}` on `[self-hosted, Linux]`, and reports the
+  verdict from `tools/ci_overflow_verdict.py`. It is never skipped. A
+  healthy fleet path boots zero GitHub-hosted jobs.
 
-The condition polarity is fail-closed on purpose: work steps run UNLESS the
-probe literally said `false`, so a failed, skipped or silent probe can only
-ever cost a hosted rerun — never a vacuous green check over work that did not
-run. Only a probe-observed `success` on the primary's watched step lets the
-canonical skip, and then the fleet's result is what the check reports. A
-skipped required check counts as successful, which is exactly why the probe
-must never fail and the canonical must never be skipped. Keep the three
-invariants when touching this: the inverted `!= 'false'` conditions,
-`!cancelled()` (not `success()`) on the canonical, and the probe always
-exiting 0.
+Keep these invariants: the required check always runs, the probe always
+exits 0, and overflow work is skipped when the probe said `false`.
 
 Routing invariants: `ubuntu-24.04` is hosted-only on purpose — no self-hosted
 runner carries that label (verified against the live org), so the probe and

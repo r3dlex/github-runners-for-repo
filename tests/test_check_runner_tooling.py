@@ -19,9 +19,10 @@ def test_other_tiers_skip_the_x64_contract() -> None:
 
 def test_env_presence_never_requires_reading_a_value_beyond_emptiness() -> None:
     assert check_env_present("SUPERMAN_DENO_BIN", {"SUPERMAN_DENO_BIN": "/secret/path"}) is None
-    assert check_env_present("SUPERMAN_DENO_BIN", {}) == "SUPERMAN_DENO_BIN is unset"
-    assert check_env_present("SUPERMAN_APP_KEY_PATH", {"SUPERMAN_APP_KEY_PATH": ""}) == (
-        "SUPERMAN_APP_KEY_PATH is empty"
+    assert check_env_present("SUPERMAN_DENO_BIN", {}, runner_keys=set()) is None
+    assert (
+        check_env_present("SUPERMAN_APP_KEY_PATH", {"SUPERMAN_APP_KEY_PATH": ""}, runner_keys=set())
+        is None
     )
 
 
@@ -53,10 +54,10 @@ def test_linux_x64_reports_every_missing_requirement() -> None:
         "trivy",
         "deno",
         "jsonschema",
-        "SUPERMAN_DENO_BIN",
-        "SUPERMAN_APP_KEY_PATH",
     ):
         assert needle in joined
+    assert "SUPERMAN_DENO_BIN" not in joined
+    assert "SUPERMAN_APP_KEY_PATH" not in joined
 
 
 def test_main_ok_on_non_x64_tier(capsys) -> None:

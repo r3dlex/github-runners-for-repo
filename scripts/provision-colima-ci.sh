@@ -57,11 +57,10 @@
 #   RUNNER_START_INDEX     first suffix; number CONTINUES the org's     (required)
 #                          existing runners so names stay unique
 #   RUNNER_LABELS          custom labels at registration                (ubuntu-latest)
-#                          NOTE: x64-5..8 may receive r3dlex-org after an
-#                          idle-capacity review so the org pool is not
-#                          starved while those nodes sit unused. Apply the
-#                          label with scripts/enable-x64-overflow-labels.sh
-#                          (dry-run by default; does not restart runners).
+#                          NOTE: provision still leaves r3dlex-org OFF.
+#                          Idle x64-5..8 can receive that label later with
+#                          scripts/enable-x64-overflow-labels.sh (dry-run
+#                          by default, busy runners skipped, no restart).
 #   RUNNER_TOKEN           org registration token (required when any
 #                          target container lacks a registered volume)
 #   CONTAINER_MEMORY / _SWAP per-container caps                        (6g / 8g)

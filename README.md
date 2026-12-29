@@ -494,9 +494,10 @@ for test/build/lint work, 40 minutes for the `*-overflow-probe` watchers, and
 Every Linux CI workflow uses the hybrid contract (ARCH-006, ARCH-009): the
 self-hosted fleet is the preferred primary pool (`[self-hosted, Linux]`), a
 parallel self-hosted probe watches queue pickup and primary step completion
-via `tools/ci_queue_probe.py`, and a hosted rescue decides overflow only when
-that probe cannot start. Overflow work prefers GitHub-hosted, then Cloud Run
-(`gcp-x64-run`), then the e2-micro (`gcp-x64-vm`). The fleet heartbeat
+via `tools/ci_queue_probe.py`. The required check always runs on the fleet.
+Overflow work prefers GitHub-hosted, then Cloud Run
+(`gcp-x64-run`), then the e2-micro (`gcp-x64-vm`). A healthy run boots no
+GitHub-hosted job. The fleet heartbeat
 (`runner-health.yml`) stays strictly self-hosted so it observes the real runner
 tiers rather than standing in for them.
 
@@ -558,9 +559,10 @@ when the runner should only see a single repository.
 > your labels can start landing on these new runners — a silent behavior
 > change for repos that did not ask for them. The default label set
 > (`self-hosted,linux,x64`) matches `RunnerConfig.runner_labels` in
-> `config.py` and intentionally omits `r3dlex-org` (per the 2026-12-22
-> routing decision, `r3dlex-org` is reserved as an explicit opt-in label
-> for approved merge-ready pools). Add a custom opt-in label via
+> `config.py` and intentionally omits `r3dlex-org` by default. Idle
+> x64-5..8 may receive `r3dlex-org` later with
+> `scripts/enable-x64-overflow-labels.sh` (dry-run by default, busy
+> runners skipped). Add a custom opt-in label via
 > `RUNNER_LABELS` / `gh-runners labels` or isolate runners in a custom
 > `RUNNER_GROUP` when you need dedicated routing.
 

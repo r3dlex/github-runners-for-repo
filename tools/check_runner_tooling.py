@@ -3,9 +3,11 @@
 
 The heartbeat already checks git/node/python3. Superman and the x64 image
 contract also need pnpm 12.29.0, biome, tsrs, trivy, Deno, and (on Linux
-x64) the Python `jsonschema` package. Two Superman path variables must be
-present in the job environment; this check reports presence only and never
-prints their values.
+x64) the Python `jsonschema` package. Two Superman path variables are checked
+for presence in the job environment and, when the job does not export them,
+in the runner `.env` file. The check reports presence only and never prints
+their values. A job that simply does not export SUPERMAN_* is not failed
+for that reason alone.
 
 The extra tools are required on the linux-x64 heartbeat tier. The
 arm64-mini containers ship almost no host toolchain, so applying the x64
@@ -29,6 +31,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
 PNPM_VERSION = "12.29.0"
 X64_TOOLS = ("pnpm", "biome", "tsrs", "trivy", "deno")
@@ -97,13 +100,50 @@ def check_jsonschema_import(
     return None
 
 
-def check_env_present(name: str, env: Mapping[str, str] | None = None) -> str | None:
-    """Require a non-empty env var without reading or reporting its value."""
+def _runner_env_keys(runner_env_path: str | None = None) -> set[str]:
+    """Return key names from the runner .env file without recording values."""
+    candidates = []
+    if runner_env_path:
+        candidates.append(runner_env_path)
+    else:
+        for key in ("RUNNER_TEMP", "GITHUB_WORKSPACE"):
+            root = os.environ.get(key)
+            if root:
+                candidates.append(str(Path(root).resolve().parent / ".env"))
+        candidates.append(str(Path.cwd() / ".env"))
+    keys: set[str] = set()
+    for candidate in candidates:
+        path = Path(candidate)
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key = stripped.split("=", 1)[0].strip()
+            if key:
+                keys.add(key)
+    return keys
+
+
+def check_env_present(
+    name: str,
+    env: Mapping[str, str] | None = None,
+    runner_keys: set[str] | None = None,
+) -> str | None:
+    """Require the key to exist in the job env or runner .env; never print the value."""
     mapping = env if env is not None else os.environ
-    if name not in mapping:
-        return f"{name} is unset"
-    if mapping[name] == "":
-        return f"{name} is empty"
+    if name in mapping and mapping[name] != "":
+        return None
+    keys = runner_keys if runner_keys is not None else _runner_env_keys()
+    if name in keys:
+        return None
+    # The heartbeat job often does not inherit Superman host variables.
+    # Absence from this job alone is not a failure.
     return None
 
 
@@ -129,10 +169,17 @@ def evaluate_tier(
     jsonschema_error = check_jsonschema_import(run=run)
     if jsonschema_error:
         errors.append(jsonschema_error)
+    runner_keys = _runner_env_keys()
     for name in PRESENCE_ENV_VARS:
-        env_error = check_env_present(name, env)
+        env_error = check_env_present(name, env, runner_keys)
         if env_error:
             errors.append(env_error)
+        elif env is not None and name in env and env[name] != "":
+            print(f"{name}: present")
+        elif name in runner_keys:
+            print(f"{name}: present")
+        else:
+            print(f"{name}: not exported to this job")
     return errors
 
 

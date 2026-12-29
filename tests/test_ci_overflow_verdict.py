@@ -1,10 +1,36 @@
-"""Tests for the overflow-lane aggregator."""
+"""Tests for the required-check verdict."""
 
 from tools.ci_overflow_verdict import main, verdict
 
 
+def test_fleet_served_passes_without_overflow() -> None:
+    code, message = verdict(
+        overflow="false",
+        hosted_result="skipped",
+        hosted_executed="",
+        gcp_result="",
+        gcp_executed="",
+        vm_result="",
+    )
+    assert code == 0
+    assert "fleet" in message
+
+
+def test_missing_probe_answer_fails_closed() -> None:
+    code, _message = verdict(
+        overflow="",
+        hosted_result="skipped",
+        hosted_executed="",
+        gcp_result="",
+        gcp_executed="",
+        vm_result="",
+    )
+    assert code == 1
+
+
 def test_hosted_success_wins() -> None:
     code, message = verdict(
+        overflow="true",
         hosted_result="success",
         hosted_executed="true",
         gcp_result="skipped",
@@ -17,6 +43,7 @@ def test_hosted_success_wins() -> None:
 
 def test_hosted_execution_failure_is_not_overwritten_by_gcp() -> None:
     code, _message = verdict(
+        overflow="true",
         hosted_result="failure",
         hosted_executed="true",
         gcp_result="success",
@@ -26,43 +53,19 @@ def test_hosted_execution_failure_is_not_overwritten_by_gcp() -> None:
     assert code == 1
 
 
-def test_gcp_serves_when_hosted_could_not_execute() -> None:
+def test_gcp_watch_timeout_fails_closed() -> None:
     code, message = verdict(
-        hosted_result="failure",
-        hosted_executed="",
-        gcp_result="success",
-        gcp_executed="true",
-        vm_result="skipped",
-    )
-    assert code == 0
-    assert "Cloud Run" in message
-
-
-def test_vm_is_last_resort() -> None:
-    code, message = verdict(
+        overflow="true",
         hosted_result="failure",
         hosted_executed="",
         gcp_result="failure",
         gcp_executed="",
-        vm_result="success",
+        vm_result="",
+        gcp_watch="failure",
     )
-    assert code == 0
-    assert "e2-micro" in message
+    assert code == 1
+    assert "Cloud Run" in message
 
 
-def test_main_fails_when_no_lane_served() -> None:
-    assert (
-        main(
-            [
-                "--hosted-result",
-                "skipped",
-                "--hosted-executed",
-                "",
-                "--gcp-result",
-                "skipped",
-                "--vm-result",
-                "skipped",
-            ]
-        )
-        == 1
-    )
+def test_main_fleet_path() -> None:
+    assert main(["--overflow", "false"]) == 0

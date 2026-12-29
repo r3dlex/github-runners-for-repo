@@ -6,14 +6,15 @@ GitHub's scheduler picks at random among the runners that match a job's
 runs three lanes (see AGENTS.md, "Hybrid lanes"; ARCH-006; issue #47):
 
 - the PRIMARY on `[self-hosted, Linux]` — the whole Linux fleet, preferred;
-- a tiny hosted PROBE (this script) that starts in parallel with the
+- a tiny fleet PROBE (this script) that starts in parallel with the
   primary and watches each primary leg through the run's own jobs API;
-- the CANONICAL hosted leg on `ubuntu-24.04` — the required branch
-  protection check — which runs the real work when the probe says so.
+- overflow work on GitHub-hosted, then Cloud Run, then the e2-micro, only
+  when this probe did not say the fleet served the leg;
+- the CANONICAL required check on `[self-hosted, Linux]`, which always
+  runs and reports the verdict.
 
-`ubuntu-24.04` is deliberate: no self-hosted runner in this org carries the
-label, so the probe and the canonical can never bounce back onto the fleet,
-while the primary (`[self-hosted, Linux]`) can never leave it.
+A healthy fleet path boots no GitHub-hosted job. `ubuntu-24.04` remains
+hosted-only and is used only for overflow work.
 
 For each primary leg — matched by its exact display name, for example
 `Test (self-hosted) (3.11)` — the probe answers one question per leg: how

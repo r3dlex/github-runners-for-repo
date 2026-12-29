@@ -3,6 +3,8 @@
 #
 # Label mutation does not restart the runner process. Dry-run by default.
 # Never removes labels. Never touches runners outside the x64-5..8 set.
+# Busy runners are skipped so a label change cannot race a live job.
+# The token is read from the environment and never passed on argv.
 #
 #   GH_TOKEN=... ./scripts/enable-x64-overflow-labels.sh           # dry-run
 #   GH_TOKEN=... ./scripts/enable-x64-overflow-labels.sh --apply
@@ -13,21 +15,23 @@ if [ "${1:-}" = "--apply" ]; then
   apply=1
 fi
 
-org="${GITHUB_ORG:-r3dlex}"
-token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
-api="${GH_API:-https://api.github.com}"
-if [ -z "$token" ]; then
+if [ -z "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ]; then
   echo "GH_TOKEN or GITHUB_TOKEN is required" >&2
   exit 2
 fi
 
-python3 - "$org" "$token" "$api" "$apply" <<'PY'
+GITHUB_ORG="${GITHUB_ORG:-r3dlex}" \
+GH_API="${GH_API:-https://api.github.com}" \
+APPLY="$apply" \
+python3 - <<'PY'
 import json
-import sys
-import urllib.error
+import os
 import urllib.request
 
-org, token, api, apply = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+org = os.environ.get("GITHUB_ORG", "r3dlex")
+token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+api = os.environ.get("GH_API", "https://api.github.com")
+apply = os.environ.get("APPLY") == "1"
 wanted = {f"r3dlex-linux-x64-{n}" for n in range(5, 9)}
 headers = {
     "Accept": "application/vnd.github+json",
@@ -54,12 +58,15 @@ while True:
 matched = [runner for runner in runners if runner.get("name") in wanted]
 missing = sorted(wanted - {runner.get("name") for runner in matched})
 if missing:
-    print("missing runners:", ", ".join(missing), file=sys.stderr)
+    print("missing runners:", ", ".join(missing), file=__import__("sys").stderr)
 
 for runner in matched:
     labels = [label.get("name") for label in runner.get("labels") or []]
     name = runner["name"]
     runner_id = runner["id"]
+    if runner.get("busy"):
+        print(f"{name}: busy; skip")
+        continue
     if "r3dlex-org" in labels:
         print(f"{name}: already has r3dlex-org")
         continue

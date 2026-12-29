@@ -129,36 +129,10 @@ jobs:
             --leg "312=Test (self-hosted) (3.12)" \
             --leg "313=Test (self-hosted) (3.13)"
 
-  _test-overflow-rescue:
-    name: "test (overflow-rescue)"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      overflow_311: ${{ steps.queue.outputs.overflow_311 }}
-      overflow_312: ${{ steps.queue.outputs.overflow_312 }}
-      overflow_313: ${{ steps.queue.outputs.overflow_313 }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Queue probe
-        id: queue
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/ci_overflow_rescue.py \
-            --probe-job "test (overflow-probe)" \
-            --step "Test" \
-            --leg "311=Test (self-hosted) (3.11)" \
-            --leg "312=Test (self-hosted) (3.12)" \
-            --leg "313=Test (self-hosted) (3.13)"
-
   _test-hosted-311:
     name: "test (hosted overflow) (3.11)"
-    needs: [_test-overflow-probe, _test-overflow-rescue]
-    if: ${{ !cancelled() && !(needs._test-overflow-probe.outputs.overflow_311 == 'false' || (needs._test-overflow-probe.outputs.overflow_311 == '' && needs._test-overflow-rescue.outputs.overflow_311 == 'false')) }}
+    needs: [_test-overflow-probe]
+    if: ${{ !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -186,8 +160,8 @@ jobs:
 
   _test-hosted-312:
     name: "test (hosted overflow) (3.12)"
-    needs: [_test-overflow-probe, _test-overflow-rescue]
-    if: ${{ !cancelled() && !(needs._test-overflow-probe.outputs.overflow_312 == 'false' || (needs._test-overflow-probe.outputs.overflow_312 == '' && needs._test-overflow-rescue.outputs.overflow_312 == 'false')) }}
+    needs: [_test-overflow-probe]
+    if: ${{ !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -215,8 +189,8 @@ jobs:
 
   _test-hosted-313:
     name: "test (hosted overflow) (3.13)"
-    needs: [_test-overflow-probe, _test-overflow-rescue]
-    if: ${{ !cancelled() && !(needs._test-overflow-probe.outputs.overflow_313 == 'false' || (needs._test-overflow-probe.outputs.overflow_313 == '' && needs._test-overflow-rescue.outputs.overflow_313 == 'false')) }}
+    needs: [_test-overflow-probe]
+    if: ${{ !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -244,8 +218,8 @@ jobs:
 
   _test-overflow-gcp-run-311:
     name: "test (gcp-x64-run overflow) (3.11)"
-    needs: [_test-overflow-probe, _test-overflow-rescue, _test-hosted-311]
-    if: ${{ always() && !cancelled() && !(needs._test-overflow-probe.outputs.overflow_311 == 'false' || (needs._test-overflow-probe.outputs.overflow_311 == '' && needs._test-overflow-rescue.outputs.overflow_311 == 'false')) && needs._test-hosted-311.result == 'failure' }}
+    needs: [_test-overflow-probe, _test-hosted-311]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-hosted-311.result == 'failure' && needs._test-hosted-311.outputs.executed != 'true' }}
     runs-on: [self-hosted, Linux, X64, gcp-x64-run]
     timeout-minutes: 30
     outputs:
@@ -270,11 +244,45 @@ jobs:
         if: always()
         run: echo "executed=true" >> "$GITHUB_OUTPUT"
 
+
+  _test-overflow-gcp-watch-311:
+    name: "test (gcp-x64-run watch) (3.11)"
+    needs: [_test-overflow-probe, _test-hosted-311]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-hosted-311.result != 'success' }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-run overflow) (3.11)" --grace 600
 
   _test-overflow-gcp-run-312:
     name: "test (gcp-x64-run overflow) (3.12)"
-    needs: [_test-overflow-probe, _test-overflow-rescue, _test-hosted-312]
-    if: ${{ always() && !cancelled() && !(needs._test-overflow-probe.outputs.overflow_312 == 'false' || (needs._test-overflow-probe.outputs.overflow_312 == '' && needs._test-overflow-rescue.outputs.overflow_312 == 'false')) && needs._test-hosted-312.result == 'failure' }}
+    needs: [_test-overflow-probe, _test-hosted-312]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-hosted-312.result == 'failure' && needs._test-hosted-312.outputs.executed != 'true' }}
     runs-on: [self-hosted, Linux, X64, gcp-x64-run]
     timeout-minutes: 30
     outputs:
@@ -300,10 +308,44 @@ jobs:
         run: echo "executed=true" >> "$GITHUB_OUTPUT"
 
 
+  _test-overflow-gcp-watch-312:
+    name: "test (gcp-x64-run watch) (3.12)"
+    needs: [_test-overflow-probe, _test-hosted-312]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-hosted-312.result != 'success' }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-run overflow) (3.12)" --grace 600
+
   _test-overflow-gcp-run-313:
     name: "test (gcp-x64-run overflow) (3.13)"
-    needs: [_test-overflow-probe, _test-overflow-rescue, _test-hosted-313]
-    if: ${{ always() && !cancelled() && !(needs._test-overflow-probe.outputs.overflow_313 == 'false' || (needs._test-overflow-probe.outputs.overflow_313 == '' && needs._test-overflow-rescue.outputs.overflow_313 == 'false')) && needs._test-hosted-313.result == 'failure' }}
+    needs: [_test-overflow-probe, _test-hosted-313]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-hosted-313.result == 'failure' && needs._test-hosted-313.outputs.executed != 'true' }}
     runs-on: [self-hosted, Linux, X64, gcp-x64-run]
     timeout-minutes: 30
     outputs:
@@ -329,10 +371,44 @@ jobs:
         run: echo "executed=true" >> "$GITHUB_OUTPUT"
 
 
+  _test-overflow-gcp-watch-313:
+    name: "test (gcp-x64-run watch) (3.13)"
+    needs: [_test-overflow-probe, _test-hosted-313]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-hosted-313.result != 'success' }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-run overflow) (3.13)" --grace 600
+
   _test-overflow-gcp-vm-311:
     name: "test (gcp-x64-vm overflow) (3.11)"
-    needs: [_test-overflow-probe, _test-overflow-rescue, _test-overflow-gcp-run-311]
-    if: ${{ always() && !cancelled() && !(needs._test-overflow-probe.outputs.overflow_311 == 'false' || (needs._test-overflow-probe.outputs.overflow_311 == '' && needs._test-overflow-rescue.outputs.overflow_311 == 'false')) && needs._test-overflow-gcp-run-311.result == 'failure' }}
+    needs: [_test-overflow-probe, _test-overflow-gcp-run-311]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-overflow-gcp-run-311.result == 'failure' && needs._test-overflow-gcp-run-311.outputs.executed != 'true' }}
     runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
     timeout-minutes: 30
     outputs:
@@ -358,10 +434,44 @@ jobs:
         run: echo "executed=true" >> "$GITHUB_OUTPUT"
 
 
+  _test-overflow-gcp-vm-watch-311:
+    name: "test (gcp-x64-vm watch) (3.11)"
+    needs: [_test-overflow-probe, _test-overflow-gcp-watch-311, _test-hosted-311]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-hosted-311.result != 'success' && needs._test-overflow-gcp-watch-311.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-vm overflow) (3.11)" --grace 600
+
   _test-overflow-gcp-vm-312:
     name: "test (gcp-x64-vm overflow) (3.12)"
-    needs: [_test-overflow-probe, _test-overflow-rescue, _test-overflow-gcp-run-312]
-    if: ${{ always() && !cancelled() && !(needs._test-overflow-probe.outputs.overflow_312 == 'false' || (needs._test-overflow-probe.outputs.overflow_312 == '' && needs._test-overflow-rescue.outputs.overflow_312 == 'false')) && needs._test-overflow-gcp-run-312.result == 'failure' }}
+    needs: [_test-overflow-probe, _test-overflow-gcp-run-312]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-overflow-gcp-run-312.result == 'failure' && needs._test-overflow-gcp-run-312.outputs.executed != 'true' }}
     runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
     timeout-minutes: 30
     outputs:
@@ -387,10 +497,44 @@ jobs:
         run: echo "executed=true" >> "$GITHUB_OUTPUT"
 
 
+  _test-overflow-gcp-vm-watch-312:
+    name: "test (gcp-x64-vm watch) (3.12)"
+    needs: [_test-overflow-probe, _test-overflow-gcp-watch-312, _test-hosted-312]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-hosted-312.result != 'success' && needs._test-overflow-gcp-watch-312.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-vm overflow) (3.12)" --grace 600
+
   _test-overflow-gcp-vm-313:
     name: "test (gcp-x64-vm overflow) (3.13)"
-    needs: [_test-overflow-probe, _test-overflow-rescue, _test-overflow-gcp-run-313]
-    if: ${{ always() && !cancelled() && !(needs._test-overflow-probe.outputs.overflow_313 == 'false' || (needs._test-overflow-probe.outputs.overflow_313 == '' && needs._test-overflow-rescue.outputs.overflow_313 == 'false')) && needs._test-overflow-gcp-run-313.result == 'failure' }}
+    needs: [_test-overflow-probe, _test-overflow-gcp-run-313]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-overflow-gcp-run-313.result == 'failure' && needs._test-overflow-gcp-run-313.outputs.executed != 'true' }}
     runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
     timeout-minutes: 30
     outputs:
@@ -416,53 +560,136 @@ jobs:
         run: echo "executed=true" >> "$GITHUB_OUTPUT"
 
 
+  _test-overflow-gcp-vm-watch-313:
+    name: "test (gcp-x64-vm watch) (3.13)"
+    needs: [_test-overflow-probe, _test-overflow-gcp-watch-313, _test-hosted-313]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-hosted-313.result != 'success' && needs._test-overflow-gcp-watch-313.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-vm overflow) (3.13)" --grace 600
+
   test-311:
     name: "test (3.11)"
-    needs: [_test-overflow-probe, _test-overflow-rescue, _test-hosted-311, _test-overflow-gcp-run-311, _test-overflow-gcp-vm-311]
-    if: ${{ always() && !cancelled() && !(needs._test-overflow-probe.outputs.overflow_311 == 'false' || (needs._test-overflow-probe.outputs.overflow_311 == '' && needs._test-overflow-rescue.outputs.overflow_311 == 'false')) }}
-    runs-on: ${{ needs._test-hosted-311.result == 'success' && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","X64","gcp-x64-run"]') }}
-    timeout-minutes: 5
+    needs: [_test-overflow-probe, _test-hosted-311, _test-overflow-gcp-watch-311, _test-overflow-gcp-vm-watch-311]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Verdict
         run: |
           python3 tools/ci_overflow_verdict.py \
+            --overflow "${{ needs._test-overflow-probe.outputs.overflow_311 }}" \
             --hosted-result "${{ needs._test-hosted-311.result }}" \
             --hosted-executed "${{ needs._test-hosted-311.outputs.executed }}" \
-            --gcp-result "${{ needs._test-overflow-gcp-run-311.result }}" \
-            --gcp-executed "${{ needs._test-overflow-gcp-run-311.outputs.executed }}" \
-            --vm-result "${{ needs._test-overflow-gcp-vm-311.result }}"
-
+            --gcp-result "${{ needs._test-overflow-gcp-watch-311.outputs.result }}" \
+            --gcp-executed "${{ needs._test-overflow-gcp-watch-311.outputs.executed }}" \
+            --vm-result "${{ needs._test-overflow-gcp-vm-watch-311.outputs.result }}" \
+            --gcp-watch "${{ needs._test-overflow-gcp-watch-311.result }}" \
+            --vm-watch "${{ needs._test-overflow-gcp-vm-watch-311.result }}"
   test-312:
     name: "test (3.12)"
-    needs: [_test-overflow-probe, _test-overflow-rescue, _test-hosted-312, _test-overflow-gcp-run-312, _test-overflow-gcp-vm-312]
-    if: ${{ always() && !cancelled() && !(needs._test-overflow-probe.outputs.overflow_312 == 'false' || (needs._test-overflow-probe.outputs.overflow_312 == '' && needs._test-overflow-rescue.outputs.overflow_312 == 'false')) }}
-    runs-on: ${{ needs._test-hosted-312.result == 'success' && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","X64","gcp-x64-run"]') }}
-    timeout-minutes: 5
+    needs: [_test-overflow-probe, _test-hosted-312, _test-overflow-gcp-watch-312, _test-overflow-gcp-vm-watch-312]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Verdict
         run: |
           python3 tools/ci_overflow_verdict.py \
+            --overflow "${{ needs._test-overflow-probe.outputs.overflow_312 }}" \
             --hosted-result "${{ needs._test-hosted-312.result }}" \
             --hosted-executed "${{ needs._test-hosted-312.outputs.executed }}" \
-            --gcp-result "${{ needs._test-overflow-gcp-run-312.result }}" \
-            --gcp-executed "${{ needs._test-overflow-gcp-run-312.outputs.executed }}" \
-            --vm-result "${{ needs._test-overflow-gcp-vm-312.result }}"
-
+            --gcp-result "${{ needs._test-overflow-gcp-watch-312.outputs.result }}" \
+            --gcp-executed "${{ needs._test-overflow-gcp-watch-312.outputs.executed }}" \
+            --vm-result "${{ needs._test-overflow-gcp-vm-watch-312.outputs.result }}" \
+            --gcp-watch "${{ needs._test-overflow-gcp-watch-312.result }}" \
+            --vm-watch "${{ needs._test-overflow-gcp-vm-watch-312.result }}"
   test-313:
     name: "test (3.13)"
-    needs: [_test-overflow-probe, _test-overflow-rescue, _test-hosted-313, _test-overflow-gcp-run-313, _test-overflow-gcp-vm-313]
-    if: ${{ always() && !cancelled() && !(needs._test-overflow-probe.outputs.overflow_313 == 'false' || (needs._test-overflow-probe.outputs.overflow_313 == '' && needs._test-overflow-rescue.outputs.overflow_313 == 'false')) }}
-    runs-on: ${{ needs._test-hosted-313.result == 'success' && 'ubuntu-24.04' || fromJSON('["self-hosted","Linux","X64","gcp-x64-run"]') }}
-    timeout-minutes: 5
+    needs: [_test-overflow-probe, _test-hosted-313, _test-overflow-gcp-watch-313, _test-overflow-gcp-vm-watch-313]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Verdict
         run: |
           python3 tools/ci_overflow_verdict.py \
+            --overflow "${{ needs._test-overflow-probe.outputs.overflow_313 }}" \
             --hosted-result "${{ needs._test-hosted-313.result }}" \
             --hosted-executed "${{ needs._test-hosted-313.outputs.executed }}" \
-            --gcp-result "${{ needs._test-overflow-gcp-run-313.result }}" \
-            --gcp-executed "${{ needs._test-overflow-gcp-run-313.outputs.executed }}" \
-            --vm-result "${{ needs._test-overflow-gcp-vm-313.result }}"
+            --gcp-result "${{ needs._test-overflow-gcp-watch-313.outputs.result }}" \
+            --gcp-executed "${{ needs._test-overflow-gcp-watch-313.outputs.executed }}" \
+            --vm-result "${{ needs._test-overflow-gcp-vm-watch-313.outputs.result }}" \
+            --gcp-watch "${{ needs._test-overflow-gcp-watch-313.result }}" \
+            --vm-watch "${{ needs._test-overflow-gcp-vm-watch-313.result }}"

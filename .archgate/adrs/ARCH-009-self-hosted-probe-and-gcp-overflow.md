@@ -22,16 +22,16 @@ Runner order remains: self-hosted fleet, GitHub-hosted, Cloud Run
 
 ## Decision
 
-1. The overflow probe runs on `[self-hosted, Linux]`. A hosted rescue on
-   `ubuntu-24.04` starts in parallel and decides overflow only when the fleet
-   probe does not start within the 60 s grace.
-2. The required check is skipped only when a probe literally said `false`.
-   A skipped required check counts as successful, and that is safe only
-   because the probe observed the fleet's watched step succeed. Any other
-   answer runs the overflow work.
+1. The overflow probe runs on `[self-hosted, Linux]`. There is no hosted
+   rescue. If the fleet probe cannot start, the required check fails closed.
+2. The required check always runs (`if: ${{ !cancelled() }}`) on
+   `[self-hosted, Linux]` and fails when the fleet leg failed and no overflow
+   rerun passed. Overflow work is skipped when the probe said `false`.
 3. Overflow work prefers `ubuntu-24.04`, then `[self-hosted, Linux, X64, gcp-x64-run]`,
    then `[self-hosted, Linux, X64, gcp-x64-vm]`. GCP labels stay opt-in; they
-   are never added to the generic primary.
+   are never added to the generic primary. A GCP job that has not started
+   within 600s fails the required check. `r3dlex-org` on idle x64-5..8 is an
+   explicit host-side label change, not a default provision label.
 4. `runner-health.yml` stays self-hosted. A host timer may `workflow_dispatch`
    it every 15 minutes without hosted minutes. The GitHub cron remains
    best-effort.
@@ -41,9 +41,8 @@ Runner order remains: self-hosted fleet, GitHub-hosted, Cloud Run
 
 ## Consequences
 
-A healthy fleet no longer boots hosted overflow-work or skip-start required
-checks. The hosted rescue still starts, and stands down in seconds when the
-fleet probe starts. ci-images builds stay hosted by design.
+A healthy fleet path boots zero GitHub-hosted jobs. ci-images builds stay
+hosted by design.
 
 ## References
 
