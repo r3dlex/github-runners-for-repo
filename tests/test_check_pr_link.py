@@ -102,5 +102,5 @@ def test_pr_issue_link_workflow_uses_stdlib_without_pip_install() -> None:
     workflow = PR_ISSUE_LINK_WORKFLOW.read_text()
     assert "pip install" not in workflow
     assert "-m pip" not in workflow
-    assert workflow.count("run: python tools/check_pr_link.py") == 2
-    assert workflow.count("name: Determine referenced issue state") == 2
+    assert workflow.count("run: python tools/check_pr_link.py") == 4
+    assert workflow.count("name: Determine referenced issue state") == 4

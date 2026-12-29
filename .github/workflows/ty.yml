@@ -7,6 +7,7 @@ on:
     branches: [main]
 
 jobs:
+
   _ty-self-hosted:
     name: "ty (self-hosted)"
     runs-on: [self-hosted, Linux]
@@ -37,18 +38,18 @@ jobs:
         run: uv run ty check github_runners_for_repo
 
 
-  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. Watches the primary leg below: `ty check` is the primary's
   # LAST work step, so any earlier failure (install steps) shows up as the
   # watched step being skipped or never running, and only a `success` on it
-  # proves the fleet served the leg. `ubuntu-24.04` routes hosted-only: no
-  # self-hosted runner in this org carries that label. `timeout-minutes` covers
+  # proves the fleet served the leg. The probe runs on the fleet.
+  # `ubuntu-24.04` is reserved for hosted overflow work. `timeout-minutes` covers
   # the primary's own 30m lifetime plus the grace, retries, and polling
   # headroom, because a served leg is watched to completion.
   _ty-overflow-probe:
     name: "ty (overflow-probe)"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -57,33 +58,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Queue probe
         id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --step "ty check" --leg "ty=ty (self-hosted)"
+        run: python3 tools/ci_queue_probe.py --grace 900 --step "ty check" --leg "ty=ty (self-hosted)"
 
-  ty:
-    name: "ty"
-    needs: _ty-overflow-probe
-    # !cancelled(), not success(): the probe is this job's only needs, and
-    # if the probe itself dies (checkout failure, lost runner), this job must
-    # still run — with no probe output its `!= 'false'` conditions rerun
-    # the work hosted. A skipped required check counts as successful, so
-    # skipping the canonical on a dead probe would be exactly the vacuous
-    # green the probe exists to rule out.
-    if: ${{ !cancelled() }}
+  _ty-hosted:
+    name: "ty (hosted overflow)"
+    needs: [_ty-overflow-probe]
+    if: ${{ !cancelled() && needs._ty-overflow-probe.outputs.overflow_ty != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
     steps:
-      - name: Route
-        run: echo "overflow=${{ needs._ty-overflow-probe.outputs.overflow_ty }}"
-
-      - if: needs._ty-overflow-probe.outputs.overflow_ty != 'false'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install uv
-        if: needs._ty-overflow-probe.outputs.overflow_ty != 'false'
         uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
@@ -96,13 +104,190 @@ jobs:
       # 3.12 is also exactly the interpreter the hosted leg runs, so the two
       # legs stay true substitutes for each other.
       - name: Install Python 3.12
-        if: needs._ty-overflow-probe.outputs.overflow_ty != 'false'
         run: uv python install 3.12
 
       - name: Install dependencies
-        if: needs._ty-overflow-probe.outputs.overflow_ty != 'false'
         run: uv sync --frozen --python 3.12
 
       - name: ty check
-        if: needs._ty-overflow-probe.outputs.overflow_ty != 'false'
         run: uv run ty check github_runners_for_repo
+      - name: Hosted lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _ty-overflow-gcp-run:
+    name: "ty (gcp-x64-run overflow)"
+    needs: [_ty-overflow-probe, _ty-hosted]
+    if: ${{ always() && !cancelled() && needs._ty-overflow-probe.outputs.overflow_ty != 'false' && needs._ty-hosted.result == 'failure' && needs._ty-hosted.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-run]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      # The interpreter is pinned on purpose. Left unpinned, `uv` picks the
+      # NEWEST CPython on the runner, and pip-api 0.0.34 (via pip-audit
+      # 2.10.1) vendors a pyparsing 2.x that imports `sre_constants` —
+      # removed in Python 3.15 — so the audit dies with ModuleNotFoundError.
+      # 3.12 is also exactly the interpreter the hosted leg runs, so the two
+      # legs stay true substitutes for each other.
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: ty check
+        run: uv run ty check github_runners_for_repo
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _ty-overflow-gcp-watch:
+    name: "ty (gcp-x64-run watch)"
+    needs: [_ty-overflow-probe, _ty-hosted]
+    if: ${{ always() && !cancelled() && needs._ty-overflow-probe.outputs.overflow_ty != 'false' && needs._ty-hosted.result != 'success' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "ty (gcp-x64-run overflow)" --grace 600
+
+  _ty-overflow-gcp-vm:
+    name: "ty (gcp-x64-vm overflow)"
+    needs: [_ty-overflow-probe, _ty-overflow-gcp-run]
+    if: ${{ always() && !cancelled() && needs._ty-overflow-probe.outputs.overflow_ty != 'false' && needs._ty-overflow-gcp-run.result == 'failure' && needs._ty-overflow-gcp-run.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      # The interpreter is pinned on purpose. Left unpinned, `uv` picks the
+      # NEWEST CPython on the runner, and pip-api 0.0.34 (via pip-audit
+      # 2.10.1) vendors a pyparsing 2.x that imports `sre_constants` —
+      # removed in Python 3.15 — so the audit dies with ModuleNotFoundError.
+      # 3.12 is also exactly the interpreter the hosted leg runs, so the two
+      # legs stay true substitutes for each other.
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: ty check
+        run: uv run ty check github_runners_for_repo
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _ty-overflow-gcp-vm-watch:
+    name: "ty (gcp-x64-vm watch)"
+    needs: [_ty-overflow-probe, _ty-overflow-gcp-watch, _ty-hosted]
+    if: ${{ always() && !cancelled() && needs._ty-overflow-probe.outputs.overflow_ty != 'false' && needs._ty-hosted.result != 'success' && needs._ty-overflow-gcp-watch.outputs.executed != 'true' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "ty (gcp-x64-vm overflow)" --grace 600
+
+  ty:
+    name: "ty"
+    needs: [_ty-self-hosted, _ty-hosted, _ty-overflow-gcp-watch, _ty-overflow-gcp-vm-watch]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/ci_overflow_verdict.py --once \
+            --primary "ty (self-hosted)" \
+            --step "ty check" \
+            --hosted-job "ty (hosted overflow)" \
+            --gcp-job "ty (gcp-x64-run overflow)" \
+            --vm-job "ty (gcp-x64-vm overflow)"

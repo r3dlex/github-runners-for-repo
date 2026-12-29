@@ -6,14 +6,15 @@ GitHub's scheduler picks at random among the runners that match a job's
 runs three lanes (see AGENTS.md, "Hybrid lanes"; ARCH-006; issue #47):
 
 - the PRIMARY on `[self-hosted, Linux]` — the whole Linux fleet, preferred;
-- a tiny hosted PROBE (this script) that starts in parallel with the
+- a tiny fleet PROBE (this script) that starts in parallel with the
   primary and watches each primary leg through the run's own jobs API;
-- the CANONICAL hosted leg on `ubuntu-24.04` — the required branch
-  protection check — which runs the real work when the probe says so.
+- overflow work on GitHub-hosted, then Cloud Run, then the e2-micro, only
+  when this probe did not say the fleet served the leg;
+- the CANONICAL required check on `[self-hosted, Linux]`, which always
+  runs and reports the verdict.
 
-`ubuntu-24.04` is deliberate: no self-hosted runner in this org carries the
-label, so the probe and the canonical can never bounce back onto the fleet,
-while the primary (`[self-hosted, Linux]`) can never leave it.
+A healthy fleet path boots no GitHub-hosted job. `ubuntu-24.04` remains
+hosted-only and is used only for overflow work.
 
 For each primary leg — matched by its exact display name, for example
 `Test (self-hosted) (3.11)` — the probe answers one question per leg: how
@@ -21,7 +22,7 @@ did the fleet serve it?
 
 - still unstarted (`queued`, `waiting`,
   `requested`, `pending`, etc.) after
-  `--grace` seconds                        -> hosted takes over (overflow:
+  `--grace` seconds (default 900)          -> hosted takes over (overflow:
   the fleet could not serve the leg in time, so instead of queueing
   behind it the hosted canonical runs the work).
 - watched work step concluded `success`   -> the fleet PROVED the leg:
@@ -83,10 +84,13 @@ from typing import NamedTuple
 
 API_ROOT = "https://api.github.com"
 API_VERSION = "2022-11-28"
-# The fleet picks jobs up fast (measured: median 2s, p95 4s, outliers
-# minutes), so 60s of queue silence is a wedged fleet, not a hiccup — and
-# long enough that a healthy fleet is never overtaken mid-grace.
-DEFAULT_GRACE_SECONDS = 60
+# Hosted minutes are scarce, and a loaded fleet routinely takes longer
+# than a minute to pick a job up. On 29 Dec 2026 the 60s grace overflowed
+# legs that the fleet then served 90–150s after create. 15 minutes lets a
+# late primary finish on the fleet before hosted starts. The value is
+# configurable with --grace or CI_OVERFLOW_GRACE_SECONDS.
+DEFAULT_GRACE_SECONDS = 900
+GRACE_ENV = "CI_OVERFLOW_GRACE_SECONDS"
 # The primary's own `timeout-minutes` bounds its runtime (30m here), so the
 # watcher budget only ever fires on pathological cases; it must cover the
 # primary's full lifetime because the probe may start watching mid-run.
@@ -127,6 +131,21 @@ class JobsApiUnreachable(RuntimeError):
     """The jobs API could not be read for a whole poll cycle."""
 
 
+def default_grace_seconds(env: Mapping[str, str] | None = None) -> int:
+    """Return the queue grace, from CI_OVERFLOW_GRACE_SECONDS or the default."""
+    mapping = env if env is not None else os.environ
+    raw = str(mapping.get(GRACE_ENV, "")).strip()
+    if not raw:
+        return DEFAULT_GRACE_SECONDS
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise SystemExit(f"{GRACE_ENV} must be an integer number of seconds") from error
+    if value < 0:
+        raise SystemExit(f"{GRACE_ENV} must be >= 0")
+    return value
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -156,8 +175,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--grace",
         type=int,
-        default=DEFAULT_GRACE_SECONDS,
-        help="seconds of queue silence before hosted takes over (default %(default)s)",
+        default=None,
+        help=(
+            "seconds of queue silence before hosted takes over "
+            f"(default {DEFAULT_GRACE_SECONDS}, or {GRACE_ENV})"
+        ),
     )
     parser.add_argument(
         "--watch",
@@ -174,6 +196,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         help="seconds between polls (default %(default)s)",
     )
     args = parser.parse_args(argv)
+    if args.grace is None:
+        args.grace = default_grace_seconds()
     if not math.isfinite(args.poll) or args.poll <= 0:
         parser.error("--poll must be a finite number > 0")
     if args.grace < 0:

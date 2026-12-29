@@ -6,6 +6,7 @@ on:
     branches: [main]
 
 jobs:
+
   _archgate-self-hosted:
     name: "archgate (self-hosted)"
     runs-on: [self-hosted, Linux]
@@ -32,19 +33,19 @@ jobs:
         # archgate-runtime: bundled
         run: archgate check
 
-  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. Watches the primary leg below: `archgate check` is the
   # primary's LAST work step, so any earlier failure (checkout, setup
   # action) shows up as the watched step being skipped or never running,
   # and only a `success` on it proves the fleet served the leg.
-  # `ubuntu-24.04` routes hosted-only: no self-hosted runner in this org
-  # carries that label. `timeout-minutes` covers the primary's own 30m
+  # The probe runs on the fleet. `ubuntu-24.04` is reserved for hosted
+  # overflow work, because no self-hosted runner carries that label. `timeout-minutes` covers the primary's own 30m
   # lifetime plus the grace, retries, and polling headroom, because a served
   # leg is watched to completion.
   _archgate-overflow-probe:
     name: "archgate (overflow-probe)"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -53,39 +54,203 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Queue probe
         id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --step "archgate check" --leg "archgate=archgate (self-hosted)"
+        run: python3 tools/ci_queue_probe.py --grace 900 --step "archgate check" --leg "archgate=archgate (self-hosted)"
 
-  archgate:
-    name: "archgate"
-    needs: _archgate-overflow-probe
-    # !cancelled(), not success(): the probe is this job's only needs, and
-    # if the probe itself dies (checkout failure, lost runner), this job must
-    # still run — with no probe output its `!= 'false'` conditions rerun
-    # the work hosted. A skipped required check counts as successful, so
-    # skipping the canonical on a dead probe would be exactly the vacuous
-    # green the probe exists to rule out.
-    if: ${{ !cancelled() }}
+  _archgate-hosted:
+    name: "archgate (hosted overflow)"
+    needs: [_archgate-overflow-probe]
+    if: ${{ !cancelled() && needs._archgate-overflow-probe.outputs.overflow_archgate != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
     steps:
-      - name: Route
-        run: echo "overflow=${{ needs._archgate-overflow-probe.outputs.overflow_archgate }}"
-
-      - if: needs._archgate-overflow-probe.outputs.overflow_archgate != 'false'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Setup archgate
-        if: needs._archgate-overflow-probe.outputs.overflow_archgate != 'false'
         # archgate-runtime: bundled
         uses: archgate/setup-action@v1
         with:
           version: v0.63.0
 
       - name: archgate check
-        if: needs._archgate-overflow-probe.outputs.overflow_archgate != 'false'
         # archgate-runtime: bundled
         run: archgate check
+      - name: Hosted lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _archgate-overflow-gcp-run:
+    name: "archgate (gcp-x64-run overflow)"
+    needs: [_archgate-overflow-probe, _archgate-hosted]
+    if: ${{ always() && !cancelled() && needs._archgate-overflow-probe.outputs.overflow_archgate != 'false' && needs._archgate-hosted.result == 'failure' && needs._archgate-hosted.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-run]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup archgate
+        # archgate-runtime: bundled
+        uses: archgate/setup-action@v1
+        with:
+          version: v0.63.0
+
+      - name: archgate check
+        # archgate-runtime: bundled
+        run: archgate check
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _archgate-overflow-gcp-watch:
+    name: "archgate (gcp-x64-run watch)"
+    needs: [_archgate-overflow-probe, _archgate-hosted]
+    if: ${{ always() && !cancelled() && needs._archgate-overflow-probe.outputs.overflow_archgate != 'false' && needs._archgate-hosted.result != 'success' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "archgate (gcp-x64-run overflow)" --grace 600
+
+  _archgate-overflow-gcp-vm:
+    name: "archgate (gcp-x64-vm overflow)"
+    needs: [_archgate-overflow-probe, _archgate-overflow-gcp-run]
+    if: ${{ always() && !cancelled() && needs._archgate-overflow-probe.outputs.overflow_archgate != 'false' && needs._archgate-overflow-gcp-run.result == 'failure' && needs._archgate-overflow-gcp-run.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup archgate
+        # archgate-runtime: bundled
+        uses: archgate/setup-action@v1
+        with:
+          version: v0.63.0
+
+      - name: archgate check
+        # archgate-runtime: bundled
+        run: archgate check
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _archgate-overflow-gcp-vm-watch:
+    name: "archgate (gcp-x64-vm watch)"
+    needs: [_archgate-overflow-probe, _archgate-overflow-gcp-watch, _archgate-hosted]
+    if: ${{ always() && !cancelled() && needs._archgate-overflow-probe.outputs.overflow_archgate != 'false' && needs._archgate-hosted.result != 'success' && needs._archgate-overflow-gcp-watch.outputs.executed != 'true' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "archgate (gcp-x64-vm overflow)" --grace 600
+
+  archgate:
+    name: "archgate"
+    needs: [_archgate-self-hosted, _archgate-hosted, _archgate-overflow-gcp-watch, _archgate-overflow-gcp-vm-watch]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/ci_overflow_verdict.py --once \
+            --primary "archgate (self-hosted)" \
+            --step "archgate check" \
+            --hosted-job "archgate (hosted overflow)" \
+            --gcp-job "archgate (gcp-x64-run overflow)" \
+            --vm-job "archgate (gcp-x64-vm overflow)"

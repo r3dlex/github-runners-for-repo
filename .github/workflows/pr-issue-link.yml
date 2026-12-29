@@ -5,6 +5,7 @@ on:
     types: [opened, edited, reopened, synchronize]
 
 jobs:
+
   _pr-issue-link-self-hosted:
     name: "pr-issue-link (self-hosted)"
     runs-on: [self-hosted, Linux]
@@ -48,19 +49,19 @@ jobs:
           GITHUB_ISSUE_STATE: ${{ steps.state.outputs.issue_state }}
         run: python tools/check_pr_link.py
 
-  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. Watches the primary leg below: `Run check_pr_link.py` is the
   # primary's LAST work step, so any earlier failure (issue-state lookup,
   # setup-python) shows up as the watched step being skipped or
   # never running, and only a `success` on it proves the fleet served the
-  # leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner in this
-  # org carries that label. `timeout-minutes` covers the primary's own 30m
+  # leg. The probe runs on the fleet. `ubuntu-24.04` is reserved for hosted
+  # overflow work. `timeout-minutes` covers the primary's own 30m
   # lifetime plus the grace, retries, and polling headroom, because a served
   # leg is watched to completion.
   _pr-issue-link-overflow-probe:
     name: "pr-issue-link (overflow-probe)"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -69,38 +70,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Queue probe
-        id: queue
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --step "Run check_pr_link.py" --leg "pr-issue-link=pr-issue-link (self-hosted)"
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
 
-  pr-issue-link:
-    name: "pr-issue-link"
-    needs: _pr-issue-link-overflow-probe
-    # !cancelled(), not success(): the probe is this job's only needs, and
-    # if the probe itself dies (checkout failure, lost runner), this job must
-    # still run — with no probe output its `!= 'false'` conditions rerun
-    # the work hosted. A skipped required check counts as successful, so
-    # skipping the canonical on a dead probe would be exactly the vacuous
-    # green the probe exists to rule out.
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - name: Route
-        run: echo "overflow=${{ needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link }}"
-
-      - if: needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false'
-        uses: actions/checkout@v4
-
-      - if: needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false'
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - name: Queue probe
+        id: queue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_queue_probe.py --grace 900 --step "Run check_pr_link.py" --leg "pr-issue-link=pr-issue-link (self-hosted)"
+
+  _pr-issue-link-hosted:
+    name: "pr-issue-link (hosted overflow)"
+    needs: [_pr-issue-link-overflow-probe]
+    if: ${{ !cancelled() && needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Determine referenced issue state
-        if: needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false'
         id: state
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -129,8 +136,221 @@ jobs:
           echo "issue_state=$(cat /tmp/issue_state.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Run check_pr_link.py
-        if: needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false'
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           GITHUB_ISSUE_STATE: ${{ steps.state.outputs.issue_state }}
         run: python tools/check_pr_link.py
+      - name: Hosted lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _pr-issue-link-overflow-gcp-run:
+    name: "pr-issue-link (gcp-x64-run overflow)"
+    needs: [_pr-issue-link-overflow-probe, _pr-issue-link-hosted]
+    if: ${{ always() && !cancelled() && needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false' && needs._pr-issue-link-hosted.result == 'failure' && needs._pr-issue-link-hosted.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-run]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Determine referenced issue state
+        id: state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          python - <<'PY' > /tmp/issue_state.txt
+          import os, re, sys, json, urllib.request
+          body = os.environ.get("PR_BODY", "")
+          m = re.search(r"(?im)^\s*(?:closes|fixes|resolves)\s+#(\d+)\b", body)
+          if not m:
+              print("NONE", end="")
+              sys.exit(0)
+          n = m.group(1)
+          repo = os.environ["GITHUB_REPOSITORY"]
+          url = f"https://api.github.com/repos/{repo}/issues/{n}"
+          req = urllib.request.Request(url, headers={
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "X-GitHub-Api-Version": "2022-11-28",
+          })
+          with urllib.request.urlopen(req) as r:
+              data = json.load(r)
+          print(data.get("state", "UNKNOWN"), end="")
+          PY
+          echo "issue_state=$(cat /tmp/issue_state.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Run check_pr_link.py
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GITHUB_ISSUE_STATE: ${{ steps.state.outputs.issue_state }}
+        run: python tools/check_pr_link.py
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _pr-issue-link-overflow-gcp-watch:
+    name: "pr-issue-link (gcp-x64-run watch)"
+    needs: [_pr-issue-link-overflow-probe, _pr-issue-link-hosted]
+    if: ${{ always() && !cancelled() && needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false' && needs._pr-issue-link-hosted.result != 'success' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "pr-issue-link (gcp-x64-run overflow)" --grace 600
+
+  _pr-issue-link-overflow-gcp-vm:
+    name: "pr-issue-link (gcp-x64-vm overflow)"
+    needs: [_pr-issue-link-overflow-probe, _pr-issue-link-overflow-gcp-run]
+    if: ${{ always() && !cancelled() && needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false' && needs._pr-issue-link-overflow-gcp-run.result == 'failure' && needs._pr-issue-link-overflow-gcp-run.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Determine referenced issue state
+        id: state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          python - <<'PY' > /tmp/issue_state.txt
+          import os, re, sys, json, urllib.request
+          body = os.environ.get("PR_BODY", "")
+          m = re.search(r"(?im)^\s*(?:closes|fixes|resolves)\s+#(\d+)\b", body)
+          if not m:
+              print("NONE", end="")
+              sys.exit(0)
+          n = m.group(1)
+          repo = os.environ["GITHUB_REPOSITORY"]
+          url = f"https://api.github.com/repos/{repo}/issues/{n}"
+          req = urllib.request.Request(url, headers={
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "X-GitHub-Api-Version": "2022-11-28",
+          })
+          with urllib.request.urlopen(req) as r:
+              data = json.load(r)
+          print(data.get("state", "UNKNOWN"), end="")
+          PY
+          echo "issue_state=$(cat /tmp/issue_state.txt)" >> "$GITHUB_OUTPUT"
+
+      - name: Run check_pr_link.py
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GITHUB_ISSUE_STATE: ${{ steps.state.outputs.issue_state }}
+        run: python tools/check_pr_link.py
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _pr-issue-link-overflow-gcp-vm-watch:
+    name: "pr-issue-link (gcp-x64-vm watch)"
+    needs: [_pr-issue-link-overflow-probe, _pr-issue-link-overflow-gcp-watch, _pr-issue-link-hosted]
+    if: ${{ always() && !cancelled() && needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link != 'false' && needs._pr-issue-link-hosted.result != 'success' && needs._pr-issue-link-overflow-gcp-watch.outputs.executed != 'true' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "pr-issue-link (gcp-x64-vm overflow)" --grace 600
+
+  pr-issue-link:
+    name: "pr-issue-link"
+    needs: [_pr-issue-link-self-hosted, _pr-issue-link-hosted, _pr-issue-link-overflow-gcp-watch, _pr-issue-link-overflow-gcp-vm-watch]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/ci_overflow_verdict.py --once \
+            --primary "pr-issue-link (self-hosted)" \
+            --step "Run check_pr_link.py" \
+            --hosted-job "pr-issue-link (hosted overflow)" \
+            --gcp-job "pr-issue-link (gcp-x64-run overflow)" \
+            --vm-job "pr-issue-link (gcp-x64-vm overflow)"

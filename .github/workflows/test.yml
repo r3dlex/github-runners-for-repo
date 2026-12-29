@@ -7,6 +7,7 @@ on:
     branches: [main]
 
 jobs:
+
   _test-self-hosted:
     name: "Test (self-hosted)"
     runs-on: [self-hosted, Linux]
@@ -56,18 +57,17 @@ jobs:
       - name: Test
         run: uv run pytest
 
-  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. It starts in PARALLEL with the primary and watches every
   # `Test (self-hosted) (<version>)` leg through the run's own jobs API:
   #
   #   the fleet served a leg and its `Test` step concluded success
-  #     -> overflow_<key>=false: the canonical leg below SKIPS its work and
-  #        the fleet's result is what the required check reports.
-  #   a leg is still queued when the 60s grace ends, its `Test` step failed
+  #     -> overflow_<key>=false: overflow work is skipped and the fleet's
+  #        result is what the required check reports.
+  #   a leg is still queued when the 900s grace ends, its `Test` step failed
   #   or was skipped, it never appeared, the watcher budget is exhausted
   #   or the API is unreachable
-  #     -> overflow_<key>=true (or missing): the canonical leg RERUNS the
-  #        work on GitHub-hosted infrastructure.
+  #     -> overflow_<key>=true (or missing): overflow work reruns the leg.
   #
   # The canonical conditions are inverted on purpose (`!= 'false'`), so a
   # missing or unreadable probe output can only ever cost a hosted rerun —
@@ -76,17 +76,15 @@ jobs:
   # counts as successful, and skipping the canonical would be exactly the
   # vacuous green this lane exists to make impossible.
   #
-  # `ubuntu-24.04` is deliberate. The X64 and ARM64-standard pools carry
-  # `ubuntu-latest`, so anything routed on that label can bounce back onto
-  # self-hosted; no self-hosted runner carries `ubuntu-24.04`, which keeps
-  # this lane — and the canonical below — hosted-only, with the hosted
-  # minutes predictable. `timeout-minutes` covers the primary's own 30m
-  # lifetime plus the grace, retries, and polling headroom, because the probe
-  # watches a served leg to completion.
+  # The probe itself runs on `[self-hosted, Linux]`. `ubuntu-24.04` is
+  # reserved for hosted overflow work: no self-hosted runner carries that
+  # label, so overflow cannot bounce back onto the fleet. `timeout-minutes`
+  # covers the primary's own 30m lifetime plus the grace, retries, and
+  # polling headroom, because the probe watches a served leg to completion.
   _test-overflow-probe:
     name: "test (overflow-probe)"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -97,6 +95,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Queue probe
         id: queue
         # One invocation watches all three matrix legs in a single poll
@@ -106,58 +120,579 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_queue_probe.py \
+          python3 tools/ci_queue_probe.py --grace 900 \
             --step "Test" \
             --leg "311=Test (self-hosted) (3.11)" \
             --leg "312=Test (self-hosted) (3.12)" \
             --leg "313=Test (self-hosted) (3.13)"
 
-  test:
-    # The display name MUST stay "test (3.<minor>)" — those exact strings are
-    # the branch-protection required contexts. An explicit matrix expression
-    # pins them; the auto-generated matrix suffix would append the include
-    # key and change the contexts.
-    name: "test (${{ matrix.python-version }})"
-    needs: _test-overflow-probe
-    # !cancelled(), not success(): this job's only needs is the probe, and
-    # if the probe itself dies (checkout failure, lost runner), this job
-    # must still run — with no probe output, its `!= 'false'` conditions
-    # rerun the whole matrix on the hosted runner. required_checks
-    # count a SKIPPED check as successful, so letting the canonical be
-    # skipped on a dead probe is precisely the vacuous green the probe
-    # exists to rule out.
-    if: ${{ !cancelled() }}
+  _test-hosted-311:
+    name: "test (hosted overflow) (3.11)"
+    needs: [_test-overflow-probe]
+    if: ${{ !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - python-version: "3.11"
-            key: "311"
-          - python-version: "3.12"
-            key: "312"
-          - python-version: "3.13"
-            key: "313"
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
     steps:
-      - name: Route
-        run: echo "overflow=${{ needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] }}"
-
-      - if: needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] != 'false'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install uv
-        if: needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] != 'false'
         uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.11"
 
       - name: Install dependencies
-        if: needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] != 'false'
-        run: uv sync --frozen --python ${{ matrix.python-version }}
+        run: uv sync --frozen --python 3.11
 
       - name: Test
-        if: needs._test-overflow-probe.outputs[format('overflow_{0}', matrix.key)] != 'false'
         run: uv run pytest
+      - name: Hosted lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+
+  _test-hosted-312:
+    name: "test (hosted overflow) (3.12)"
+    needs: [_test-overflow-probe]
+    if: ${{ !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Test
+        run: uv run pytest
+      - name: Hosted lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+
+  _test-hosted-313:
+    name: "test (hosted overflow) (3.13)"
+    needs: [_test-overflow-probe]
+    if: ${{ !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.13
+
+      - name: Test
+        run: uv run pytest
+      - name: Hosted lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+
+  _test-overflow-gcp-run-311:
+    name: "test (gcp-x64-run overflow) (3.11)"
+    needs: [_test-overflow-probe, _test-hosted-311]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-hosted-311.result == 'failure' && needs._test-hosted-311.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-run]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.11
+
+      - name: Test
+        run: uv run pytest
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+
+  _test-overflow-gcp-watch-311:
+    name: "test (gcp-x64-run watch) (3.11)"
+    needs: [_test-overflow-probe, _test-hosted-311]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-hosted-311.result != 'success' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-run overflow) (3.11)" --grace 600
+
+  _test-overflow-gcp-run-312:
+    name: "test (gcp-x64-run overflow) (3.12)"
+    needs: [_test-overflow-probe, _test-hosted-312]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-hosted-312.result == 'failure' && needs._test-hosted-312.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-run]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Test
+        run: uv run pytest
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+
+  _test-overflow-gcp-watch-312:
+    name: "test (gcp-x64-run watch) (3.12)"
+    needs: [_test-overflow-probe, _test-hosted-312]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-hosted-312.result != 'success' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-run overflow) (3.12)" --grace 600
+
+  _test-overflow-gcp-run-313:
+    name: "test (gcp-x64-run overflow) (3.13)"
+    needs: [_test-overflow-probe, _test-hosted-313]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-hosted-313.result == 'failure' && needs._test-hosted-313.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-run]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.13
+
+      - name: Test
+        run: uv run pytest
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+
+  _test-overflow-gcp-watch-313:
+    name: "test (gcp-x64-run watch) (3.13)"
+    needs: [_test-overflow-probe, _test-hosted-313]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-hosted-313.result != 'success' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-run overflow) (3.13)" --grace 600
+
+  _test-overflow-gcp-vm-311:
+    name: "test (gcp-x64-vm overflow) (3.11)"
+    needs: [_test-overflow-probe, _test-overflow-gcp-run-311]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-overflow-gcp-run-311.result == 'failure' && needs._test-overflow-gcp-run-311.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.11
+
+      - name: Test
+        run: uv run pytest
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+
+  _test-overflow-gcp-vm-watch-311:
+    name: "test (gcp-x64-vm watch) (3.11)"
+    needs: [_test-overflow-probe, _test-overflow-gcp-watch-311, _test-hosted-311]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_311 != 'false' && needs._test-hosted-311.result != 'success' && needs._test-overflow-gcp-watch-311.outputs.executed != 'true' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-vm overflow) (3.11)" --grace 600
+
+  _test-overflow-gcp-vm-312:
+    name: "test (gcp-x64-vm overflow) (3.12)"
+    needs: [_test-overflow-probe, _test-overflow-gcp-run-312]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-overflow-gcp-run-312.result == 'failure' && needs._test-overflow-gcp-run-312.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Test
+        run: uv run pytest
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+
+  _test-overflow-gcp-vm-watch-312:
+    name: "test (gcp-x64-vm watch) (3.12)"
+    needs: [_test-overflow-probe, _test-overflow-gcp-watch-312, _test-hosted-312]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_312 != 'false' && needs._test-hosted-312.result != 'success' && needs._test-overflow-gcp-watch-312.outputs.executed != 'true' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-vm overflow) (3.12)" --grace 600
+
+  _test-overflow-gcp-vm-313:
+    name: "test (gcp-x64-vm overflow) (3.13)"
+    needs: [_test-overflow-probe, _test-overflow-gcp-run-313]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-overflow-gcp-run-313.result == 'failure' && needs._test-overflow-gcp-run-313.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.13
+
+      - name: Test
+        run: uv run pytest
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+
+  _test-overflow-gcp-vm-watch-313:
+    name: "test (gcp-x64-vm watch) (3.13)"
+    needs: [_test-overflow-probe, _test-overflow-gcp-watch-313, _test-hosted-313]
+    if: ${{ always() && !cancelled() && needs._test-overflow-probe.outputs.overflow_313 != 'false' && needs._test-hosted-313.result != 'success' && needs._test-overflow-gcp-watch-313.outputs.executed != 'true' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "test (gcp-x64-vm overflow) (3.13)" --grace 600
+
+  test-311:
+    name: "test (3.11)"
+    needs: [_test-self-hosted, _test-hosted-311, _test-overflow-gcp-watch-311, _test-overflow-gcp-vm-watch-311]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/ci_overflow_verdict.py --once \
+            --primary "Test (self-hosted) (3.11)" \
+            --step "Test" \
+            --hosted-job "test (hosted overflow) (3.11)" \
+            --gcp-job "test (gcp-x64-run overflow) (3.11)" \
+            --vm-job "test (gcp-x64-vm overflow) (3.11)"
+  test-312:
+    name: "test (3.12)"
+    needs: [_test-self-hosted, _test-hosted-312, _test-overflow-gcp-watch-312, _test-overflow-gcp-vm-watch-312]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/ci_overflow_verdict.py --once \
+            --primary "Test (self-hosted) (3.12)" \
+            --step "Test" \
+            --hosted-job "test (hosted overflow) (3.12)" \
+            --gcp-job "test (gcp-x64-run overflow) (3.12)" \
+            --vm-job "test (gcp-x64-vm overflow) (3.12)"
+  test-313:
+    name: "test (3.13)"
+    needs: [_test-self-hosted, _test-hosted-313, _test-overflow-gcp-watch-313, _test-overflow-gcp-vm-watch-313]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/ci_overflow_verdict.py --once \
+            --primary "Test (self-hosted) (3.13)" \
+            --step "Test" \
+            --hosted-job "test (hosted overflow) (3.13)" \
+            --gcp-job "test (gcp-x64-run overflow) (3.13)" \
+            --vm-job "test (gcp-x64-vm overflow) (3.13)"

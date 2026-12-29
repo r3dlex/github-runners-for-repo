@@ -7,6 +7,7 @@ on:
     branches: [main]
 
 jobs:
+
   _build-self-hosted:
     name: "Build (self-hosted)"
     runs-on: [self-hosted, Linux]
@@ -59,19 +60,19 @@ jobs:
           path: dist/
           overwrite: true
 
-  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. Watches the primary leg below: `Upload dist-fleet artifact` is
   # the primary's LAST work step, so any earlier failure (uv build, install
   # steps, entry-point check, upload) shows up as the watched step being
   # skipped or never running, and only a `success` on it proves the fleet
-  # served the leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner
-  # in this org carries that label. `timeout-minutes` covers the primary's
+  # served the leg. The probe runs on the fleet. `ubuntu-24.04` is reserved
+  # for hosted overflow work, because no self-hosted runner carries that label. `timeout-minutes` covers the primary's
   # own 30m lifetime plus the grace, retries, and polling headroom, because a
   # served leg is watched to completion.
   _build-overflow-probe:
     name: "build (overflow-probe)"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -80,33 +81,40 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Queue probe
         id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --step "Upload dist-fleet artifact" --leg "build=Build (self-hosted)"
+        run: python3 tools/ci_queue_probe.py --grace 900 --step "Upload dist-fleet artifact" --leg "build=Build (self-hosted)"
 
-  build:
-    name: "build"
-    needs: _build-overflow-probe
-    # !cancelled(), not success(): the probe is this job's only needs, and
-    # if the probe itself dies (checkout failure, lost runner), this job must
-    # still run — with no probe output its `!= 'false'` conditions rerun
-    # the work hosted. A skipped required check counts as successful, so
-    # skipping the canonical on a dead probe would be exactly the vacuous
-    # green the probe exists to rule out.
-    if: ${{ !cancelled() }}
+  _build-hosted:
+    name: "build (hosted overflow)"
+    needs: [_build-overflow-probe]
+    if: ${{ !cancelled() && needs._build-overflow-probe.outputs.overflow_build != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
     steps:
-      - name: Route
-        run: echo "overflow=${{ needs._build-overflow-probe.outputs.overflow_build }}"
-
-      - if: needs._build-overflow-probe.outputs.overflow_build != 'false'
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install uv
-        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         uses: astral-sh/setup-uv@v4
         with:
           enable-cache: true
@@ -119,19 +127,15 @@ jobs:
       # 3.12 is also exactly the interpreter the hosted leg runs, so the two
       # legs stay true substitutes for each other.
       - name: Install Python 3.12
-        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         run: uv python install 3.12
 
       - name: Install dependencies
-        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         run: uv sync --frozen --python 3.12
 
       - name: Build
-        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         run: uv build
 
       - name: Verify entry point exists in built wheel
-        if: needs._build-overflow-probe.outputs.overflow_build != 'false'
         run: |
           uv run python -c "
           import zipfile, sys
@@ -146,9 +150,230 @@ jobs:
       # are unique per run, so a takeover (which leaves the primary queued, not
       # cancelled) cannot collide with the canonical upload. `overwrite` lets a
       # re-run of this job publish again in the same run.
-      - if: needs._build-overflow-probe.outputs.overflow_build != 'false'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: dist
           path: dist/
           overwrite: true
+      - name: Hosted lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _build-overflow-gcp-run:
+    name: "build (gcp-x64-run overflow)"
+    needs: [_build-overflow-probe, _build-hosted]
+    if: ${{ always() && !cancelled() && needs._build-overflow-probe.outputs.overflow_build != 'false' && needs._build-hosted.result == 'failure' && needs._build-hosted.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-run]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      # The interpreter is pinned on purpose. Left unpinned, `uv` picks the
+      # NEWEST CPython on the runner, and pip-api 0.0.34 (via pip-audit
+      # 2.10.1) vendors a pyparsing 2.x that imports `sre_constants` —
+      # removed in Python 3.15 — so the audit dies with ModuleNotFoundError.
+      # 3.12 is also exactly the interpreter the hosted leg runs, so the two
+      # legs stay true substitutes for each other.
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Build
+        run: uv build
+
+      - name: Verify entry point exists in built wheel
+        run: |
+          uv run python -c "
+          import zipfile, sys
+          with zipfile.ZipFile('dist/' + [f for f in __import__('os').listdir('dist') if f.endswith('.whl')][0]) as z:
+              names = z.namelist()
+              entry = [n for n in names if n.endswith('github_runners_for_repo/cli.py')]
+              assert entry, 'cli.py not found in wheel'
+              print('entry point OK:', entry[0])
+          "
+
+      # Distinct artifact name from the primary's `dist-fleet`: artifact names
+      # are unique per run, so a takeover (which leaves the primary queued, not
+      # cancelled) cannot collide with the canonical upload. `overwrite` lets a
+      # re-run of this job publish again in the same run.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          overwrite: true
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _build-overflow-gcp-watch:
+    name: "build (gcp-x64-run watch)"
+    needs: [_build-overflow-probe, _build-hosted]
+    if: ${{ always() && !cancelled() && needs._build-overflow-probe.outputs.overflow_build != 'false' && needs._build-hosted.result != 'success' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "build (gcp-x64-run overflow)" --grace 600
+
+  _build-overflow-gcp-vm:
+    name: "build (gcp-x64-vm overflow)"
+    needs: [_build-overflow-probe, _build-overflow-gcp-run]
+    if: ${{ always() && !cancelled() && needs._build-overflow-probe.outputs.overflow_build != 'false' && needs._build-overflow-gcp-run.result == 'failure' && needs._build-overflow-gcp-run.outputs.executed != 'true' }}
+    runs-on: [self-hosted, Linux, X64, gcp-x64-vm]
+    timeout-minutes: 30
+    outputs:
+      executed: ${{ steps.executed.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      # The interpreter is pinned on purpose. Left unpinned, `uv` picks the
+      # NEWEST CPython on the runner, and pip-api 0.0.34 (via pip-audit
+      # 2.10.1) vendors a pyparsing 2.x that imports `sre_constants` —
+      # removed in Python 3.15 — so the audit dies with ModuleNotFoundError.
+      # 3.12 is also exactly the interpreter the hosted leg runs, so the two
+      # legs stay true substitutes for each other.
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Build
+        run: uv build
+
+      - name: Verify entry point exists in built wheel
+        run: |
+          uv run python -c "
+          import zipfile, sys
+          with zipfile.ZipFile('dist/' + [f for f in __import__('os').listdir('dist') if f.endswith('.whl')][0]) as z:
+              names = z.namelist()
+              entry = [n for n in names if n.endswith('github_runners_for_repo/cli.py')]
+              assert entry, 'cli.py not found in wheel'
+              print('entry point OK:', entry[0])
+          "
+
+      # Distinct artifact name from the primary's `dist-fleet`: artifact names
+      # are unique per run, so a takeover (which leaves the primary queued, not
+      # cancelled) cannot collide with the canonical upload. `overwrite` lets a
+      # re-run of this job publish again in the same run.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          overwrite: true
+      - name: Overflow lane executed
+        id: executed
+        if: always()
+        run: echo "executed=true" >> "$GITHUB_OUTPUT"
+
+  _build-overflow-gcp-vm-watch:
+    name: "build (gcp-x64-vm watch)"
+    needs: [_build-overflow-probe, _build-overflow-gcp-watch, _build-hosted]
+    if: ${{ always() && !cancelled() && needs._build-overflow-probe.outputs.overflow_build != 'false' && needs._build-hosted.result != 'success' && needs._build-overflow-gcp-watch.outputs.executed != 'true' }}
+    runs-on: [self-hosted, r3dlex-control]
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      result: ${{ steps.watch.outputs.result }}
+      executed: ${{ steps.watch.outputs.executed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bound the overflow queue
+        id: watch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_overflow_watch.py --job "build (gcp-x64-vm overflow)" --grace 600
+
+  build:
+    name: "build"
+    needs: [_build-self-hosted, _build-hosted, _build-overflow-gcp-watch, _build-overflow-gcp-vm-watch]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the interpreter
+        id: interpreter
+        run: |
+          set -euo pipefail
+          if command -v python3 >/dev/null 2>&1; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install an interpreter where the runner ships none
+        if: steps.interpreter.outputs.present == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/ci_overflow_verdict.py --once \
+            --primary "Build (self-hosted)" \
+            --step "Upload dist-fleet artifact" \
+            --hosted-job "build (hosted overflow)" \
+            --gcp-job "build (gcp-x64-run overflow)" \
+            --vm-job "build (gcp-x64-vm overflow)"

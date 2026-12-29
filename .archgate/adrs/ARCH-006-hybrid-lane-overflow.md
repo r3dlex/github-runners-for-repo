@@ -26,10 +26,11 @@ Two designs were considered:
   org runners), decides from a snapshot (a queue that forms afterwards
   still wedges the lane), and routes but does not rerun a leg that the
   fleet *failed*.
-- **Option 2 (chosen):** run the self-hosted leg and a tiny hosted probe
+- **Option 2 (chosen):** run the self-hosted leg and a tiny fleet probe
   **in parallel**; the probe watches the real queue through the run's own
-  jobs API with `actions: read` only, and the hosted canonical — the
-  required check — runs the work unless the fleet proved the leg in time.
+  jobs API with `actions: read` only. The required check runs on the fleet
+  and reports the verdict. Overflow work runs only when the fleet did not
+  prove the leg in time.
 
 ## Decision
 
@@ -39,26 +40,27 @@ three lanes per leg:
 1. **PRIMARY** `_<name>-self-hosted` on `[self-hosted, Linux]`, the whole
    Linux fleet, with `continue-on-error: true`. Nothing may trust its job
    result (no `outputs:`); the probe reads *step* conclusions instead.
-2. **PROBE** `_<name>-overflow-probe` on `ubuntu-24.04` — a label no
-   self-hosted runner in this org carries, so it can never bounce back
-   onto the fleet — runs `tools/ci_queue_probe.py` (stdlib-only), never
-   carries `continue-on-error`, and always exits 0.
-3. **CANONICAL** `<name>` — unchanged job id and display name, so the
-   branch-protection required contexts do not move — `needs` *only* the
-   probe, runs `if: ${{ !cancelled() }}` on `ubuntu-24.04`, and gates
-   every work step on `needs._<name>-overflow-probe.outputs.overflow_<key> != 'false'`.
+2. **PROBE** `_<name>-overflow-probe` on `[self-hosted, Linux]` runs
+   `tools/ci_queue_probe.py` (stdlib-only), never carries
+   `continue-on-error`, and always exits 0. There is no hosted rescue.
+3. **CANONICAL** required check — unchanged display name — runs
+   `if: ${{ !cancelled() }}` on `[self-hosted, Linux]` and reports
+   `tools/ci_overflow_verdict.py`. It does not need the probe. It reads
+   the primary's last step as the served marker and fails closed if
+   neither the fleet nor an overflow lane serves the leg. Overflow work
+   is skipped when the probe said `false`.
 
 Per leg the probe writes `overflow_<key>=false` **only** when the primary's
 last step concluded `success`; it writes `true` when the leg was still
-queued, still unseen, or the API still unreachable when the 60 s grace ran
+queued, still unseen, or the API still unreachable when the 900 s grace ran
 out, when the watched step failed or was skipped or the leg finished
 without it, or when a started leg outlived its 30 m watcher budget.
 
-**A green required check therefore means: the fleet served the leg, or the
-hosted canonical ran the same work.** It never means "nothing ran": the
-condition polarity is fail-closed — work runs UNLESS the probe literally
-said `false`, so a missing, stale or garbage probe output costs a hosted
-rerun and nothing else.
+**A green required check therefore means: the fleet served the leg, or an
+overflow lane ran the same work and passed.** It never means "nothing ran":
+the polarity is fail-closed — overflow work runs UNLESS the probe literally
+said `false`, and the required check fails when neither the fleet nor an
+overflow lane passed.
 
 ## Do's and Don'ts
 
@@ -87,18 +89,19 @@ rerun and nothing else.
 
 ## Implementation Pattern
 
-Good — the canonical gates each work step on the inverted condition:
+Good — the required check always runs on the fleet, and overflow work is
+gated on the inverted condition:
 
 ```yaml
-  lint:
+  _lint-hosted:
     needs: _lint-overflow-probe
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs._lint-overflow-probe.outputs.overflow_lint != 'false' }}
     runs-on: ubuntu-24.04
-    steps:
-      - name: Route
-        run: echo "overflow=${{ needs._lint-overflow-probe.outputs.overflow_lint }}"
-      - if: needs._lint-overflow-probe.outputs.overflow_lint != 'false'
-        uses: actions/checkout@v4
+
+  lint:
+    needs: [_lint-overflow-probe, _lint-hosted, _lint-overflow-gcp-watch, _lint-overflow-gcp-vm-watch]
+    if: ${{ !cancelled() }}
+    runs-on: [self-hosted, Linux]
 ```
 
 Bad — a `success()` gate would skip the required check when the probe
@@ -113,10 +116,10 @@ dies, and a skipped required check counts as successful:
 ## Consequences
 
 **Positive:** the whole fleet drains the queue on both architectures; a
-wedged or suspended fleet costs at most the 60 s grace before hosted takes
-over; a leg the fleet *failed* is rerun hosted instead of turning the PR
-red; and the required-check names — the branch-protection contract — do
-not change.
+wedged or suspended fleet costs at most the 900 s grace before hosted takes
+over; a leg the fleet *failed* is rerun on overflow instead of turning the
+PR red; a healthy fleet path boots zero GitHub-hosted jobs; and the
+required-check names — the branch-protection contract — do not change.
 
 **Negative:**
 
@@ -124,22 +127,21 @@ not change.
   offers no per-job cancel here, so the queued primary still runs when a
   runner frees: overflow **adds** fleet load. It never hides a failure —
   the probe answers only "did the fleet serve the leg in time".
-- *Hosted minutes are spent on every push, even when the fleet serves
-  everything.* The probe watches for the primary's full runtime (≈3 min
-  for `test`), and each of the 11 canonical jobs boots a hosted runner just
-  to evaluate `Route`: ≈9 hosted wall-clock minutes, ≈23 billable minutes
-  per push with zero hosted work. Free on this public repository; in a
-  private one it counts against the included minutes (≈130 fully-served
-  pushes on #38's 3000 min/month).
-- *Hosted is a hard dependency.* No fleet runner carries `ubuntu-24.04`,
-  so if hosted cannot start (a spending-limit failure), every required
-  check goes red with a healthy fleet. That is the right trade for this
-  public repository; adopting the pattern elsewhere (#38, #21) must make
-  it consciously.
-- 18 extra job definitions (20 job check-runs) per pull request (a probe
-  and a primary per workflow, with `test.yml`'s primary expanding to 3
-  matrix legs), and the pattern is per-repository YAML with no reusable
-  component yet.
+- *Each workflow has one probe, and that probe waits on `r3dlex-control`.*
+  The wait does not occupy a Linux build slot. A repo-scoped control
+  runner with labels exactly `self-hosted, r3dlex-control` is supported.
+  The live runner is `r3dlex-control-1` (repo runner id 33). One control
+  runner serializes the probes; that is acceptable because the probes do
+  not hold build slots. A full pull-request push starts one probe per
+  workflow plus the primaries. The 900 s grace exists so a late primary
+  can still finish on the fleet.
+- *The required check is a short job.* It needs the primary and the
+  overflow jobs, starts only after they finish, and reads the verdict
+  once. It does not poll on a build slot. If the probe cannot start, the
+  check stays pending rather than passing.
+- A pull request starts a primary, a probe, hosted overflow, two GCP
+  overflow jobs, and two GCP watch jobs per workflow, plus three test
+  legs. The pattern is per-repository YAML with no reusable component yet.
 
 **Risks:** a pickup slower than the grace takes a healthy leg over
 (observable in the probe's log as `overflow_<key>=true` on a leg that then
@@ -152,11 +154,10 @@ succeeds on the fleet — raise `--grace` if it recurs); a fleet-side failure
 
 - `.archgate/adrs/ARCH-006-hybrid-lane-overflow.rules.ts` —
   `hybrid-lane-polarity` checks every CI workflow, on the parsed YAML:
-  the lanes exist, the probe is hosted-only and never absorbed, the primary
+  the lanes exist, the probe runs on `r3dlex-control` and is never absorbed, the primary
   is `[self-hosted, Linux]` + `continue-on-error` with no `outputs`, the
-  canonical needs only the probe, is never skipped, and gates every work
-  step on the inverted condition with keys the probe actually decides; the
-  heartbeat has no hosted lane.
+  canonical needs the primary and the overflow jobs, is never skipped, and
+  reads the verdict once; the heartbeat has no hosted lane.
 - `tests/test_workflow_overflow.py` — the same invariants as text, plus
   the required display names against the documented branch-protection
   context list (`docs/branch-protection.md`).
@@ -165,7 +166,7 @@ succeeds on the fleet — raise `--grace` if it recurs); a fleet-side failure
 
 **Manual:**
 
-- The grace (60 s) and watcher budget (30 m) are reviewed against the
+- The grace (900 s, `CI_OVERFLOW_GRACE_SECONDS`) and watcher budget (30 m) are reviewed against the
   fleet's measured pickup latency; `docs/branch-protection.md` keeps the
   required contexts this ADR freezes.
 

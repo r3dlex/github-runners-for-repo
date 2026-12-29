@@ -74,11 +74,9 @@ runners; ci-image-* labels do not isolate them. Superman matrix display names
 are not routes: names such as bootstrap (ubuntu-24.04-arm) can execute on
 self-hosted runners. Always inspect the actual runs-on labels and job runner.
 
-The current ARCH-006 implementation provides self-hosted -> GitHub-hosted AMD64
-overflow in this repository. A fleet -> Cloud Run AMD64 -> GitHub-hosted chain
-is not implemented here. It requires separate gcp-control credential isolation,
-stale-runner reconciliation, dedicated runner-group/workflow scoping, and an
-overflow ADR. Do not add gcp-x64-run to generic primary labels as a shortcut.
+Overflow order is self-hosted fleet, GitHub-hosted, Cloud Run (`gcp-x64-run`),
+then e2-micro (`gcp-x64-vm`). ARCH-009 keeps GCP labels opt-in on dedicated
+overflow jobs. Do not add gcp-x64-run to generic primary labels as a shortcut.
 
 macOS remains native and opt-in for Superman gates, Darwin-specific toolchain
 tests, and other macOS-compatible workloads. No macOS container image or job

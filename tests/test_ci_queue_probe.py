@@ -2,7 +2,7 @@
 
 The probe watches the run's self-hosted primary legs through the run's
 own jobs API and answers, per leg, one question: did the fleet serve it?
-The canonical hosted leg gates its work on `overflow_<key> != 'false'`,
+Overflow work gates on `overflow_<key> != 'false'`,
 so the probe's output polarity is the safety pin: only an observed
 `success` on the watched step may produce `false`, everything else
 converges on `true` — a missing or garbage output can only ever cost a
@@ -102,6 +102,19 @@ def test_a_repeated_leg_key_is_rejected(
             ["--step", "Test", "--leg", "311=A (self-hosted)", "--leg", "311=B (self-hosted)"]
         )
     assert "repeated: 311" in capsys.readouterr().err
+
+
+def test_default_grace_is_fifteen_minutes_and_configurable(monkeypatch) -> None:
+    monkeypatch.delenv("CI_OVERFLOW_GRACE_SECONDS", raising=False)
+    args = probe._parse_args(["--step", "Test", "--leg", "311=Test (self-hosted) (3.11)"])
+    assert args.grace == 900
+    monkeypatch.setenv("CI_OVERFLOW_GRACE_SECONDS", "720")
+    args = probe._parse_args(["--step", "Test", "--leg", "311=Test (self-hosted) (3.11)"])
+    assert args.grace == 720
+    args = probe._parse_args(
+        ["--step", "Test", "--leg", "311=Test (self-hosted) (3.11)", "--grace", "60"]
+    )
+    assert args.grace == 60
 
 
 @pytest.mark.parametrize(

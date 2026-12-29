@@ -491,12 +491,13 @@ for test/build/lint work, 40 minutes for the `*-overflow-probe` watchers, and
 
 ### Hybrid lanes and GitHub-hosted overflow
 
-Every Linux CI workflow uses the three-lane hybrid contract (ARCH-006): the
+Every Linux CI workflow uses the hybrid contract (ARCH-006, ARCH-009): the
 self-hosted fleet is the preferred primary pool (`[self-hosted, Linux]`), a
-parallel hosted probe (`ubuntu-24.04`) watches queue pickup and primary step
-completion via `tools/ci_queue_probe.py`, and the canonical required-check job
-runs on `ubuntu-24.04` only if the fleet did not serve the leg within the 60 s
-queue grace (or the fleet leg failed). The fleet heartbeat
+parallel self-hosted probe watches queue pickup and primary step completion
+via `tools/ci_queue_probe.py`. The required check always runs on the fleet.
+Overflow work prefers GitHub-hosted, then Cloud Run
+(`gcp-x64-run`), then the e2-micro (`gcp-x64-vm`). A healthy run boots no
+GitHub-hosted job. The fleet heartbeat
 (`runner-health.yml`) stays strictly self-hosted so it observes the real runner
 tiers rather than standing in for them.
 
@@ -558,9 +559,18 @@ when the runner should only see a single repository.
 > your labels can start landing on these new runners — a silent behavior
 > change for repos that did not ask for them. The default label set
 > (`self-hosted,linux,x64`) matches `RunnerConfig.runner_labels` in
-> `config.py` and intentionally omits `r3dlex-org` (per the 2026-12-22
-> routing decision, `r3dlex-org` is reserved as an explicit opt-in label
-> for approved merge-ready pools). Add a custom opt-in label via
+> `config.py` and intentionally omits `r3dlex-org` by default. Idle
+> x64-5..8 may receive `r3dlex-org` later with
+> `scripts/enable-x64-overflow-labels.sh` (dry-run by default, busy
+> runners skipped). Probe and GCP-watch jobs use `r3dlex-control`.
+> That label belongs only on runners that do not carry `Linux`;
+> `scripts/provision-control-runner-label.sh` refuses a Linux runner and
+> lists both org runners and repo-scoped runners for this repository.
+> A repo-scoped control runner with labels exactly `self-hosted,
+> r3dlex-control` is supported. The live one is `r3dlex-control-1`
+> (repo runner id 33). One control runner serializes the probes, which
+> is acceptable because they do not hold build slots. Register the
+> control runner separately, with the owner's OK. Add a custom opt-in label via
 > `RUNNER_LABELS` / `gh-runners labels` or isolate runners in a custom
 > `RUNNER_GROUP` when you need dedicated routing.
 

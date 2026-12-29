@@ -5,10 +5,10 @@ protection on `main` and the rollback snippet. It is the audit trail
 for the policy install that lands in Phase A.
 
 > **Protection requires the checks the workflows actually report.**
-> The `test` workflow's canonical job runs a Python-version matrix, so
-> GitHub reports the legs as `test (3.11)`, `test (3.12)` and
-> `test (3.13)` — a bare `test` check never exists and must not be
-> required. The 8 logical checks map to these 10 reported names:
+> The `test` workflow reports the required legs as `test (3.11)`,
+> `test (3.12)` and `test (3.13)` — a bare `test` check never exists and
+> must not be required. Those required checks always run; they are not
+> skipped on the fleet path. The 8 logical checks map to these 10 reported names:
 > `lint`, the three `test` legs, `coverage`, `build`, `archgate`,
 > `pr-issue-link`, `ty`, `deptry-pip-audit`.
 
