@@ -33,19 +33,19 @@ jobs:
         # archgate-runtime: bundled
         run: archgate check
 
-  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. Watches the primary leg below: `archgate check` is the
   # primary's LAST work step, so any earlier failure (checkout, setup
   # action) shows up as the watched step being skipped or never running,
   # and only a `success` on it proves the fleet served the leg.
-  # `ubuntu-24.04` routes hosted-only: no self-hosted runner in this org
-  # carries that label. `timeout-minutes` covers the primary's own 30m
+  # The probe runs on the fleet. `ubuntu-24.04` is reserved for hosted
+  # overflow work, because no self-hosted runner carries that label. `timeout-minutes` covers the primary's own 30m
   # lifetime plus the grace, retries, and polling headroom, because a served
   # leg is watched to completion.
   _archgate-overflow-probe:
     name: "archgate (overflow-probe)"
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -74,7 +74,7 @@ jobs:
         id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --step "archgate check" --leg "archgate=archgate (self-hosted)"
+        run: python3 tools/ci_queue_probe.py --grace 900 --step "archgate check" --leg "archgate=archgate (self-hosted)"
 
   _archgate-hosted:
     name: "archgate (hosted overflow)"
@@ -221,10 +221,12 @@ jobs:
 
   archgate:
     name: "archgate"
-    needs: [_archgate-overflow-probe, _archgate-hosted, _archgate-overflow-gcp-watch, _archgate-overflow-gcp-vm-watch]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 10
+    timeout-minutes: 160
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - name: Find the interpreter
@@ -242,13 +244,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 tools/ci_overflow_verdict.py \
-            --overflow "${{ needs._archgate-overflow-probe.outputs.overflow_archgate }}" \
-            --hosted-result "${{ needs._archgate-hosted.result }}" \
-            --hosted-executed "${{ needs._archgate-hosted.outputs.executed }}" \
-            --gcp-result "${{ needs._archgate-overflow-gcp-watch.outputs.result }}" \
-            --gcp-executed "${{ needs._archgate-overflow-gcp-watch.outputs.executed }}" \
-            --vm-result "${{ needs._archgate-overflow-gcp-vm-watch.outputs.result }}" \
-            --gcp-watch "${{ needs._archgate-overflow-gcp-watch.result }}" \
-            --vm-watch "${{ needs._archgate-overflow-gcp-vm-watch.result }}"
+            --primary "archgate (self-hosted)" \
+            --step "archgate check" \
+            --hosted-job "archgate (hosted overflow)" \
+            --gcp-job "archgate (gcp-x64-run overflow)" \
+            --vm-job "archgate (gcp-x64-vm overflow)" \
+            --grace 900

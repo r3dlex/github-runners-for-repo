@@ -22,7 +22,7 @@ const HOSTED_ONLY = "ubuntu-24.04";
 const HOSTED_ALIAS = "ubuntu-latest";
 const PRIMARY_LABELS = ["self-hosted", "Linux"];
 const NEVER_SKIPPED = "${{ !cancelled() }}";
-const MIN_PROBE_TIMEOUT_MINUTES = 40;
+const MIN_PROBE_TIMEOUT_MINUTES = 60;
 
 type Mapping = { [key: string]: YamlValue };
 
@@ -49,7 +49,7 @@ export default {
   rules: {
     "hybrid-lane-polarity": {
       description:
-        "Every CI workflow keeps the three-lane contract: a hosted-only probe that is never absorbed, a self-hosted primary nobody trusts, and a canonical required check gated on != 'false' that is never skipped (per ARCH-006)",
+        "Every CI workflow keeps the lane contract: a fleet probe that is never absorbed, a self-hosted primary nobody trusts, and a required check that always runs on the fleet (per ARCH-006)",
       severity: "error",
       async check(ctx) {
         for (const base of CI_WORKFLOWS) {
@@ -87,8 +87,8 @@ export default {
           }
 
           // The probe runs on the fleet so a healthy pool decides overflow
-          // without hosted minutes. A hosted rescue stands in when the probe
-          // cannot start. The probe must never be absorbed.
+          // without hosted minutes. There is no hosted rescue. The probe
+          // must never be absorbed.
           const probeRunsOn = probe["runs-on"];
           const probeLabels = Array.isArray(probeRunsOn) ? probeRunsOn : [probeRunsOn];
           if (JSON.stringify(probeLabels) !== JSON.stringify(PRIMARY_LABELS)) {
@@ -191,14 +191,11 @@ export default {
             const gcpId = `_${base}-overflow-gcp-run${suffix}`;
             const vmId = `_${base}-overflow-gcp-vm${suffix}`;
             const needs = canonicalJob.needs;
-            const needsIds = Array.isArray(needs) ? needs : [needs];
-            const gcpWatchId = gcpId.replace("-overflow-gcp-run", "-overflow-gcp-watch");
-            const vmWatchId = vmId.replace("-overflow-gcp-vm", "-overflow-gcp-vm-watch");
-            const requiredNeeds = [probeId, hostedId, gcpWatchId, vmWatchId];
-            if (JSON.stringify(needsIds) !== JSON.stringify(requiredNeeds)) {
+            const needsIds = needs === undefined ? [] : Array.isArray(needs) ? needs : [needs];
+            if (needsIds.includes(probeId) || needsIds.includes(primaryId)) {
               fail(
                 `the canonical ${canonicalId} needs ${JSON.stringify(needs ?? null)}`,
-                `The canonical must need ${requiredNeeds.join(", ")} and never the primary.`,
+                "The required check must not need the probe or the primary: a queued probe would hang it. Read the primary's served marker from the jobs API.",
               );
             }
             const canonicalIf = text(canonicalJob.if) ?? "";
@@ -244,10 +241,11 @@ export default {
             }
             const canonicalSteps = stepsOf(canonicalJob);
             const verdict = canonicalSteps.find((step) => text(step.name) === "Verdict");
-            if (!verdict || !(text(verdict.run) ?? "").includes("tools/ci_overflow_verdict.py")) {
+            const verdictRun = text(verdict?.run) ?? "";
+            if (!verdict || !verdictRun.includes("tools/ci_overflow_verdict.py") || !verdictRun.includes("--primary")) {
               fail(
-                "the canonical does not run tools/ci_overflow_verdict.py",
-                "Keep Verdict as the required check's decision step.",
+                "the canonical does not read the primary served marker",
+                "Run tools/ci_overflow_verdict.py --primary so the required check does not need the probe.",
               );
             }
           }

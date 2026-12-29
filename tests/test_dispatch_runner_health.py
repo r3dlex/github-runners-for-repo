@@ -148,6 +148,11 @@ def test_install_sandbox_writes_units_without_systemctl(tmp_path: Path) -> None:
     assert "User=root" not in service.read_text()
     assert env_file.is_file()
     assert env_file.stat().st_mode & 0o777 == 0o600
+    assert env_file.stat().st_uid == os.getuid()
+    assert (
+        f"User={os.environ.get('USER', '')}" in service.read_text()
+        or "User=" in service.read_text()
+    )
     assert "actions.runner" not in service.read_text()
 
 
@@ -155,6 +160,35 @@ def test_install_sandbox_refuses_live_paths(tmp_path: Path) -> None:
     env = os.environ.copy()
     env["SANDBOX"] = "1"
     env["SANDBOX_ROOT"] = "/etc/systemd/system"
+    completed = subprocess.run(
+        ["bash", str(INSTALL)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert completed.returncode != 0
+    assert "live path" in completed.stderr
+
+
+def test_install_sandbox_refuses_a_symlink_and_dotdot_onto_a_live_path(tmp_path: Path) -> None:
+    link = tmp_path / "live-link"
+    link.symlink_to("/etc/systemd/system")
+    env = os.environ.copy()
+    env["SANDBOX"] = "1"
+    env["SANDBOX_ROOT"] = str(link)
+    completed = subprocess.run(
+        ["bash", str(INSTALL)],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert completed.returncode != 0
+    assert "live path" in completed.stderr
+
+    climb = "/".join([".."] * len(tmp_path.resolve().parts))
+    env["SANDBOX_ROOT"] = f"{tmp_path}/nested/{climb}/etc/systemd/system"
     completed = subprocess.run(
         ["bash", str(INSTALL)],
         check=False,

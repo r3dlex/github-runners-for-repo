@@ -49,19 +49,19 @@ jobs:
           GITHUB_ISSUE_STATE: ${{ steps.state.outputs.issue_state }}
         run: python tools/check_pr_link.py
 
-  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. Watches the primary leg below: `Run check_pr_link.py` is the
   # primary's LAST work step, so any earlier failure (issue-state lookup,
   # setup-python) shows up as the watched step being skipped or
   # never running, and only a `success` on it proves the fleet served the
-  # leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner in this
-  # org carries that label. `timeout-minutes` covers the primary's own 30m
+  # leg. The probe runs on the fleet. `ubuntu-24.04` is reserved for hosted
+  # overflow work. `timeout-minutes` covers the primary's own 30m
   # lifetime plus the grace, retries, and polling headroom, because a served
   # leg is watched to completion.
   _pr-issue-link-overflow-probe:
     name: "pr-issue-link (overflow-probe)"
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -90,7 +90,7 @@ jobs:
         id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --step "Run check_pr_link.py" --leg "pr-issue-link=pr-issue-link (self-hosted)"
+        run: python3 tools/ci_queue_probe.py --grace 900 --step "Run check_pr_link.py" --leg "pr-issue-link=pr-issue-link (self-hosted)"
 
   _pr-issue-link-hosted:
     name: "pr-issue-link (hosted overflow)"
@@ -321,10 +321,12 @@ jobs:
 
   pr-issue-link:
     name: "pr-issue-link"
-    needs: [_pr-issue-link-overflow-probe, _pr-issue-link-hosted, _pr-issue-link-overflow-gcp-watch, _pr-issue-link-overflow-gcp-vm-watch]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 10
+    timeout-minutes: 160
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - name: Find the interpreter
@@ -342,13 +344,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 tools/ci_overflow_verdict.py \
-            --overflow "${{ needs._pr-issue-link-overflow-probe.outputs.overflow_pr-issue-link }}" \
-            --hosted-result "${{ needs._pr-issue-link-hosted.result }}" \
-            --hosted-executed "${{ needs._pr-issue-link-hosted.outputs.executed }}" \
-            --gcp-result "${{ needs._pr-issue-link-overflow-gcp-watch.outputs.result }}" \
-            --gcp-executed "${{ needs._pr-issue-link-overflow-gcp-watch.outputs.executed }}" \
-            --vm-result "${{ needs._pr-issue-link-overflow-gcp-vm-watch.outputs.result }}" \
-            --gcp-watch "${{ needs._pr-issue-link-overflow-gcp-watch.result }}" \
-            --vm-watch "${{ needs._pr-issue-link-overflow-gcp-vm-watch.result }}"
+            --primary "pr-issue-link (self-hosted)" \
+            --step "Run check_pr_link.py" \
+            --hosted-job "pr-issue-link (hosted overflow)" \
+            --gcp-job "pr-issue-link (gcp-x64-run overflow)" \
+            --vm-job "pr-issue-link (gcp-x64-vm overflow)" \
+            --grace 900

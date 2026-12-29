@@ -6,8 +6,8 @@ contract also need pnpm 12.29.0, biome, tsrs, trivy, Deno, and (on Linux
 x64) the Python `jsonschema` package. Two Superman path variables are checked
 for presence in the job environment and, when the job does not export them,
 in the runner `.env` file. The check reports presence only and never prints
-their values. A job that simply does not export SUPERMAN_* is not failed
-for that reason alone.
+their values. The check fails when a name is absent from both the job
+environment and the runner `.env`.
 
 The extra tools are required on the linux-x64 heartbeat tier. The
 arm64-mini containers ship almost no host toolchain, so applying the x64
@@ -106,10 +106,17 @@ def _runner_env_keys(runner_env_path: str | None = None) -> set[str]:
     if runner_env_path:
         candidates.append(runner_env_path)
     else:
-        for key in ("RUNNER_TEMP", "GITHUB_WORKSPACE"):
-            root = os.environ.get(key)
-            if root:
-                candidates.append(str(Path(root).resolve().parent / ".env"))
+        runner_temp = os.environ.get("RUNNER_TEMP")
+        if runner_temp:
+            # RUNNER_TEMP is <runner-home>/_work/_temp.
+            candidates.append(str(Path(runner_temp).resolve().parent.parent / ".env"))
+        workspace = os.environ.get("GITHUB_WORKSPACE")
+        if workspace:
+            here = Path(workspace).resolve()
+            for parent in (here, *here.parents):
+                if (parent / ".runner").is_file() or (parent / ".env").is_file():
+                    candidates.append(str(parent / ".env"))
+                    break
         candidates.append(str(Path.cwd() / ".env"))
     keys: set[str] = set()
     for candidate in candidates:
@@ -142,9 +149,7 @@ def check_env_present(
     keys = runner_keys if runner_keys is not None else _runner_env_keys()
     if name in keys:
         return None
-    # The heartbeat job often does not inherit Superman host variables.
-    # Absence from this job alone is not a failure.
-    return None
+    return f"{name} is absent from the job environment and the runner .env"
 
 
 def evaluate_tier(
@@ -153,6 +158,7 @@ def evaluate_tier(
     env: Mapping[str, str] | None = None,
     which: Callable[[str], str | None] | None = None,
     run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    runner_keys: set[str] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     if tier != LINUX_X64_TIER:
@@ -169,7 +175,8 @@ def evaluate_tier(
     jsonschema_error = check_jsonschema_import(run=run)
     if jsonschema_error:
         errors.append(jsonschema_error)
-    runner_keys = _runner_env_keys()
+    if runner_keys is None:
+        runner_keys = _runner_env_keys() if env is None else set()
     for name in PRESENCE_ENV_VARS:
         env_error = check_env_present(name, env, runner_keys)
         if env_error:
@@ -178,8 +185,6 @@ def evaluate_tier(
             print(f"{name}: present")
         elif name in runner_keys:
             print(f"{name}: present")
-        else:
-            print(f"{name}: not exported to this job")
     return errors
 
 

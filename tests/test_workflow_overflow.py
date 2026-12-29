@@ -86,8 +86,8 @@ def test_required_checks_always_run_on_the_fleet() -> None:
         assert _JOB_IF.findall(canonical) == ["${{ !cancelled() }}"]
         assert _single_runs_on(canonical) == "[self-hosted, Linux]"
         assert "tools/ci_overflow_verdict.py" in canonical
-        needs = _NEEDS.findall(canonical)[0]
-        assert "overflow-rescue" not in needs
+        assert "--primary" in canonical
+        assert _NEEDS.findall(canonical) == []
         assert "ubuntu-24.04" not in _single_runs_on(canonical)
 
     blocks = _job_blocks(_workflow_text("test.yml"))
@@ -96,6 +96,8 @@ def test_required_checks_always_run_on_the_fleet() -> None:
         assert _job_name(canonical) == f"test ({version})"
         assert _JOB_IF.findall(canonical) == ["${{ !cancelled() }}"]
         assert _single_runs_on(canonical) == "[self-hosted, Linux]"
+        assert _NEEDS.findall(canonical) == []
+        assert "--primary" in canonical
 
 
 def test_gcp_lanes_do_not_rerun_a_real_hosted_failure() -> None:

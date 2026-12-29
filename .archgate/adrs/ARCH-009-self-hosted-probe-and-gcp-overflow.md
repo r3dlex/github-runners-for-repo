@@ -3,7 +3,7 @@ id: ARCH-009
 title: Self-hosted overflow probe, 15-minute heartbeat dispatch, GCP last-resort overflow
 domain: governance
 rules: true
-files: [".github/workflows/*.yml", "tools/ci_overflow_rescue.py", "tools/ci_overflow_verdict.py", "tools/check_runner_tooling.py", "scripts/dispatch-runner-health.sh", "tests/test_workflow_overflow.py"]
+files: [".github/workflows/*.yml", "tools/ci_queue_probe.py", "tools/ci_overflow_verdict.py", "tools/check_runner_tooling.py", "scripts/dispatch-runner-health.sh", "tests/test_workflow_overflow.py"]
 ---
 
 # ARCH-009 — Self-hosted overflow probe and ordered last-resort lanes

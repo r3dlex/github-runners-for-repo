@@ -60,19 +60,19 @@ jobs:
           path: dist/
           overwrite: true
 
-  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. Watches the primary leg below: `Upload dist-fleet artifact` is
   # the primary's LAST work step, so any earlier failure (uv build, install
   # steps, entry-point check, upload) shows up as the watched step being
   # skipped or never running, and only a `success` on it proves the fleet
-  # served the leg. `ubuntu-24.04` routes hosted-only: no self-hosted runner
-  # in this org carries that label. `timeout-minutes` covers the primary's
+  # served the leg. The probe runs on the fleet. `ubuntu-24.04` is reserved
+  # for hosted overflow work, because no self-hosted runner carries that label. `timeout-minutes` covers the primary's
   # own 30m lifetime plus the grace, retries, and polling headroom, because a
   # served leg is watched to completion.
   _build-overflow-probe:
     name: "build (overflow-probe)"
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -101,7 +101,7 @@ jobs:
         id: queue
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --step "Upload dist-fleet artifact" --leg "build=Build (self-hosted)"
+        run: python3 tools/ci_queue_probe.py --grace 900 --step "Upload dist-fleet artifact" --leg "build=Build (self-hosted)"
 
   _build-hosted:
     name: "build (hosted overflow)"
@@ -344,10 +344,12 @@ jobs:
 
   build:
     name: "build"
-    needs: [_build-overflow-probe, _build-hosted, _build-overflow-gcp-watch, _build-overflow-gcp-vm-watch]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 10
+    timeout-minutes: 160
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - name: Find the interpreter
@@ -365,13 +367,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 tools/ci_overflow_verdict.py \
-            --overflow "${{ needs._build-overflow-probe.outputs.overflow_build }}" \
-            --hosted-result "${{ needs._build-hosted.result }}" \
-            --hosted-executed "${{ needs._build-hosted.outputs.executed }}" \
-            --gcp-result "${{ needs._build-overflow-gcp-watch.outputs.result }}" \
-            --gcp-executed "${{ needs._build-overflow-gcp-watch.outputs.executed }}" \
-            --vm-result "${{ needs._build-overflow-gcp-vm-watch.outputs.result }}" \
-            --gcp-watch "${{ needs._build-overflow-gcp-watch.result }}" \
-            --vm-watch "${{ needs._build-overflow-gcp-vm-watch.result }}"
+            --primary "Build (self-hosted)" \
+            --step "Upload dist-fleet artifact" \
+            --hosted-job "build (hosted overflow)" \
+            --gcp-job "build (gcp-x64-run overflow)" \
+            --vm-job "build (gcp-x64-vm overflow)" \
+            --grace 900

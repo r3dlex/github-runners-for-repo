@@ -4,7 +4,7 @@ export default {
   rules: {
     "self-hosted-probe-and-gcp-overflow": {
       description:
-        "Heartbeat stays self-hosted, records the x64 tooling check, and overflow rescue stays hosted-only (per ARCH-009)",
+        "Heartbeat stays self-hosted and records the x64 tooling check (per ARCH-009)",
       severity: "error",
       async check(ctx) {
         const heartbeat = await ctx.readFile(".github/workflows/runner-health.yml");

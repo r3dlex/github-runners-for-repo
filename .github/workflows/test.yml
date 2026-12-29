@@ -57,18 +57,17 @@ jobs:
       - name: Test
         run: uv run pytest
 
-  # Hosted overflow probe — see tools/ci_queue_probe.py for the full
+  # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. It starts in PARALLEL with the primary and watches every
   # `Test (self-hosted) (<version>)` leg through the run's own jobs API:
   #
   #   the fleet served a leg and its `Test` step concluded success
-  #     -> overflow_<key>=false: the canonical leg below SKIPS its work and
-  #        the fleet's result is what the required check reports.
-  #   a leg is still queued when the 60s grace ends, its `Test` step failed
+  #     -> overflow_<key>=false: overflow work is skipped and the fleet's
+  #        result is what the required check reports.
+  #   a leg is still queued when the 900s grace ends, its `Test` step failed
   #   or was skipped, it never appeared, the watcher budget is exhausted
   #   or the API is unreachable
-  #     -> overflow_<key>=true (or missing): the canonical leg RERUNS the
-  #        work on GitHub-hosted infrastructure.
+  #     -> overflow_<key>=true (or missing): overflow work reruns the leg.
   #
   # The canonical conditions are inverted on purpose (`!= 'false'`), so a
   # missing or unreadable probe output can only ever cost a hosted rerun —
@@ -77,17 +76,15 @@ jobs:
   # counts as successful, and skipping the canonical would be exactly the
   # vacuous green this lane exists to make impossible.
   #
-  # `ubuntu-24.04` is deliberate. The X64 and ARM64-standard pools carry
-  # `ubuntu-latest`, so anything routed on that label can bounce back onto
-  # self-hosted; no self-hosted runner carries `ubuntu-24.04`, which keeps
-  # this lane — and the canonical below — hosted-only, with the hosted
-  # minutes predictable. `timeout-minutes` covers the primary's own 30m
-  # lifetime plus the grace, retries, and polling headroom, because the probe
-  # watches a served leg to completion.
+  # The probe itself runs on `[self-hosted, Linux]`. `ubuntu-24.04` is
+  # reserved for hosted overflow work: no self-hosted runner carries that
+  # label, so overflow cannot bounce back onto the fleet. `timeout-minutes`
+  # covers the primary's own 30m lifetime plus the grace, retries, and
+  # polling headroom, because the probe watches a served leg to completion.
   _test-overflow-probe:
     name: "test (overflow-probe)"
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 40
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -123,7 +120,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 tools/ci_queue_probe.py \
+          python3 tools/ci_queue_probe.py --grace 900 \
             --step "Test" \
             --leg "311=Test (self-hosted) (3.11)" \
             --leg "312=Test (self-hosted) (3.12)" \
@@ -596,10 +593,12 @@ jobs:
 
   test-311:
     name: "test (3.11)"
-    needs: [_test-overflow-probe, _test-hosted-311, _test-overflow-gcp-watch-311, _test-overflow-gcp-vm-watch-311]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 10
+    timeout-minutes: 160
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - name: Find the interpreter
@@ -617,22 +616,24 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 tools/ci_overflow_verdict.py \
-            --overflow "${{ needs._test-overflow-probe.outputs.overflow_311 }}" \
-            --hosted-result "${{ needs._test-hosted-311.result }}" \
-            --hosted-executed "${{ needs._test-hosted-311.outputs.executed }}" \
-            --gcp-result "${{ needs._test-overflow-gcp-watch-311.outputs.result }}" \
-            --gcp-executed "${{ needs._test-overflow-gcp-watch-311.outputs.executed }}" \
-            --vm-result "${{ needs._test-overflow-gcp-vm-watch-311.outputs.result }}" \
-            --gcp-watch "${{ needs._test-overflow-gcp-watch-311.result }}" \
-            --vm-watch "${{ needs._test-overflow-gcp-vm-watch-311.result }}"
+            --primary "Test (self-hosted) (3.11)" \
+            --step "Test" \
+            --hosted-job "test (hosted overflow) (3.11)" \
+            --gcp-job "test (gcp-x64-run overflow) (3.11)" \
+            --vm-job "test (gcp-x64-vm overflow) (3.11)" \
+            --grace 900
   test-312:
     name: "test (3.12)"
-    needs: [_test-overflow-probe, _test-hosted-312, _test-overflow-gcp-watch-312, _test-overflow-gcp-vm-watch-312]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 10
+    timeout-minutes: 160
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - name: Find the interpreter
@@ -650,22 +651,24 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 tools/ci_overflow_verdict.py \
-            --overflow "${{ needs._test-overflow-probe.outputs.overflow_312 }}" \
-            --hosted-result "${{ needs._test-hosted-312.result }}" \
-            --hosted-executed "${{ needs._test-hosted-312.outputs.executed }}" \
-            --gcp-result "${{ needs._test-overflow-gcp-watch-312.outputs.result }}" \
-            --gcp-executed "${{ needs._test-overflow-gcp-watch-312.outputs.executed }}" \
-            --vm-result "${{ needs._test-overflow-gcp-vm-watch-312.outputs.result }}" \
-            --gcp-watch "${{ needs._test-overflow-gcp-watch-312.result }}" \
-            --vm-watch "${{ needs._test-overflow-gcp-vm-watch-312.result }}"
+            --primary "Test (self-hosted) (3.12)" \
+            --step "Test" \
+            --hosted-job "test (hosted overflow) (3.12)" \
+            --gcp-job "test (gcp-x64-run overflow) (3.12)" \
+            --vm-job "test (gcp-x64-vm overflow) (3.12)" \
+            --grace 900
   test-313:
     name: "test (3.13)"
-    needs: [_test-overflow-probe, _test-hosted-313, _test-overflow-gcp-watch-313, _test-overflow-gcp-vm-watch-313]
     if: ${{ !cancelled() }}
     runs-on: [self-hosted, Linux]
-    timeout-minutes: 10
+    timeout-minutes: 160
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - name: Find the interpreter
@@ -683,13 +686,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Verdict
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 tools/ci_overflow_verdict.py \
-            --overflow "${{ needs._test-overflow-probe.outputs.overflow_313 }}" \
-            --hosted-result "${{ needs._test-hosted-313.result }}" \
-            --hosted-executed "${{ needs._test-hosted-313.outputs.executed }}" \
-            --gcp-result "${{ needs._test-overflow-gcp-watch-313.outputs.result }}" \
-            --gcp-executed "${{ needs._test-overflow-gcp-watch-313.outputs.executed }}" \
-            --vm-result "${{ needs._test-overflow-gcp-vm-watch-313.outputs.result }}" \
-            --gcp-watch "${{ needs._test-overflow-gcp-watch-313.result }}" \
-            --vm-watch "${{ needs._test-overflow-gcp-vm-watch-313.result }}"
+            --primary "Test (self-hosted) (3.13)" \
+            --step "Test" \
+            --hosted-job "test (hosted overflow) (3.13)" \
+            --gcp-job "test (gcp-x64-run overflow) (3.13)" \
+            --vm-job "test (gcp-x64-vm overflow) (3.13)" \
+            --grace 900

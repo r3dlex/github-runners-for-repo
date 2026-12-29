@@ -778,12 +778,12 @@ full leg set per matrix entry):
   from failing the run; nothing may trust the job result the flag produces,
   which is why the probe reads STEP conclusions from the jobs API instead.
 - The PROBE `_X-overflow-probe` on `[self-hosted, Linux]` — a tiny fleet job
-  (`timeout-minutes: 40`, `permissions: contents: read + actions: read`, never
+  (`timeout-minutes: 60`, `permissions: contents: read + actions: read`, never
   `continue-on-error`) that starts IN PARALLEL with the primary and runs
   `tools/ci_queue_probe.py` (stdlib-only) to watch every primary leg through
   the run's own jobs API. There is no hosted rescue: if the fleet probe
   cannot start, the required check fails closed rather than booting a
-  hosted job on the healthy path. Per leg: queued past the 60s grace →
+  hosted job on the healthy path. Per leg: queued past the 900s grace →
   overflow; the primary's LAST work step concluded success →
   `overflow_<key>=false`; otherwise `overflow_<key>=true`. It always exits 0.
   Its step (`id: queue`) writes the decisions into `$GITHUB_OUTPUT` and
@@ -794,48 +794,51 @@ full leg set per matrix entry):
   watchdogs fail closed if a GCP job has not started within 600s.
 - The CANONICAL required check keeps its display name, runs
   `if: ${{ !cancelled() }}` on `[self-hosted, Linux]`, and reports the
-  verdict from `tools/ci_overflow_verdict.py`. It is never skipped. A
-  healthy fleet path boots zero GitHub-hosted jobs.
+  verdict from `tools/ci_overflow_verdict.py`. It does not need the probe.
+  It is never skipped. A healthy fleet path boots zero GitHub-hosted jobs.
 
 Keep these invariants: the required check always runs, the probe always
 exits 0, and overflow work is skipped when the probe said `false`.
 
 Routing invariants: `ubuntu-24.04` is hosted-only on purpose — no self-hosted
-runner carries that label (verified against the live org), so the probe and
-the canonical can never bounce back onto the fleet. The minis deliberately do
+runner carries that label (verified against the live org), so overflow work
+cannot bounce back onto the fleet. The probe and the required check run on
+`[self-hosted, Linux]`. The minis deliberately do
 not carry `ubuntu-latest` (the X64 and ARM64-standard pools do), so
 `[self-hosted, Linux]` is the label set every Linux tier matches; the minis
-ship no host Python, but the workflow steps self-provision via uv. A healthy
+ship no host Python, but the workflow steps self-provision via uv. A quiet
 fleet picks jobs up in seconds (median 2s, p95 4s measured over 300
-dispatches) — 60 seconds of queue silence is a wedged fleet, not a hiccup, and
-a queue is NOT bounded by `timeout-minutes`, because the clock only starts
-when the job STARTS. A takeover is not a cancellation: GitHub offers no
-per-job cancel, so the queued primary still runs when a runner frees and the
-leg is executed twice — overflow **adds** fleet load. It never hides a
-failure: the probe answers only "did the fleet serve the leg in time".
+dispatches). A full pull-request push is different: every workflow starts a
+probe and a primary together, and on 29 Dec 2026 some primaries stayed
+queued for about 90–150s before the fleet served them, and the 60s grace
+booted hosted overflow for work the fleet then served. The grace is 900s
+and configurable with `CI_OVERFLOW_GRACE_SECONDS`, so a late primary can
+finish on the fleet before hosted starts. The required check does not need
+the probe: it reads the primary's last step as the served marker and fails
+closed if neither the fleet nor an overflow lane serves the leg. A queue is NOT bounded by `timeout-minutes`,
+because the clock only starts when the job STARTS. A takeover is not a
+cancellation: GitHub offers no per-job cancel, so the queued primary still
+runs when a runner frees and the leg is executed twice — overflow **adds**
+fleet load. It never hides a failure: the probe answers only "did the fleet
+serve the leg in time".
 
 What the lanes cost, so nobody is surprised by the bill or the queue:
 
-- **Hosted minutes on every push, even when the fleet serves everything.**
-  The probe watches for the primary's full runtime (≈3 min for `test`) and
-  each of the 11 canonical jobs boots a hosted runner just to evaluate
-  `Route`: ≈9 hosted wall-clock minutes, ≈23 billable minutes per push
-  with zero hosted work. Free here (public repository); in a private repo it
-  counts against the included minutes.
-- **Hosted is a hard dependency.** No fleet runner carries `ubuntu-24.04`,
-  so if hosted cannot start, every required check goes red with a healthy
-  fleet. Adopting the pattern in a private repo (#38, #21) must choose that
-  consciously. The trade-offs are recorded in ARCH-006.
+- **A healthy fleet path boots zero GitHub-hosted jobs.** The probe and the
+  required check run on the fleet. Hosted minutes are spent only when the
+  probe did not see the fleet serve the leg in time, or the fleet leg failed.
+- **The required check depends on a fleet runner.** It does not need the
+  probe. If neither the fleet nor an overflow lane serves the leg before
+  the deadline, the check fails closed. It does not boot a hosted rescue.
 
 GitHub-hosted runners are available again for private repositories in
 this org — the Actions spending limit that once failed every hosted job
 with "The job was not started because recent account payments have
 failed or your spending limit needs to be increased." is now paid, and
-those hosted minutes are exactly what the hybrid lanes above spend as
-timed overflow. The self-hosted fleet stays the preferred pool: the
-hosted probe and canonical only ever take the work when the fleet could
-not serve a leg in time (or the leg failed on the fleet), never as the
-default.
+those hosted minutes are what the overflow lane spends after the fleet.
+The self-hosted fleet stays the preferred pool: hosted overflow runs only
+when the fleet could not serve a leg in time, or the leg failed on the
+fleet.
 
 ## CI image publishing
 
