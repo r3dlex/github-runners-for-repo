@@ -39,6 +39,7 @@ APPLY="$apply" \
 python3 - <<'PY'
 import json
 import os
+import sys
 import urllib.error
 import urllib.request
 
@@ -65,8 +66,11 @@ def list_runners(scope: str, url: str) -> list[dict]:
     try:
         payload = call("GET", url)
     except urllib.error.HTTPError as error:
-        print(f"{scope}: listing failed ({error.code})")
-        return []
+        print(f"{scope}: listing failed ({error.code})", file=sys.stderr)
+        raise SystemExit(1) from error
+    except urllib.error.URLError as error:
+        print(f"{scope}: listing failed ({error.reason})", file=sys.stderr)
+        raise SystemExit(1) from error
     runners = payload.get("runners") or []
     print(f"{scope}: {len(runners)} runner(s)")
     return runners

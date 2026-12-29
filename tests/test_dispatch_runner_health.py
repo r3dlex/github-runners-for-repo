@@ -341,3 +341,71 @@ def test_control_label_script_refuses_linux_runners_and_keeps_token_off_argv() -
     assert not any(
         "/repos/" in path and path.endswith("/labels") for path in _ControlHandler.posted
     )
+
+
+class _ListingFailureHandler(BaseHTTPRequestHandler):
+    fail_scope = "repo"
+
+    def log_message(self, *_args) -> None:
+        return
+
+    def do_GET(self) -> None:  # noqa: N802
+        repo_request = "/repos/" in self.path
+        if (self.fail_scope == "repo" and repo_request) or (
+            self.fail_scope == "org" and not repo_request
+        ):
+            self.send_response(403)
+            self.end_headers()
+            return
+        runners = [
+            {
+                "id": 1,
+                "name": "r3dlex-linux-x64-1",
+                "busy": False,
+                "labels": [{"name": "self-hosted"}, {"name": "Linux"}],
+            }
+        ]
+        body = json.dumps({"runners": runners}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def _run_control_script(handler: type[BaseHTTPRequestHandler]) -> subprocess.CompletedProcess[str]:
+    server = HTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        env = os.environ.copy()
+        env["GH_TOKEN"] = "super-secret-token"
+        env["GH_API"] = f"http://{host}:{port}"
+        return subprocess.run(
+            ["bash", str(CONTROL)],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    finally:
+        server.shutdown()
+
+
+def test_control_label_script_fails_when_repo_listing_fails() -> None:
+    _ListingFailureHandler.fail_scope = "repo"
+    completed = _run_control_script(_ListingFailureHandler)
+    assert completed.returncode != 0
+    assert "repo: listing failed (403)" in completed.stderr
+    assert "super-secret-token" not in completed.stdout
+    assert "super-secret-token" not in completed.stderr
+
+
+def test_control_label_script_fails_when_org_listing_fails() -> None:
+    _ListingFailureHandler.fail_scope = "org"
+    completed = _run_control_script(_ListingFailureHandler)
+    assert completed.returncode != 0
+    assert "org: listing failed (403)" in completed.stderr
+    assert "super-secret-token" not in completed.stdout
+    assert "super-secret-token" not in completed.stderr
