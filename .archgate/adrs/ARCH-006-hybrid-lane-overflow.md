@@ -3,7 +3,7 @@ id: ARCH-006
 title: Hybrid lanes — a required check is served by the fleet or overflowed to hosted
 domain: governance
 rules: true
-files: [".github/workflows/*.yml", "tools/ci_queue_probe.py", "tests/test_workflow_overflow.py", "tests/test_ci_queue_probe.py"]
+files: [".github/workflows/*.yml", ".github/actions/**", "tools/ci_queue_probe.py", "tools/ci_overflow_verdict.py", "tests/test_workflow_overflow.py", "tests/test_ci_queue_probe.py"]
 ---
 
 # ARCH-006 — Hybrid lanes: self-hosted preferred, hosted minutes as timed overflow
@@ -49,6 +49,13 @@ three lanes per leg:
    the primary's last step as the served marker and fails closed if
    neither the fleet nor an overflow lane serves the leg. Overflow work
    is skipped when the probe said `false`.
+
+The repeated probe and verdict steps are implemented by the local composite
+actions `.github/actions/ci-queue-probe` and
+`.github/actions/ci-overflow-verdict` (issue #97). Each calling workflow keeps
+its checkout, job-level lane contract, required-check name, outputs, and
+workflow-specific primary work steps. This is local deduplication only; it
+does not create a cross-repo reusable workflow or change routing.
 
 Per leg the probe writes `overflow_<key>=false` **only** when the primary's
 last step concluded `success`; it writes `true` when the leg was still
@@ -141,7 +148,9 @@ required-check names — the branch-protection contract — do not change.
   check stays pending rather than passing.
 - A pull request starts a primary, a probe, hosted overflow, two GCP
   overflow jobs, and two GCP watch jobs per workflow, plus three test
-  legs. The pattern is per-repository YAML with no reusable component yet.
+  legs. The probe and canonical verdict implementations are shared through
+  local composite actions; primary workloads and job-level lane contracts
+  remain explicit in each calling workflow.
 
 **Risks:** a pickup slower than the grace takes a healthy leg over
 (observable in the probe's log as `overflow_<key>=true` on a leg that then

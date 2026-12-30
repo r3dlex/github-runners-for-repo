@@ -64,27 +64,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Queue probe
         id: queue
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --grace 900 --step "Coverage threshold drift guard (AC-22)" --leg "coverage=Coverage (self-hosted)"
+        uses: ./.github/actions/ci-queue-probe
+        with:
+          watched-step: "Coverage threshold drift guard (AC-22)"
+          legs: "coverage=Coverage (self-hosted)"
 
   _coverage-hosted:
     name: "coverage (hosted overflow)"
@@ -282,27 +267,12 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+
       - name: Verdict
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/ci_overflow_verdict.py --once \
-            --primary "Coverage (self-hosted)" \
-            --step "Coverage threshold drift guard (AC-22)" \
-            --hosted-job "coverage (hosted overflow)" \
-            --gcp-job "coverage (gcp-x64-run overflow)" \
-            --vm-job "coverage (gcp-x64-vm overflow)"
+        uses: ./.github/actions/ci-overflow-verdict
+        with:
+          primary-job: "Coverage (self-hosted)"
+          watched-step: "Coverage threshold drift guard (AC-22)"
+          hosted-job: "coverage (hosted overflow)"
+          gcp-job: "coverage (gcp-x64-run overflow)"
+          vm-job: "coverage (gcp-x64-vm overflow)"

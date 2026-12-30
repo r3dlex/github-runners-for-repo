@@ -70,27 +70,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Queue probe
         id: queue
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --grace 900 --step "Run check_pr_link.py" --leg "pr-issue-link=pr-issue-link (self-hosted)"
+        uses: ./.github/actions/ci-queue-probe
+        with:
+          watched-step: "Run check_pr_link.py"
+          legs: "pr-issue-link=pr-issue-link (self-hosted)"
 
   _pr-issue-link-hosted:
     name: "pr-issue-link (hosted overflow)"
@@ -330,27 +315,12 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+
       - name: Verdict
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/ci_overflow_verdict.py --once \
-            --primary "pr-issue-link (self-hosted)" \
-            --step "Run check_pr_link.py" \
-            --hosted-job "pr-issue-link (hosted overflow)" \
-            --gcp-job "pr-issue-link (gcp-x64-run overflow)" \
-            --vm-job "pr-issue-link (gcp-x64-vm overflow)"
+        uses: ./.github/actions/ci-overflow-verdict
+        with:
+          primary-job: "pr-issue-link (self-hosted)"
+          watched-step: "Run check_pr_link.py"
+          hosted-job: "pr-issue-link (hosted overflow)"
+          gcp-job: "pr-issue-link (gcp-x64-run overflow)"
+          vm-job: "pr-issue-link (gcp-x64-vm overflow)"
