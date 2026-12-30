@@ -81,27 +81,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Queue probe
         id: queue
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --grace 900 --step "Upload dist-fleet artifact" --leg "build=Build (self-hosted)"
+        uses: ./.github/actions/ci-queue-probe
+        with:
+          watched-step: "Upload dist-fleet artifact"
+          legs: "build=Build (self-hosted)"
 
   _build-hosted:
     name: "build (hosted overflow)"
@@ -353,27 +338,12 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+
       - name: Verdict
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/ci_overflow_verdict.py --once \
-            --primary "Build (self-hosted)" \
-            --step "Upload dist-fleet artifact" \
-            --hosted-job "build (hosted overflow)" \
-            --gcp-job "build (gcp-x64-run overflow)" \
-            --vm-job "build (gcp-x64-vm overflow)"
+        uses: ./.github/actions/ci-overflow-verdict
+        with:
+          primary-job: "Build (self-hosted)"
+          watched-step: "Upload dist-fleet artifact"
+          hosted-job: "build (hosted overflow)"
+          gcp-job: "build (gcp-x64-run overflow)"
+          vm-job: "build (gcp-x64-vm overflow)"

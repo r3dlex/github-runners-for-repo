@@ -1,0 +1,63 @@
+name: CI overflow verdict
+description: >-
+  Read the primary and overflow lane results once and return the fail-closed
+  canonical verdict. The calling job must check out the repository first.
+
+inputs:
+  primary-job:
+    description: Display name of the primary self-hosted job.
+    required: true
+  watched-step:
+    description: The primary job's last work step.
+    required: true
+  hosted-job:
+    description: Display name of the GitHub-hosted overflow job.
+    required: true
+  gcp-job:
+    description: Display name of the Cloud Run overflow job.
+    required: true
+  vm-job:
+    description: Display name of the e2-micro overflow job.
+    required: true
+  python-version:
+    description: Interpreter used only when the runner has no python3.
+    default: "3.12"
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - name: Find the interpreter
+      id: interpreter
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v python3 >/dev/null 2>&1; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "present=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install an interpreter where the runner ships none
+      if: steps.interpreter.outputs.present == 'false'
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Verdict
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        PRIMARY_JOB: ${{ inputs.primary-job }}
+        WATCHED_STEP: ${{ inputs.watched-step }}
+        HOSTED_JOB: ${{ inputs.hosted-job }}
+        GCP_JOB: ${{ inputs.gcp-job }}
+        VM_JOB: ${{ inputs.vm-job }}
+      run: |
+        set -euo pipefail
+        python3 tools/ci_overflow_verdict.py --once \
+          --primary "$PRIMARY_JOB" \
+          --step "$WATCHED_STEP" \
+          --hosted-job "$HOSTED_JOB" \
+          --gcp-job "$GCP_JOB" \
+          --vm-job "$VM_JOB"

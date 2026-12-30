@@ -24,6 +24,10 @@ const PRIMARY_LABELS = ["self-hosted", "Linux"];
 const CONTROL_LABELS = ["self-hosted", "r3dlex-control"];
 const NEVER_SKIPPED = "${{ !cancelled() }}";
 const MIN_PROBE_TIMEOUT_MINUTES = 60;
+const PROBE_ACTION = "./.github/actions/ci-queue-probe";
+const VERDICT_ACTION = "./.github/actions/ci-overflow-verdict";
+const PROBE_ACTION_PATH = ".github/actions/ci-queue-probe/action.yml";
+const VERDICT_ACTION_PATH = ".github/actions/ci-overflow-verdict/action.yml";
 
 type Mapping = { [key: string]: YamlValue };
 
@@ -53,6 +57,18 @@ export default {
         "Every CI workflow keeps the lane contract: a fleet probe that is never absorbed, a self-hosted primary nobody trusts, and a required check that always runs on the fleet (per ARCH-006)",
       severity: "error",
       async check(ctx) {
+        const probeAction = await ctx
+          .readYAML(PROBE_ACTION_PATH)
+          .then((result) => mapping(result.content))
+          .catch(() => null);
+        const verdictAction = await ctx
+          .readYAML(VERDICT_ACTION_PATH)
+          .then((result) => mapping(result.content))
+          .catch(() => null);
+        const probeActionText = JSON.stringify(probeAction ?? {});
+        const verdictActionText = JSON.stringify(verdictAction ?? {});
+        const probeActionOutputs = mapping(probeAction?.outputs) ?? {};
+
         for (const base of CI_WORKFLOWS) {
           const path = `.github/workflows/${base}.yml`;
           const fail = (message: string, fix: string) =>
@@ -126,11 +142,29 @@ export default {
             );
           }
           const probeStep = stepsOf(probe).find((step) => step.id === "queue");
-          const probeCommand = text(probeStep?.run) ?? "";
-          if (!probeStep || !probeCommand.includes("tools/ci_queue_probe.py")) {
-            fail("no step with id: queue runs tools/ci_queue_probe.py", "The probe decision must come from a step with id: queue that runs tools/ci_queue_probe.py.");
+          const probeWith = mapping(probeStep?.["with"]) ?? {};
+          const probeLegs = text(probeWith.legs) ?? "";
+          if (text(probeStep?.uses) !== PROBE_ACTION) {
+            fail(
+              "the probe does not use the local queue-probe action",
+              "Use a step with id: queue and uses: " + PROBE_ACTION + "; keep its legs and watched-step inputs explicit.",
+            );
           }
-          const legKeys = [...probeCommand.matchAll(/--leg "([^="]+)=/g)].map((match) => match[1]);
+          if (
+            !probeActionText.includes("tools/ci_queue_probe.py") ||
+            !probeActionText.includes("--leg") ||
+            !probeActionText.includes("--step")
+          ) {
+            fail(
+              "the local queue-probe action does not implement the probe contract",
+              "Keep tools/ci_queue_probe.py, --step and --leg in " + PROBE_ACTION_PATH + ".",
+            );
+          }
+          const legKeys = probeLegs
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .map((line) => line.split("=", 1)[0]);
           const declaredOutputs = mapping(probe.outputs) ?? {};
           const declared = Object.keys(declaredOutputs);
           const expected = legKeys.map((key) => `overflow_${key}`).sort();
@@ -150,6 +184,13 @@ export default {
                 fail(
                   `probe output ${key} maps to ${JSON.stringify(declaredOutputs[key])}`,
                   `Map ${key} to ${expectedExpr}.`,
+                );
+              }
+              const actionOutput = mapping(probeActionOutputs[key]);
+              if (text(actionOutput?.value) !== expectedExpr) {
+                fail(
+                  "the local probe action does not expose " + key,
+                  "Declare " + key + " in " + PROBE_ACTION_PATH + " with value: " + expectedExpr + ".",
                 );
               }
             }
@@ -172,7 +213,7 @@ export default {
             fail("the primary publishes outputs", "Nothing may trust the primary's job result; remove its outputs.");
           }
           const primarySteps = stepsOf(primary);
-          const watched = probeCommand.match(/--step "([^"]+)"/)?.[1];
+          const watched = text(probeWith["watched-step"]) ?? undefined;
           const lastStepName = text(primarySteps[primarySteps.length - 1]?.name);
           if (watched === undefined || watched !== lastStepName) {
             fail(
@@ -256,16 +297,19 @@ export default {
             }
             const canonicalSteps = stepsOf(canonicalJob);
             const verdict = canonicalSteps.find((step) => text(step.name) === "Verdict");
-            const verdictRun = text(verdict?.run) ?? "";
+            const verdictWith = mapping(verdict?.["with"]) ?? {};
+            const verdictInputs = ["primary-job", "watched-step", "hosted-job", "gcp-job", "vm-job"];
             if (
               !verdict ||
-              !verdictRun.includes("tools/ci_overflow_verdict.py") ||
-              !verdictRun.includes("--primary") ||
-              !verdictRun.includes("--once")
+              text(verdict?.uses) !== VERDICT_ACTION ||
+              !verdictActionText.includes("tools/ci_overflow_verdict.py") ||
+              !verdictActionText.includes("--primary") ||
+              !verdictActionText.includes("--once") ||
+              verdictInputs.some((key) => !text(verdictWith[key]))
             ) {
               fail(
-                "the canonical does not read the primary served marker once",
-                "Run tools/ci_overflow_verdict.py --once --primary after the primary and overflow jobs finish.",
+                "the canonical does not use the shared fail-closed verdict action",
+                "Use " + VERDICT_ACTION + " with primary-job, watched-step, hosted-job, gcp-job and vm-job; keep tools/ci_overflow_verdict.py --once --primary in " + VERDICT_ACTION_PATH + ".",
               );
             }
           }

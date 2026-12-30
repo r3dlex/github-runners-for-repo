@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+ACTIONS = Path(__file__).resolve().parents[1] / ".github" / "actions"
 
 NON_MATRIX_CI = {
     "build.yml": ("Build (self-hosted)", "build"),
@@ -32,6 +33,10 @@ _STEP_ID_MARK = re.compile(r"^(?:      - |        )id: mark$", re.MULTILINE)
 
 def _workflow_text(filename: str) -> str:
     return (WORKFLOWS / filename).read_text()
+
+
+def _action_text(name: str) -> str:
+    return (ACTIONS / name / "action.yml").read_text()
 
 
 def _job_blocks(text: str) -> dict[str, str]:
@@ -85,9 +90,12 @@ def test_required_checks_always_run_on_the_fleet() -> None:
         assert _job_name(canonical) == canonical_name
         assert _JOB_IF.findall(canonical) == ["${{ !cancelled() }}"]
         assert _single_runs_on(canonical) == "[self-hosted, Linux]"
-        assert "tools/ci_overflow_verdict.py" in canonical
-        assert "--primary" in canonical
-        assert "--once" in canonical
+        assert "uses: ./.github/actions/ci-overflow-verdict" in canonical
+        assert "primary-job:" in canonical
+        verdict_action = _action_text("ci-overflow-verdict")
+        assert "tools/ci_overflow_verdict.py" in verdict_action
+        assert "--primary" in verdict_action
+        assert "--once" in verdict_action
         needs = _NEEDS.findall(canonical)[0]
         assert "overflow-probe" not in needs
         assert "self-hosted" in needs
@@ -102,8 +110,8 @@ def test_required_checks_always_run_on_the_fleet() -> None:
         needs = _NEEDS.findall(canonical)[0]
         assert "overflow-probe" not in needs
         assert "_test-self-hosted" in needs
-        assert "--primary" in canonical
-        assert "--once" in canonical
+        assert "uses: ./.github/actions/ci-overflow-verdict" in canonical
+        assert "primary-job:" in canonical
 
 
 def test_gcp_lanes_do_not_rerun_a_real_hosted_failure() -> None:
@@ -145,7 +153,47 @@ def test_probe_is_self_hosted_only() -> None:
     for filename in [*NON_MATRIX_CI, "test.yml"]:
         probe = _job_blocks(_workflow_text(filename))[f"_{Path(filename).stem}-overflow-probe"]
         assert _single_runs_on(probe) == "[self-hosted, r3dlex-control]"
-        assert "tools/ci_queue_probe.py" in probe
+        assert "id: queue" in probe
+        assert "uses: ./.github/actions/ci-queue-probe" in probe
+        assert "watched-step:" in probe
+        assert "legs:" in probe
+        assert "tools/ci_queue_probe.py" in _action_text("ci-queue-probe")
+
+
+def test_local_lane_actions_keep_checkout_and_contracts_in_the_caller() -> None:
+    for filename in [*NON_MATRIX_CI, "test.yml"]:
+        for job_id, block in _job_blocks(_workflow_text(filename)).items():
+            if "uses: ./.github/actions/" not in block:
+                continue
+            assert job_id.endswith("overflow-probe") or job_id in {
+                Path(filename).stem,
+                "test-311",
+                "test-312",
+                "test-313",
+            }
+            assert block.index("actions/checkout@v4") < block.index("uses: ./.github/actions/")
+
+    probe_action = _action_text("ci-queue-probe")
+    assert "using: composite" in probe_action
+    for key in (
+        "archgate",
+        "build",
+        "coverage",
+        "deptry-pip-audit",
+        "lint",
+        "pr-issue-link",
+        "secrets-scan",
+        "ty",
+        "311",
+        "312",
+        "313",
+    ):
+        assert f"overflow_{key}:" in probe_action
+        assert f"steps.queue.outputs.overflow_{key}" in probe_action
+
+    verdict_action = _action_text("ci-overflow-verdict")
+    assert "using: composite" in verdict_action
+    assert "tools/ci_overflow_verdict.py --once" in verdict_action
 
 
 def test_canonical_display_names_keep_the_required_contexts() -> None:
