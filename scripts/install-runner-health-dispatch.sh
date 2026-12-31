@@ -17,11 +17,45 @@ SANDBOX_ROOT="${SANDBOX_ROOT:-${TMPDIR:-/tmp}/install-runner-health-dispatch-san
 
 die() { echo "$*" >&2; exit 1; }
 
-# Resolve ., .., and symlinks. A missing tail is kept lexically after the
-# deepest existing parent, so a sandbox path cannot hide a live target
-# behind a symlink or a .. component.
-canonicalize() {
-  local input="$1" rest part head="/" next
+# Collapse . and .. without touching the filesystem. A missing component
+# must not keep a later .. from being resolved.
+lexical_path() {
+  local input="$1" rest part joined="" item
+  local -a stack=()
+  case "$input" in
+    /*) ;;
+    *) input="$PWD/$input" ;;
+  esac
+  rest="${input#/}"
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      */*) part="${rest%%/*}"; rest="${rest#*/}" ;;
+      *) part="$rest"; rest="" ;;
+    esac
+    case "$part" in
+      "" | .) ;;
+      ..)
+        if [ "${#stack[@]}" -gt 0 ]; then
+          stack=("${stack[@]:0:${#stack[@]}-1}")
+        fi
+        ;;
+      *) stack+=("$part") ;;
+    esac
+  done
+  if [ "${#stack[@]}" -eq 0 ]; then
+    printf "/"
+    return
+  fi
+  for item in "${stack[@]}"; do
+    joined="${joined}/${item}"
+  done
+  printf "%s" "$joined"
+}
+
+# Resolve one pass. Existing directories are resolved physically; a
+# symlink is resolved through its target even when that target is missing.
+canonicalize_once() {
+  local input="$1" depth="$2" rest part head="/" next target
   case "$input" in
     /*) ;;
     *) input="$PWD/$input" ;;
@@ -35,32 +69,75 @@ canonicalize() {
     case "$part" in
       "" | .) continue ;;
       ..)
-        head="$(dirname -- "$head")"
-        [ -n "$head" ] || head="/"
-        if [ -d "$head" ]; then
-          head="$(cd -- "$head" && pwd -P)"
+        if [ -d "$head" ] || [ -L "$head" ]; then
+          head="$(cd -- "$head/.." 2>/dev/null && pwd -P)" || head="$(dirname -- "$head")"
+          [ -n "$head" ] || head="/"
+          continue
         fi
-        continue
+        if [ -n "$rest" ]; then
+          lexical_path "${head%/}/../$rest"
+        else
+          lexical_path "${head%/}/.."
+        fi
+        return
         ;;
     esac
     if [ "$head" = "/" ]; then next="/$part"; else next="$head/$part"; fi
-    if [ -L "$next" ] || [ -d "$next" ]; then
-      head="$(cd -- "$next" && pwd -P)"
-    else
-      head="$next"
+    if [ -L "$next" ]; then
+      target="$(readlink "$next")"
+      case "$target" in
+        /*) input="$target" ;;
+        *) input="$(dirname -- "$next")/$target" ;;
+      esac
+      if [ -n "$rest" ]; then input="$input/$rest"; fi
+      canonicalize "$input" "$((depth + 1))"
+      return
     fi
+    if [ -d "$next" ]; then
+      head="$(cd -- "$next" 2>/dev/null && pwd -P)" || head="$next"
+      continue
+    fi
+    if [ -e "$next" ]; then
+      if [ -n "$rest" ]; then lexical_path "$next/$rest"; else printf "%s" "$next"; fi
+      return
+    fi
+    if [ -n "$rest" ]; then lexical_path "$next/$rest"; else lexical_path "$next"; fi
+    return
   done
-  printf '%s' "$head"
+  printf "%s" "$head"
+}
+
+# Repeat until the physical prefix stops growing. This catches a symlink
+# exposed by collapsing a missing tail, including /etc on macOS.
+canonicalize() {
+  local input="$1" depth="${2:-0}" prev="" resolved="" pass
+  if [ "$depth" -gt 16 ]; then
+    die "too many symlinks while canonicalizing: $input"
+  fi
+  resolved="$input"
+  for pass in 1 2 3 4; do
+    prev="$resolved"
+    resolved="$(canonicalize_once "$resolved" "$depth")"
+    [ "$resolved" = "$prev" ] && break
+  done
+  printf "%s" "$resolved"
 }
 
 refuse_live() {
-  local path="$1" resolved
+  local path="$1" resolved candidate
   resolved="$(canonicalize "$path")"
-  case "$resolved" in
-    /usr/local/bin|/usr/local/bin/*|/etc/systemd/system|/etc/systemd/system/*|/etc/runner-health-dispatch.env|/run/systemd/system|/run/systemd/system/*|/usr/lib/systemd/system|/usr/lib/systemd/system/*|/lib/systemd/system|/lib/systemd/system/*)
-      die "sandbox refused live path: $path -> $resolved"
-      ;;
-  esac
+  for candidate in /usr/local/bin /etc/systemd/system /run/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+    candidate="$(canonicalize "$candidate")"
+    case "$resolved" in
+      "$candidate"|"$candidate"/*)
+        die "sandbox refused live path: $path -> $resolved"
+        ;;
+    esac
+  done
+  candidate="$(canonicalize /etc/runner-health-dispatch.env)"
+  if [ "$resolved" = "$candidate" ]; then
+    die "sandbox refused live path: $path -> $resolved"
+  fi
 }
 
 if [ "$SANDBOX" = 1 ]; then
