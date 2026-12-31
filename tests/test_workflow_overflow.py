@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import textwrap
 from pathlib import Path
 
-WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
-ACTIONS = Path(__file__).resolve().parents[1] / ".github" / "actions"
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+ACTIONS = ROOT / ".github" / "actions"
 
 NON_MATRIX_CI = {
     "build.yml": ("Build (self-hosted)", "build"),
@@ -37,6 +41,81 @@ def _workflow_text(filename: str) -> str:
 
 def _action_text(name: str) -> str:
     return (ACTIONS / name / "action.yml").read_text()
+
+
+def _action_step(name: str, step_name: str, inputs: dict[str, str]) -> tuple[str, dict[str, str]]:
+    lines = _action_text(name).splitlines()
+    start = lines.index(f"    - name: {step_name}")
+    end = next(
+        (index for index in range(start + 1, len(lines)) if lines[index].startswith("    - ")),
+        len(lines),
+    )
+    run = lines.index("      run: |", start, end)
+    env_start = lines.index("      env:", start, run)
+    env: dict[str, str] = {}
+    for line in lines[env_start + 1 : run]:
+        if not line.strip():
+            continue
+        key, separator, value = line.strip().partition(":")
+        expression = value.strip()
+        input_match = re.fullmatch(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}", expression)
+        if not separator or not key or not expression:
+            raise ValueError(f"unsupported env line in {name}: {line!r}")
+        if input_match:
+            input_name = input_match.group(1)
+            if input_name not in inputs:
+                raise ValueError(f"{name} input {input_name!r} was not supplied")
+            env[key] = inputs[input_name]
+        elif re.fullmatch(r"\$\{\{\s*github\.token\s*\}\}", expression):
+            env[key] = "test-token"
+        else:
+            raise ValueError(f"unsupported expression in {name}: {expression!r}")
+    script = textwrap.dedent("\n".join(lines[run + 1 : end])).strip() + "\n"
+    return script, env
+
+
+def _run_action_step(
+    name: str,
+    step_name: str,
+    *,
+    inputs: dict[str, str],
+    tmp_path: Path,
+    python_exit: int = 0,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    script, action_env = _action_step(name, step_name, inputs)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+    argv_file = tmp_path / "argv"
+    stub = bin_dir / "python3"
+    stub.write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\0\' "$@" > "$ARGV_FILE"\nexit "$STUB_PYTHON_EXIT"\n'
+    )
+    stub.chmod(0o755)
+    process_env = {
+        "PATH": f"{bin_dir}{os.pathsep}/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "LANG": "C",
+        "LC_ALL": "C",
+    }
+    process_env.update(action_env)
+    process_env.update(
+        ARGV_FILE=str(argv_file),
+        STUB_PYTHON_EXIT=str(python_exit),
+    )
+    completed = subprocess.run(
+        ["bash", "-c", script],
+        cwd=ROOT,
+        env=process_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    argv = (
+        [argument.decode() for argument in argv_file.read_bytes().split(b"\0")[:-1]]
+        if argv_file.exists()
+        else []
+    )
+    return completed, argv
 
 
 def _job_blocks(text: str) -> dict[str, str]:
@@ -194,6 +273,85 @@ def test_local_lane_actions_keep_checkout_and_contracts_in_the_caller() -> None:
     verdict_action = _action_text("ci-overflow-verdict")
     assert "using: composite" in verdict_action
     assert "tools/ci_overflow_verdict.py --once" in verdict_action
+
+
+def test_queue_probe_action_preserves_argv_and_python_failure(tmp_path: Path) -> None:
+    inputs = {
+        "grace-seconds": "900",
+        "watched-step": "Test (self-hosted) (3.11)",
+        "legs": "311=Test (self-hosted) (3.11)\n\nbuild=Build (self-hosted)\n",
+    }
+    completed, argv = _run_action_step(
+        "ci-queue-probe",
+        "Queue probe",
+        inputs=inputs,
+        tmp_path=tmp_path / "success",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert argv == [
+        "tools/ci_queue_probe.py",
+        "--grace",
+        "900",
+        "--step",
+        "Test (self-hosted) (3.11)",
+        "--leg",
+        "311=Test (self-hosted) (3.11)",
+        "--leg",
+        "build=Build (self-hosted)",
+    ]
+
+    failed, failed_argv = _run_action_step(
+        "ci-queue-probe",
+        "Queue probe",
+        inputs=inputs,
+        tmp_path=tmp_path / "failure",
+        python_exit=23,
+    )
+    assert failed.returncode == 23, (failed.stdout, failed.stderr)
+    assert failed_argv == argv
+
+
+def test_overflow_verdict_action_preserves_argv_and_python_failure(tmp_path: Path) -> None:
+    inputs = {
+        "primary-job": "Lint (self-hosted)",
+        "watched-step": "Ruff format check",
+        "hosted-job": "lint (hosted overflow)",
+        "gcp-job": "lint (gcp-x64-run overflow)",
+        "vm-job": "lint (gcp-x64-vm overflow)",
+    }
+    completed, argv = _run_action_step(
+        "ci-overflow-verdict",
+        "Verdict",
+        inputs=inputs,
+        tmp_path=tmp_path / "success",
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert argv == [
+        "tools/ci_overflow_verdict.py",
+        "--once",
+        "--primary",
+        "Lint (self-hosted)",
+        "--step",
+        "Ruff format check",
+        "--hosted-job",
+        "lint (hosted overflow)",
+        "--gcp-job",
+        "lint (gcp-x64-run overflow)",
+        "--vm-job",
+        "lint (gcp-x64-vm overflow)",
+    ]
+
+    failed, failed_argv = _run_action_step(
+        "ci-overflow-verdict",
+        "Verdict",
+        inputs=inputs,
+        tmp_path=tmp_path / "failure",
+        python_exit=29,
+    )
+    assert failed.returncode == 29, (failed.stdout, failed.stderr)
+    assert failed_argv == argv
 
 
 def test_canonical_display_names_keep_the_required_contexts() -> None:
