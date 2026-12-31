@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import textwrap
 from pathlib import Path
+
+import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -43,43 +45,25 @@ def _action_text(name: str) -> str:
     return (ACTIONS / name / "action.yml").read_text()
 
 
-def _find_step_line(
-    lines: list[str],
-    needle: str,
-    start: int,
-    end: int,
-    context: str,
-) -> int:
-    """Return the index of needle within lines[start:end], or raise with context."""
-    try:
-        return lines.index(needle, start, end)
-    except ValueError:
-        raise ValueError(f"{context}: no line {needle!r} within lines {start + 1}-{end}") from None
-
-
-def _action_step(name: str, step_name: str, inputs: dict[str, str]) -> tuple[str, dict[str, str]]:
-    lines = _action_text(name).splitlines()
-    step_line = f"    - name: {step_name}"
-    starts = [index for index, line in enumerate(lines) if line == step_line]
-    if len(starts) != 1:
-        raise ValueError(f"{name}: expected one step named {step_name!r}, found {len(starts)}")
-    start = starts[0]
-    end = next(
-        (index for index in range(start + 1, len(lines)) if lines[index].startswith("    - ")),
-        len(lines),
-    )
-    context = f"{name} step {step_name!r}"
-    run = _find_step_line(lines, "      run: |", start, end, context)
-    env_start = _find_step_line(lines, "      env:", start, run, context)
+def _parse_action_step(
+    action_name: str, step_name: str, inputs: dict[str, str]
+) -> tuple[str, dict[str, str]]:
+    """Parse action.yml as YAML and return (run_script, resolved_env) for the named step."""
+    action = yaml.safe_load(_action_text(action_name))
+    steps = action["runs"]["steps"]
+    matching = [step for step in steps if step.get("name") == step_name]
+    if len(matching) != 1:
+        raise ValueError(
+            f"{action_name}: expected one step named {step_name!r}, found {len(matching)}"
+        )
+    step = matching[0]
+    context = f"{action_name} step {step_name!r}"
+    script = step["run"].strip() + "\n"
+    if "set -euo pipefail" not in script:
+        raise ValueError(f"{context}: run script is not fail-closed (missing set -euo pipefail)")
     env: dict[str, str] = {}
-    for line in lines[env_start + 1 : run]:
-        if not line.strip():
-            continue
-        key, separator, value = line.strip().partition(":")
-        expression = value.strip()
+    for key, expression in step.get("env", {}).items():
         input_match = re.fullmatch(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}", expression)
-        if not separator or not key or not expression:
-            raise ValueError(f"{context}: unsupported env line {line!r}")
         if input_match:
             input_name = input_match.group(1)
             if input_name not in inputs:
@@ -89,9 +73,6 @@ def _action_step(name: str, step_name: str, inputs: dict[str, str]) -> tuple[str
             env[key] = "test-token"
         else:
             raise ValueError(f"{context}: unsupported expression {expression!r}")
-    script = textwrap.dedent("\n".join(lines[run + 1 : end])).strip() + "\n"
-    if "set -euo pipefail" not in script:
-        raise ValueError(f"{context}: run script is not fail-closed (missing set -euo pipefail)")
     return script, env
 
 
@@ -107,8 +88,8 @@ def _inject_mid_script_failure(script: str, context: str) -> str:
     return "\n".join([*lines[: preamble + 1], "false", *lines[preamble + 1 :]]) + "\n"
 
 
-def _run_action_step(
-    name: str,
+def _execute_action_step(
+    action_name: str,
     step_name: str,
     *,
     inputs: dict[str, str],
@@ -116,9 +97,9 @@ def _run_action_step(
     python_exit: int = 0,
     mid_script_failure: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
-    script, action_env = _action_step(name, step_name, inputs)
+    script, action_env = _parse_action_step(action_name, step_name, inputs)
     if mid_script_failure:
-        script = _inject_mid_script_failure(script, f"{name} step {step_name!r}")
+        script = _inject_mid_script_failure(script, f"{action_name} step {step_name!r}")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True)
     argv_file = tmp_path / "argv"
@@ -311,113 +292,108 @@ def test_local_lane_actions_keep_checkout_and_contracts_in_the_caller() -> None:
     assert "tools/ci_overflow_verdict.py --once" in verdict_action
 
 
-def test_queue_probe_action_preserves_argv_and_python_failure(tmp_path: Path) -> None:
-    inputs = {
-        "grace-seconds": "900",
-        "watched-step": "Test (self-hosted) (3.11)",
-        "legs": "311=Test (self-hosted) (3.11)\n\nbuild=Build (self-hosted)\n",
-    }
-    completed, argv = _run_action_step(
+_QUEUE_PROBE_INPUTS = {
+    "grace-seconds": "900",
+    "watched-step": "Test (self-hosted) (3.11)",
+    "legs": "311=Test (self-hosted) (3.11)\n\nbuild=Build (self-hosted)\n",
+}
+_QUEUE_PROBE_ARGV = [
+    "tools/ci_queue_probe.py",
+    "--grace",
+    "900",
+    "--step",
+    "Test (self-hosted) (3.11)",
+    "--leg",
+    "311=Test (self-hosted) (3.11)",
+    "--leg",
+    "build=Build (self-hosted)",
+]
+_VERDICT_INPUTS = {
+    "primary-job": "Lint (self-hosted)",
+    "watched-step": "Ruff format check",
+    "hosted-job": "lint (hosted overflow)",
+    "gcp-job": "lint (gcp-x64-run overflow)",
+    "vm-job": "lint (gcp-x64-vm overflow)",
+}
+_VERDICT_ARGV = [
+    "tools/ci_overflow_verdict.py",
+    "--once",
+    "--primary",
+    "Lint (self-hosted)",
+    "--step",
+    "Ruff format check",
+    "--hosted-job",
+    "lint (hosted overflow)",
+    "--gcp-job",
+    "lint (gcp-x64-run overflow)",
+    "--vm-job",
+    "lint (gcp-x64-vm overflow)",
+]
+
+ACTION_STEP_CASES = [
+    pytest.param(
         "ci-queue-probe",
         "Queue probe",
-        inputs=inputs,
-        tmp_path=tmp_path / "success",
+        _QUEUE_PROBE_INPUTS,
+        _QUEUE_PROBE_ARGV,
+        23,
+        id="queue-probe",
+    ),
+    pytest.param(
+        "ci-overflow-verdict",
+        "Verdict",
+        _VERDICT_INPUTS,
+        _VERDICT_ARGV,
+        29,
+        id="overflow-verdict",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("action_name", "step_name", "inputs", "expected_argv", "python_exit"),
+    ACTION_STEP_CASES,
+)
+def test_action_step_preserves_argv_and_propagates_python_failure(
+    action_name: str,
+    step_name: str,
+    inputs: dict[str, str],
+    expected_argv: list[str],
+    python_exit: int,
+    tmp_path: Path,
+) -> None:
+    completed, argv = _execute_action_step(
+        action_name, step_name, inputs=inputs, tmp_path=tmp_path / "success"
     )
-
     assert completed.returncode == 0, completed.stderr
-    assert argv == [
-        "tools/ci_queue_probe.py",
-        "--grace",
-        "900",
-        "--step",
-        "Test (self-hosted) (3.11)",
-        "--leg",
-        "311=Test (self-hosted) (3.11)",
-        "--leg",
-        "build=Build (self-hosted)",
-    ]
+    assert argv == expected_argv
 
-    failed, failed_argv = _run_action_step(
-        "ci-queue-probe",
-        "Queue probe",
+    failed, failed_argv = _execute_action_step(
+        action_name,
+        step_name,
         inputs=inputs,
         tmp_path=tmp_path / "failure",
-        python_exit=23,
+        python_exit=python_exit,
     )
-    assert failed.returncode == 23, (failed.stdout, failed.stderr)
+    assert failed.returncode == python_exit, (failed.stdout, failed.stderr)
     assert failed_argv == argv
 
 
-def test_overflow_verdict_action_preserves_argv_and_python_failure(tmp_path: Path) -> None:
-    inputs = {
-        "primary-job": "Lint (self-hosted)",
-        "watched-step": "Ruff format check",
-        "hosted-job": "lint (hosted overflow)",
-        "gcp-job": "lint (gcp-x64-run overflow)",
-        "vm-job": "lint (gcp-x64-vm overflow)",
-    }
-    completed, argv = _run_action_step(
-        "ci-overflow-verdict",
-        "Verdict",
-        inputs=inputs,
-        tmp_path=tmp_path / "success",
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert argv == [
-        "tools/ci_overflow_verdict.py",
-        "--once",
-        "--primary",
-        "Lint (self-hosted)",
-        "--step",
-        "Ruff format check",
-        "--hosted-job",
-        "lint (hosted overflow)",
-        "--gcp-job",
-        "lint (gcp-x64-run overflow)",
-        "--vm-job",
-        "lint (gcp-x64-vm overflow)",
-    ]
-
-    failed, failed_argv = _run_action_step(
-        "ci-overflow-verdict",
-        "Verdict",
-        inputs=inputs,
-        tmp_path=tmp_path / "failure",
-        python_exit=29,
-    )
-    assert failed.returncode == 29, (failed.stdout, failed.stderr)
-    assert failed_argv == argv
-
-
-def test_queue_probe_action_fails_closed_on_a_mid_script_failure(tmp_path: Path) -> None:
-    inputs = {
-        "grace-seconds": "900",
-        "watched-step": "Test (self-hosted) (3.11)",
-        "legs": "311=Test (self-hosted) (3.11)\n\nbuild=Build (self-hosted)\n",
-    }
-    completed, argv = _run_action_step(
-        "ci-queue-probe",
-        "Queue probe",
-        inputs=inputs,
-        tmp_path=tmp_path / "mid-script-failure",
-        mid_script_failure=True,
-    )
-    assert completed.returncode != 0, (completed.stdout, completed.stderr)
-    assert argv == []
-
-
-def test_overflow_verdict_action_fails_closed_on_a_mid_script_failure(tmp_path: Path) -> None:
-    inputs = {
-        "primary-job": "Lint (self-hosted)",
-        "watched-step": "Ruff format check",
-        "hosted-job": "lint (hosted overflow)",
-        "gcp-job": "lint (gcp-x64-run overflow)",
-        "vm-job": "lint (gcp-x64-vm overflow)",
-    }
-    completed, argv = _run_action_step(
-        "ci-overflow-verdict",
-        "Verdict",
+@pytest.mark.parametrize(
+    ("action_name", "step_name", "inputs", "expected_argv", "python_exit"),
+    ACTION_STEP_CASES,
+)
+def test_action_step_fails_closed_on_a_mid_script_failure(
+    action_name: str,
+    step_name: str,
+    inputs: dict[str, str],
+    expected_argv: list[str],
+    python_exit: int,
+    tmp_path: Path,
+) -> None:
+    completed, argv = _execute_action_step(
+        action_name,
+        step_name,
         inputs=inputs,
         tmp_path=tmp_path / "mid-script-failure",
         mid_script_failure=True,
