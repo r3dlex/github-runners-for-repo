@@ -43,15 +43,34 @@ def _action_text(name: str) -> str:
     return (ACTIONS / name / "action.yml").read_text()
 
 
+def _find_step_line(
+    lines: list[str],
+    needle: str,
+    start: int,
+    end: int,
+    context: str,
+) -> int:
+    """Return the index of needle within lines[start:end], or raise with context."""
+    try:
+        return lines.index(needle, start, end)
+    except ValueError:
+        raise ValueError(f"{context}: no line {needle!r} within lines {start + 1}-{end}") from None
+
+
 def _action_step(name: str, step_name: str, inputs: dict[str, str]) -> tuple[str, dict[str, str]]:
     lines = _action_text(name).splitlines()
-    start = lines.index(f"    - name: {step_name}")
+    step_line = f"    - name: {step_name}"
+    starts = [index for index, line in enumerate(lines) if line == step_line]
+    if len(starts) != 1:
+        raise ValueError(f"{name}: expected one step named {step_name!r}, found {len(starts)}")
+    start = starts[0]
     end = next(
         (index for index in range(start + 1, len(lines)) if lines[index].startswith("    - ")),
         len(lines),
     )
-    run = lines.index("      run: |", start, end)
-    env_start = lines.index("      env:", start, run)
+    context = f"{name} step {step_name!r}"
+    run = _find_step_line(lines, "      run: |", start, end, context)
+    env_start = _find_step_line(lines, "      env:", start, run, context)
     env: dict[str, str] = {}
     for line in lines[env_start + 1 : run]:
         if not line.strip():
@@ -60,18 +79,32 @@ def _action_step(name: str, step_name: str, inputs: dict[str, str]) -> tuple[str
         expression = value.strip()
         input_match = re.fullmatch(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}", expression)
         if not separator or not key or not expression:
-            raise ValueError(f"unsupported env line in {name}: {line!r}")
+            raise ValueError(f"{context}: unsupported env line {line!r}")
         if input_match:
             input_name = input_match.group(1)
             if input_name not in inputs:
-                raise ValueError(f"{name} input {input_name!r} was not supplied")
+                raise ValueError(f"{context}: input {input_name!r} was not supplied")
             env[key] = inputs[input_name]
         elif re.fullmatch(r"\$\{\{\s*github\.token\s*\}\}", expression):
             env[key] = "test-token"
         else:
-            raise ValueError(f"unsupported expression in {name}: {expression!r}")
+            raise ValueError(f"{context}: unsupported expression {expression!r}")
     script = textwrap.dedent("\n".join(lines[run + 1 : end])).strip() + "\n"
+    if "set -euo pipefail" not in script:
+        raise ValueError(f"{context}: run script is not fail-closed (missing set -euo pipefail)")
     return script, env
+
+
+def _inject_mid_script_failure(script: str, context: str) -> str:
+    """Insert a failing command right after the fail-closed preamble."""
+    lines = script.splitlines()
+    preamble = next(
+        (index for index, line in enumerate(lines) if line.strip() == "set -euo pipefail"),
+        None,
+    )
+    if preamble is None:
+        raise ValueError(f"{context}: no set -euo pipefail line to inject a failure after")
+    return "\n".join([*lines[: preamble + 1], "false", *lines[preamble + 1 :]]) + "\n"
 
 
 def _run_action_step(
@@ -81,8 +114,11 @@ def _run_action_step(
     inputs: dict[str, str],
     tmp_path: Path,
     python_exit: int = 0,
+    mid_script_failure: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     script, action_env = _action_step(name, step_name, inputs)
+    if mid_script_failure:
+        script = _inject_mid_script_failure(script, f"{name} step {step_name!r}")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True)
     argv_file = tmp_path / "argv"
@@ -352,6 +388,42 @@ def test_overflow_verdict_action_preserves_argv_and_python_failure(tmp_path: Pat
     )
     assert failed.returncode == 29, (failed.stdout, failed.stderr)
     assert failed_argv == argv
+
+
+def test_queue_probe_action_fails_closed_on_a_mid_script_failure(tmp_path: Path) -> None:
+    inputs = {
+        "grace-seconds": "900",
+        "watched-step": "Test (self-hosted) (3.11)",
+        "legs": "311=Test (self-hosted) (3.11)\n\nbuild=Build (self-hosted)\n",
+    }
+    completed, argv = _run_action_step(
+        "ci-queue-probe",
+        "Queue probe",
+        inputs=inputs,
+        tmp_path=tmp_path / "mid-script-failure",
+        mid_script_failure=True,
+    )
+    assert completed.returncode != 0, (completed.stdout, completed.stderr)
+    assert argv == []
+
+
+def test_overflow_verdict_action_fails_closed_on_a_mid_script_failure(tmp_path: Path) -> None:
+    inputs = {
+        "primary-job": "Lint (self-hosted)",
+        "watched-step": "Ruff format check",
+        "hosted-job": "lint (hosted overflow)",
+        "gcp-job": "lint (gcp-x64-run overflow)",
+        "vm-job": "lint (gcp-x64-vm overflow)",
+    }
+    completed, argv = _run_action_step(
+        "ci-overflow-verdict",
+        "Verdict",
+        inputs=inputs,
+        tmp_path=tmp_path / "mid-script-failure",
+        mid_script_failure=True,
+    )
+    assert completed.returncode != 0, (completed.stdout, completed.stderr)
+    assert argv == []
 
 
 def test_canonical_display_names_keep_the_required_contexts() -> None:
