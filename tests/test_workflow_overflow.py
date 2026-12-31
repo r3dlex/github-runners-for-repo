@@ -330,7 +330,7 @@ _VERDICT_ARGV = [
     "lint (gcp-x64-vm overflow)",
 ]
 
-ACTION_STEP_CASES = [
+_ACTION_STEP_CASES = (
     pytest.param(
         "ci-queue-probe",
         "Queue probe",
@@ -347,12 +347,17 @@ ACTION_STEP_CASES = [
         29,
         id="overflow-verdict",
     ),
-]
+)
+
+_ACTION_STEP_MINIMAL_CASES = (
+    pytest.param("ci-queue-probe", "Queue probe", _QUEUE_PROBE_INPUTS, id="queue-probe"),
+    pytest.param("ci-overflow-verdict", "Verdict", _VERDICT_INPUTS, id="overflow-verdict"),
+)
 
 
 @pytest.mark.parametrize(
     ("action_name", "step_name", "inputs", "expected_argv", "python_exit"),
-    ACTION_STEP_CASES,
+    _ACTION_STEP_CASES,
 )
 def test_action_step_preserves_argv_and_propagates_python_failure(
     action_name: str,
@@ -380,15 +385,13 @@ def test_action_step_preserves_argv_and_propagates_python_failure(
 
 
 @pytest.mark.parametrize(
-    ("action_name", "step_name", "inputs", "expected_argv", "python_exit"),
-    ACTION_STEP_CASES,
+    ("action_name", "step_name", "inputs"),
+    _ACTION_STEP_MINIMAL_CASES,
 )
 def test_action_step_fails_closed_on_a_mid_script_failure(
     action_name: str,
     step_name: str,
     inputs: dict[str, str],
-    expected_argv: list[str],
-    python_exit: int,
     tmp_path: Path,
 ) -> None:
     completed, argv = _execute_action_step(
