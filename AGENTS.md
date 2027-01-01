@@ -116,7 +116,10 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── check_runner_tiers.py    # Fleet heartbeat tier-starvation check
 │   ├── check_runner_isolation.py  # Fleet heartbeat non-root & POSIX chmod probe
 │   ├── check_ci_base_job_registry.py  # ARCH-008 private package/repository and manifest preflight
-│   └── ci_queue_probe.py        # Hybrid lanes: hosted overflow probe (ARCH-006)
+│   ├── check_runner_tooling.py  # Fleet heartbeat x64 tooling and env-presence probe (ARCH-009)
+│   ├── ci_queue_probe.py        # Hybrid lanes: overflow probe (ARCH-006)
+│   ├── ci_overflow_watch.py     # Hybrid lanes: queued-overflow watchdog (ARCH-009)
+│   └── ci_overflow_verdict.py   # Hybrid lanes: canonical required-check verdict (ARCH-009)
 ├── tests/                       # Test suite
 │   ├── test_cli.py
 │   ├── test_ci_images.py      # Image version and profile-contract tests
@@ -763,14 +766,15 @@ ever deletes, so it never leaves a root-owned artefact behind — **do not
 add a `mkdir` under a runner home to the sweep.**
 
 Every job in `.github/workflows/` sets `timeout-minutes` explicitly — 30 for
-test/build/lint work, 40 for the `*-overflow-probe` watchers (they have to out-wait
+test/build/lint work, 60 for the `*-overflow-probe` watchers (they have to out-wait
 a served primary's own 30m lifetime plus the grace, retries, and polling headroom),
 5 for the health heartbeat. GitHub's default is 360 minutes, and one hung job can
 occupy a runner for six hours.
 
-**Hybrid lanes: self-hosted preferred, hosted minutes as timed overflow**
-(ARCH-006). The Linux CI workflows each run three lanes (test.yml runs one
-full leg set per matrix entry):
+**Hybrid lanes: self-hosted preferred, ordered overflow, canonical verdict**
+(ARCH-006, ARCH-009). The Linux CI workflows each run three execution lanes
+plus a canonical required-check verdict (test.yml runs one full leg set per
+matrix entry):
 
 - The PRIMARY `_X-self-hosted` on `[self-hosted, Linux]` — every Linux
   runner in the fleet (X64, ARM64-standard, arm64 minis) is eligible, so
@@ -791,7 +795,8 @@ full leg set per matrix entry):
   first, then Cloud Run (`gcp-x64-run`), then the e2-micro (`gcp-x64-vm`).
   A real hosted failure (`executed=true`) is not rerun on GCP. Self-hosted
   watchdogs fail closed if a GCP job has not started within 600s.
-- The CANONICAL required check keeps its display name, runs
+
+The **CANONICAL required-check verdict** keeps its display name, runs
   `if: ${{ !cancelled() }}` on `[self-hosted, Linux]`, and reports the
   verdict from `tools/ci_overflow_verdict.py --once`. It needs the primary
   and the overflow jobs, not the probe, and it starts only after those
