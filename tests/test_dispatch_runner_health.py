@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import stat
@@ -16,6 +17,17 @@ DISPATCH = REPO / "scripts" / "dispatch-runner-health.sh"
 INSTALL = REPO / "scripts" / "install-runner-health-dispatch.sh"
 LABELS = REPO / "scripts" / "enable-x64-overflow-labels.sh"
 CONTROL = REPO / "scripts" / "provision-control-runner-label.sh"
+
+
+def _drain_request_body(handler: BaseHTTPRequestHandler) -> bytes:
+    """Read the request body before responding.
+
+    A mock that answers a POST without consuming the body closes the
+    socket with the client's bytes still unread, and macOS/BSD turn that
+    close into a RST - the client then fails with ConnectionResetError
+    while reading the response (the dispatch/labels timing flake)."""
+    length = int(handler.headers.get("Content-Length") or 0)
+    return handler.rfile.read(length) if length else b""
 
 
 def test_dispatch_requires_a_token() -> None:
@@ -51,6 +63,7 @@ def test_dispatch_rejects_an_unsafe_ref() -> None:
 class _Handler(BaseHTTPRequestHandler):
     runs: list[dict] = []
     dispatched: list[dict] = []
+    bodies: list[bytes] = []
 
     def log_message(self, *_args) -> None:
         return
@@ -64,8 +77,9 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802
-        length = int(self.headers.get("Content-Length", "0"))
-        payload = json.loads(self.rfile.read(length) or b"{}")
+        body = _drain_request_body(self)
+        self.bodies.append(body)
+        payload = json.loads(body or b"{}")
         self.dispatched.append(payload)
         self.send_response(204)
         self.end_headers()
@@ -203,6 +217,7 @@ def test_install_sandbox_refuses_a_symlink_and_dotdot_onto_a_live_path(tmp_path:
 
 class _RunnerHandler(BaseHTTPRequestHandler):
     posted: list[str] = []
+    bodies: list[bytes] = []
 
     def log_message(self, *_args) -> None:
         return
@@ -230,6 +245,7 @@ class _RunnerHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802
+        self.bodies.append(_drain_request_body(self))
         self.posted.append(self.path)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -268,6 +284,7 @@ def test_label_script_skips_busy_runners_and_keeps_token_off_argv() -> None:
 
 class _ControlHandler(BaseHTTPRequestHandler):
     posted: list[str] = []
+    bodies: list[bytes] = []
 
     def log_message(self, *_args) -> None:
         return
@@ -305,6 +322,7 @@ class _ControlHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802
+        self.bodies.append(_drain_request_body(self))
         self.posted.append(self.path)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -409,3 +427,35 @@ def test_control_label_script_fails_when_org_listing_fails() -> None:
     assert "org: listing failed (403)" in completed.stderr
     assert "super-secret-token" not in completed.stdout
     assert "super-secret-token" not in completed.stderr
+
+
+def test_mock_handlers_drain_post_bodies_before_responding() -> None:
+    """Regression pin for the dispatch/labels timing flake.
+
+    Answering a POST without reading the request body leaves the client's
+    bytes unread in the socket, and macOS/BSD answer that close with a
+    RST, so the client intermittently dies with ConnectionResetError
+    while reading the response. Draining the body first makes the close
+    a clean FIN; this test pins that every mock handler consumes it."""
+    for handler in (_Handler, _RunnerHandler, _ControlHandler):
+        handler.bodies = []
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        try:
+            body = b'{"labels": ["overflow"]}'
+            connection = http.client.HTTPConnection(host, port, timeout=10)
+            connection.request(
+                "POST",
+                "/orgs/example/actions/runners/5/labels",
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            assert response.status in (200, 204)
+            response.read()
+            connection.close()
+        finally:
+            server.shutdown()
+        assert handler.bodies == [body], handler.__name__
