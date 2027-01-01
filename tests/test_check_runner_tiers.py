@@ -335,7 +335,9 @@ class TestWaitForTiers:
         re-stamped with the current time on every read, so it never
         looked older than the grace period, the tier never left the
         "waiting" state and the check spun forever. The wait is bounded
-        by the grace period, not by the job's timestamp.
+        by a wall-clock deadline (the grace period plus one poll, read
+        once off a monotonic clock), not by the job's timestamp; the poll
+        count remains a secondary bound.
         """
         queued = _api_job(
             job_name_for_tier("linux-x64"),
