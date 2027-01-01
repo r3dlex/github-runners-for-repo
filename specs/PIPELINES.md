@@ -78,7 +78,8 @@ gitleaks over the full git history.
 
 ## Hybrid lanes (issue #47, ARCH-006)
 
-Every CI workflow runs three lanes (workflows with a matrix — `test.yml` — run one full set per matrix leg):
+Every CI workflow runs three execution lanes plus a canonical required-check
+verdict (workflows with a matrix — `test.yml` — run one full set per matrix leg):
 
 1. **Primary** `_<name>-self-hosted` on `[self-hosted, Linux]` — the preferred lane; every Linux runner in the fleet (X64, ARM64-standard, arm64 minis) is eligible. `continue-on-error: true` keeps a fleet failure from failing the run.
 2. **Probe** `_<name>-overflow-probe` on `[self-hosted, r3dlex-control]` — watcher (`timeout-minutes: 60`) that runs `tools/ci_queue_probe.py` in parallel with the primary. The control label keeps that wait off Linux build slots. A repo-scoped runner with labels exactly `self-hosted, r3dlex-control` is supported; the live one is `r3dlex-control-1` (repo runner id 33). One control runner serializes the probes, which is acceptable because they do not hold build slots. A leg still queued after the 900s grace overflows. Only the primary's LAST step concluding `success` yields `false`. Always exits 0.

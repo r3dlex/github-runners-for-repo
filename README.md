@@ -690,7 +690,9 @@ See [`specs/PIPELINES.md`](specs/PIPELINES.md) for design rationale.
 github_runners_for_repo/   # Python package (CLI, config, GitHub API client, runner manager)
   scripts/                 # provision-host.sh (toolchain) + disk cleanup routine and its installer
 scripts/                   # Host-side Colima x64 container-fleet provisioning (Dockerfile, entrypoint, provisioner)
-tools/                     # check_pr_link.py, check_cov_threshold_drift.py, check_runner_tiers.py, check_runner_isolation.py, ci_queue_probe.py
+tools/                     # check_pr_link.py, check_cov_threshold_drift.py, check_runner_tiers.py,
+                           # check_runner_isolation.py, check_ci_base_job_registry.py, check_runner_tooling.py,
+                           # ci_queue_probe.py, ci_overflow_watch.py, ci_overflow_verdict.py
 tests/                     # Pytest suite (mocked unit tests + sandbox tests for shell scripts and probes)
 specs/                     # Architecture and pipeline documentation
 .archgate/                 # 8 ADRs + companion .rules.ts + archgate rule type definitions

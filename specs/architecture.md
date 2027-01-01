@@ -92,13 +92,21 @@ Stdlib-only Python scripts executed by CI and the 15-minute fleet heartbeat:
 - `tools/check_cov_threshold_drift.py` — ensures `pyproject.toml` and
   `.github/workflows/coverage.yml` agree on the 95% coverage floor
   (ARCH-004).
+- `tools/check_ci_base_job_registry.py` — fail-closed package and registry
+  preflight for the ARCH-008 `ci-base-job` pilot.
 - `tools/check_runner_tiers.py` — detects starved self-hosted runner tiers
   within the current `runner-health.yml` run.
 - `tools/check_runner_isolation.py` — enforces non-root `euid`, empty
   `RUNNER_ALLOW_RUNASROOT`, POSIX `chmod 0o000` enforcement, and clean
   systemd user units.
-- `tools/ci_queue_probe.py` — watches self-hosted primary legs and drives
-  fail-closed hosted overflow in the three-lane CI workflows (ARCH-006).
+- `tools/check_runner_tooling.py` — verifies linux-x64 heartbeat tools and
+  presence-only Superman environment variables (ARCH-009).
+- `tools/ci_queue_probe.py` — watches self-hosted primary legs and publishes
+  fail-closed overflow decisions for the hybrid lanes (ARCH-006/ARCH-009).
+- `tools/ci_overflow_watch.py` — fails closed when an overflow job does not
+  start within its grace period.
+- `tools/ci_overflow_verdict.py` — reports the canonical required-check
+  verdict from primary and ordered overflow results (ARCH-009).
 
 ## Data Flow
 

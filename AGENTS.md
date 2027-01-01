@@ -116,7 +116,10 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── check_runner_tiers.py    # Fleet heartbeat tier-starvation check
 │   ├── check_runner_isolation.py  # Fleet heartbeat non-root & POSIX chmod probe
 │   ├── check_ci_base_job_registry.py  # ARCH-008 private package/repository and manifest preflight
-│   └── ci_queue_probe.py        # Hybrid lanes: hosted overflow probe (ARCH-006)
+│   ├── check_runner_tooling.py  # Fleet heartbeat x64 tooling and env-presence probe (ARCH-009)
+│   ├── ci_queue_probe.py        # Hybrid lanes: overflow probe (ARCH-006)
+│   ├── ci_overflow_watch.py     # Hybrid lanes: queued-overflow watchdog (ARCH-009)
+│   └── ci_overflow_verdict.py   # Hybrid lanes: canonical required-check verdict (ARCH-009)
 ├── tests/                       # Test suite
 │   ├── test_cli.py
 │   ├── test_ci_images.py      # Image version and profile-contract tests
@@ -768,9 +771,10 @@ a served primary's own 30m lifetime plus the grace, retries, and polling headroo
 5 for the health heartbeat. GitHub's default is 360 minutes, and one hung job can
 occupy a runner for six hours.
 
-**Hybrid lanes: self-hosted preferred, hosted minutes as timed overflow**
-(ARCH-006). The Linux CI workflows each run three lanes (test.yml runs one
-full leg set per matrix entry):
+**Hybrid lanes: self-hosted preferred, ordered overflow, canonical verdict**
+(ARCH-006, ARCH-009). The Linux CI workflows each run three execution lanes
+plus a canonical required-check verdict (test.yml runs one full leg set per
+matrix entry):
 
 - The PRIMARY `_X-self-hosted` on `[self-hosted, Linux]` — every Linux
   runner in the fleet (X64, ARM64-standard, arm64 minis) is eligible, so
