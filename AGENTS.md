@@ -118,19 +118,19 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── check_ci_base_job_registry.py  # ARCH-008 private package/repository and manifest preflight
 │   └── ci_queue_probe.py        # Hybrid lanes: hosted overflow probe (ARCH-006)
 ├── tests/                       # Test suite
-│   ├── test_cli.py
+│   ├── test_cli.py            # CLI subcommand dispatch tests
 │   ├── test_ci_images.py      # Image version and profile-contract tests
 │   ├── test_ci_base_job.py    # Hosted job-image, release-selector, and pilot contracts
 │   ├── test_ci_images_publish.py  # Immutable-tag, digest-base, and workflow publish-contract tests
-│   ├── test_config.py
+│   ├── test_config.py         # Configuration loading and validation tests
 │   ├── test_disk_cleanup.py     # Sandbox tests for the shell disk-cleanup routine
 │   ├── test_dispatch_runner_health.py  # Sandbox tests for health dispatch, installer, and x64 labels
-│   ├── test_github_api.py
-│   ├── test_runner_manager.py
-│   ├── test_check_pr_link.py
-│   ├── test_check_cov_threshold_drift.py
-│   ├── test_check_runner_tiers.py
-│   ├── test_check_runner_isolation.py
+│   ├── test_github_api.py     # GitHub API interaction tests
+│   ├── test_runner_manager.py # Native actions/runner binary lifecycle tests
+│   ├── test_check_pr_link.py  # AC-5 and AC-21 pr-issue-link behavior tests
+│   ├── test_check_cov_threshold_drift.py  # AC-22 coverage threshold drift guard tests
+│   ├── test_check_runner_tiers.py  # Fleet heartbeat tier-starvation check tests
+│   ├── test_check_runner_isolation.py  # Fleet heartbeat non-root and POSIX chmod probe tests
 │   ├── test_check_runner_tooling.py  # linux-x64 heartbeat tooling and env-presence tests (ARCH-009)
 │   ├── test_check_ci_base_job_registry.py  # ARCH-008 registry preflight decision table
 │   ├── test_colima_ci_entrypoint.py  # Sandbox tests for the container fleet entrypoint
