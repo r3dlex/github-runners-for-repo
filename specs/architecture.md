@@ -78,6 +78,9 @@ pool capacity (`r3dlex-linux-x64-5..8` and beyond):
   runner image with SHA-256-verified `actions/runner`, Node 26, `pnpm`,
   `gh`, `uv`, checksum-locked Deno (`SUPERMAN_DENO_BIN`), x64 gate tools,
   and pinned `superman` on `PATH` (never `SUPERMAN_APP_KEY_PATH`).
+- `scripts/colima-ci/superman-launcher.sh` — startup-neutralized `/bin/sh`
+  launcher installed at `/usr/local/bin/superman`, byte-identical to
+  `provision-host.sh`'s rendered launcher.
 - `scripts/colima-ci/entrypoint.sh` — recovers dangling `bin` symlinks,
   supports `--register-only` one-shot token registration via stdin (keeping
   `RUNNER_TOKEN` out of long-lived container env/inspect), then `exec`s

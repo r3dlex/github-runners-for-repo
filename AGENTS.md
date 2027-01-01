@@ -102,6 +102,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │       └── install-disk-cleanup.sh  # Installs the routine + its two systemd units
 ├── scripts/                     # Container-fleet node provisioning (host-side, not shipped)
 │   ├── colima-ci/Dockerfile     # Fixed NON-ROOT x64 runner image (uid 1001, digest-pinned + Deno/Superman)
+│   ├── colima-ci/superman-launcher.sh  # Startup-neutralized /usr/local/bin/superman launcher for Colima x64
 │   ├── colima-ci/entrypoint.sh  # Shared bin recovery, profile-selector checks, --register-only via stdin, then exec run.sh
 │   ├── provision-colima-ci.sh   # Colima VM, legacy image build or fresh-only PROFILE rollout, capped containers, autostart unit
 │   └── ci-images/               # Versioned GHCR image profiles and two-phase publisher

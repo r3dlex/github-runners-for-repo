@@ -16,6 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PROVISION = ROOT / "github_runners_for_repo" / "scripts" / "provision-host.sh"
 COLIMA_DOCKERFILE = ROOT / "scripts" / "colima-ci" / "Dockerfile"
+COLIMA_SUPERMAN_LAUNCHER = ROOT / "scripts" / "colima-ci" / "superman-launcher.sh"
 
 # Exact reviewed .superman/ci/tool-assets.json Deno 2.9.9 trust anchors.
 DENO_VERSION = "2.9.9"
@@ -346,6 +347,7 @@ class TestPinnedToolAssetsParity:
         assert not re.search(r"^[ \t]*ARG\b[^\n]*SUPERMAN_APP_KEY_PATH", dockerfile, re.MULTILINE)
         assert re.search(r"^USER runner$", dockerfile, re.MULTILINE)
         for cmd in (
+            "COPY superman-launcher.sh /usr/local/bin/superman",
             "command -v deno",
             "command -v superman",
             "command -v pnpm",
@@ -357,6 +359,44 @@ class TestPinnedToolAssetsParity:
             "superman --version",
         ):
             assert cmd in dockerfile
+
+        # Verify every logical instruction line starts with a valid Dockerfile keyword
+        # (catches accidental uncontinued multi-line shell blocks).
+        valid_instructions = {
+            "FROM",
+            "ARG",
+            "ENV",
+            "SHELL",
+            "RUN",
+            "COPY",
+            "USER",
+            "WORKDIR",
+            "ENTRYPOINT",
+        }
+        continued = False
+        for raw_line in dockerfile.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not continued:
+                keyword = stripped.split(None, 1)[0]
+                assert keyword in valid_instructions, (
+                    f"invalid Dockerfile instruction line: {raw_line!r}"
+                )
+            continued = stripped.endswith("\\")
+
+    def test_colima_superman_launcher_matches_rendered_launcher_byte_for_byte(
+        self, tmp_path: Path
+    ) -> None:
+        assert COLIMA_SUPERMAN_LAUNCHER.is_file()
+        env = _sandbox_env(tmp_path)
+        rendered = _run_bash(
+            f'source "{PROVISION}"; '
+            'render_superman_launcher "/usr/local/lib/superman/current/src/main.ts" "/usr/local/bin/deno"',
+            env,
+        )
+        assert rendered.returncode == 0, rendered.stderr
+        assert COLIMA_SUPERMAN_LAUNCHER.read_text() == rendered.stdout
 
 
 class TestEnsureDenoAndSuperman:
