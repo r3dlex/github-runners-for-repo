@@ -145,6 +145,10 @@ case "$format" in
         printf '%s\\n' "${STUB_PROTECTED_DIR_OWNER:-root}"
         exit 0
         ;;
+      *actions-runner*/.env)
+        printf '%s\\n' "${STUB_ENV_FILE_OWNER:-${STUB_RUNNER_OWNER:-runneruser}}"
+        exit 0
+        ;;
       *actions-runner*)
         printf '%s\\n' "${STUB_RUNNER_OWNER:-runneruser}"
         exit 0
@@ -361,6 +365,11 @@ class TestPinnedToolAssetsParity:
         assert not re.search(r"^[ \t]*ARG\b[^\n]*SUPERMAN_APP_KEY_PATH", dockerfile, re.MULTILINE)
         assert re.search(r"^USER runner$", dockerfile, re.MULTILINE)
         for cmd in (
+            "--no-same-owner",
+            "test ! -w /usr/local/bin",
+            "test ! -w /usr/local/lib",
+            "test ! -w /usr/local/bin/deno",
+            "test ! -w /usr/local/bin/superman",
             "COPY superman-launcher.sh /usr/local/bin/superman",
             "COPY colima-entrypoint.sh /usr/local/bin/colima-entrypoint.sh",
             'ENTRYPOINT ["/usr/local/bin/colima-entrypoint.sh"]',
@@ -868,3 +877,61 @@ class TestEnsureDenoAndSuperman:
         assert res_sym.returncode != 0
         assert "refusing to follow symlinked runner .env" in res_sym.stderr
         assert not (runner_root / "observed").exists()
+
+    def test_cross_user_invocation_and_wrong_owner_env_file_repair(self, tmp_path: Path) -> None:
+        env = _sandbox_env(tmp_path)
+        stub_dir = Path(env["PATH"].split(os.pathsep, 1)[0])
+        sudo_log = tmp_path / "sudo.log"
+        sudo_stub = stub_dir / "sudo"
+        sudo_stub.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "sudo %s\\n" "$*" >> "{sudo_log}"\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  case "$1" in\n'
+            "    -n|-E|-H) shift ;;\n"
+            "    -u) shift 2 ;;\n"
+            "    --) shift; break ;;\n"
+            "    *) break ;;\n"
+            "  esac\n"
+            "done\n"
+            'exec "$@"\n'
+        )
+        sudo_stub.chmod(0o755)
+
+        runner_home = Path(env["RUNNER_HOMES"])
+        env_file = runner_home / ".env"
+        env_file.write_text(f"SUPERMAN_DENO_BIN={env['DENO_INSTALL_PATH']}\n")
+        env_file.chmod(0o600)
+
+        # Simulate operator != runneruser escalating via sudo with a wrong-owner (root) .env.
+        env["PROVISION_SUDO"] = "sudo"
+        env["STUB_INVOKING_USER"] = "operator"
+        env["STUB_INVOKING_UID"] = "1002"
+        env["STUB_RUNNER_OWNER"] = "runneruser"
+        env["STUB_ENV_FILE_OWNER"] = "root"
+
+        # verify_runner_superman_env alone must reject a root-owned .env in a runneruser home.
+        bad_verify = _run_bash(
+            f'source "{PROVISION}"; verify_runner_superman_env',
+            env,
+        )
+        assert bad_verify.returncode != 0
+        assert "owned by root, expected runner home owner runneruser" in bad_verify.stdout
+
+        # Make chown update STUB_ENV_FILE_OWNER state via file marker, or assert chown called
+        # and then verify passes once ownership matches runneruser.
+        fix_res = _run_bash(
+            f'source "{PROVISION}"; ensure_superman_env_in_runner',
+            env,
+        )
+        assert fix_res.returncode == 0, f"stdout={fix_res.stdout}\nstderr={fix_res.stderr}"
+        chown_calls = Path(env["STUB_CHOWN_LOG"]).read_text()
+        assert f"chown runneruser:runneruser {env_file}" in chown_calls
+        assert "-u runneruser" in sudo_log.read_text()
+
+        env["STUB_ENV_FILE_OWNER"] = "runneruser"
+        ok_verify = _run_bash(
+            f'source "{PROVISION}"; verify_runner_superman_env',
+            env,
+        )
+        assert ok_verify.returncode == 0, f"stdout={ok_verify.stdout}\nstderr={ok_verify.stderr}"

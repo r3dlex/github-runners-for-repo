@@ -183,15 +183,13 @@ def evaluate_tier(
         errors.append(jsonschema_error)
     if runner_keys is None:
         runner_keys = _runner_env_keys() if env is None else set()
+    mapping = env if env is not None else os.environ
     for name in PRESENCE_ENV_VARS:
         env_error = check_env_present(name, env, runner_keys)
         if env_error:
             errors.append(env_error)
-        elif env is not None and name in env and env[name] != "":
+        elif (name in mapping and mapping[name] != "") or name in runner_keys:
             print(f"{name}: present")
-        elif name in runner_keys:
-            print(f"{name}: present")
-    mapping = env if env is not None else os.environ
     for secret_name in LEGACY_SECRET_ENV_VARS:
         if (secret_name in mapping and mapping[secret_name] != "") or secret_name in runner_keys:
             print(

@@ -2790,12 +2790,16 @@ parse_env_assignment_key() {
 
 # Atomically maintain SUPERMAN_DENO_BIN in each runner home's .env file as
 # the runner home's owner, preserving existing .env permissions (default 0600),
-# and scrub any SUPERMAN_APP_KEY_PATH entry without printing its value (CI jobs
-# must carry no secrets; Superman ticket 185 fails closed when
-# SUPERMAN_APP_KEY_PATH is present in GITHUB_ACTIONS=true).
+# repairing wrong-owner .env files to the runner home owner, and scrubbing any
+# SUPERMAN_APP_KEY_PATH entry without printing its value (CI jobs must carry
+# no secrets; Superman ticket 185 fails closed when SUPERMAN_APP_KEY_PATH is
+# present in GITHUB_ACTIONS=true).
+#
+# Inspection and rewriting run inside `as_user "$owner"` so a 0600 .env owned
+# by the runner user is readable even when provisioning is invoked by a
+# separate operator account escalating via sudo.
 ensure_superman_env_in_runner() {
-  local runner_dir env_file owner mode raw_mode line key
-  local saw_app_key deno_count exact_deno
+  local runner_dir env_file owner owner_group env_owner mode raw_mode outcome="" status
   while IFS= read -r runner_dir; do
     [ -n "$runner_dir" ] || continue
     is_configured_runner_home "$runner_dir" || continue
@@ -2805,52 +2809,41 @@ ensure_superman_env_in_runner() {
       exit 1
     fi
 
-    mode="600"
-    saw_app_key=0
-    deno_count=0
-    exact_deno=0
-    if [ -f "$env_file" ]; then
-      raw_mode="$(path_mode "$env_file" || true)"
-      if [ -n "$raw_mode" ]; then
-        mode="${raw_mode: -3}"
-      fi
-      while IFS= read -r line || [ -n "$line" ]; do
-        if key="$(parse_env_assignment_key "$line")"; then
-          if [ "$key" = "SUPERMAN_APP_KEY_PATH" ]; then
-            saw_app_key=1
-          elif [ "$key" = "SUPERMAN_DENO_BIN" ]; then
-            deno_count=$((deno_count + 1))
-            if [ "$line" = "SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH" ]; then
-              exact_deno=1
-            fi
-          fi
-        fi
-      done <"$env_file"
-
-      if [ "$saw_app_key" -eq 0 ] && [ "$deno_count" -eq 1 ] && [ "$exact_deno" -eq 1 ]; then
-        continue
-      fi
-      if [ "$saw_app_key" -eq 1 ]; then
-        log "WARN: removing SUPERMAN_APP_KEY_PATH from $env_file (CI jobs must carry no secrets)"
-      fi
-    fi
-
     owner="$(dir_owner "$runner_dir")"
     if [ -z "$owner" ]; then
       log "WARN: cannot determine the owner of $runner_dir; leaving $env_file untouched"
       continue
     fi
+
+    mode="600"
+    if [ -f "$env_file" ]; then
+      raw_mode="$(path_mode "$env_file" || true)"
+      if [ -n "$raw_mode" ]; then
+        mode="${raw_mode: -3}"
+      fi
+      env_owner="$(path_owner "$env_file" || true)"
+      if [ -n "$env_owner" ] && [ "$env_owner" != "$owner" ]; then
+        owner_group="$(id -gn "$owner" 2>/dev/null || printf '%s' "$owner")"
+        if ! run_privileged chown "${owner}:${owner_group}" "$env_file"; then
+          log "ERROR: could not repair ownership of $env_file to ${owner}:${owner_group}"
+          exit 1
+        fi
+        log "repaired ownership of $env_file to ${owner}:${owner_group}"
+      fi
+    fi
+
+    status=0
     # shellcheck disable=SC2016
-    if ! as_user "$owner" sh -c '
+    outcome="$(as_user "$owner" sh -c '
         set -eu
         deno_val="$1"
         env_path="$2"
         runner_home="$3"
         target_mode="$4"
-        umask 077
-        tmp_file="$(mktemp "$runner_home/.env.provision.XXXXXX")"
-        cleanup_tmp() { rm -f -- "$tmp_file" 2>/dev/null || true; }
-        trap cleanup_tmp EXIT
+
+        if [ -L "$env_path" ]; then
+          exit 3
+        fi
 
         parse_key() {
           trimmed="${1#"${1%%[![:space:]]*}"}"
@@ -2878,6 +2871,34 @@ ensure_superman_env_in_runner() {
           esac
         }
 
+        saw_app_key=0
+        deno_count=0
+        exact_deno=0
+        if [ -f "$env_path" ]; then
+          while IFS= read -r line || [ -n "$line" ]; do
+            if key="$(parse_key "$line")"; then
+              if [ "$key" = "SUPERMAN_APP_KEY_PATH" ]; then
+                saw_app_key=1
+              elif [ "$key" = "SUPERMAN_DENO_BIN" ]; then
+                deno_count=$((deno_count + 1))
+                if [ "$line" = "SUPERMAN_DENO_BIN=$deno_val" ]; then
+                  exact_deno=1
+                fi
+              fi
+            fi
+          done < "$env_path"
+
+          if [ "$saw_app_key" -eq 0 ] && [ "$deno_count" -eq 1 ] && [ "$exact_deno" -eq 1 ]; then
+            printf "unchanged"
+            exit 0
+          fi
+        fi
+
+        umask 077
+        tmp_file="$(mktemp "$runner_home/.env.provision.XXXXXX")"
+        cleanup_tmp() { rm -f -- "$tmp_file" 2>/dev/null || true; }
+        trap cleanup_tmp EXIT
+
         wrote_deno=0
         if [ -f "$env_path" ]; then
           while IFS= read -r line || [ -n "$line" ]; do
@@ -2904,11 +2925,26 @@ ensure_superman_env_in_runner() {
         chmod "0${target_mode#0}" "$tmp_file"
         mv -f -- "$tmp_file" "$env_path"
         trap - EXIT
-      ' sh "$DENO_INSTALL_PATH" "$env_file" "$runner_dir" "$mode"; then
+        if [ "$saw_app_key" -eq 1 ]; then
+          printf "updated_removed_app_key"
+        else
+          printf "updated"
+        fi
+      ' sh "$DENO_INSTALL_PATH" "$env_file" "$runner_dir" "$mode")" || status=$?
+    if [ "$status" -ne 0 ]; then
       log "ERROR: could not atomically update $env_file as $owner"
       exit 1
     fi
-    log "updated $env_file (set SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH)"
+    case "$outcome" in
+      unchanged) ;;
+      updated_removed_app_key)
+        log "WARN: removing SUPERMAN_APP_KEY_PATH from $env_file (CI jobs must carry no secrets)"
+        log "updated $env_file (set SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH)"
+        ;;
+      updated)
+        log "updated $env_file (set SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH)"
+        ;;
+    esac
   done < <(runner_home_dirs)
 }
 
@@ -2929,7 +2965,7 @@ verify_binary_for_every_user() {
 }
 
 verify_runner_superman_env() {
-  local runner_dir env_file line key deno_count exact_deno saw_app_key
+  local runner_dir env_file owner env_owner status
   while IFS= read -r runner_dir; do
     [ -n "$runner_dir" ] || continue
     is_configured_runner_home "$runner_dir" || continue
@@ -2938,29 +2974,87 @@ verify_runner_superman_env() {
       log "ERROR: $env_file is missing or not a regular file"
       exit 1
     fi
-    deno_count=0
-    exact_deno=0
-    saw_app_key=0
-    while IFS= read -r line || [ -n "$line" ]; do
-      if key="$(parse_env_assignment_key "$line")"; then
-        if [ "$key" = "SUPERMAN_APP_KEY_PATH" ]; then
-          saw_app_key=1
-        elif [ "$key" = "SUPERMAN_DENO_BIN" ]; then
-          deno_count=$((deno_count + 1))
-          if [ "$line" = "SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH" ]; then
-            exact_deno=1
+    owner="$(dir_owner "$runner_dir")"
+    if [ -z "$owner" ]; then
+      log "ERROR: cannot determine the owner of $runner_dir to verify $env_file"
+      exit 1
+    fi
+    env_owner="$(path_owner "$env_file" || true)"
+    if [ -n "$env_owner" ] && [ "$env_owner" != "$owner" ]; then
+      log "ERROR: $env_file is owned by $env_owner, expected runner home owner $owner"
+      exit 1
+    fi
+    status=0
+    # shellcheck disable=SC2016
+    as_user "$owner" sh -c '
+        set -eu
+        deno_val="$1"
+        env_path="$2"
+        [ ! -L "$env_path" ] && [ -f "$env_path" ] || exit 10
+
+        parse_key() {
+          trimmed="${1#"${1%%[![:space:]]*}"}"
+          case "$trimmed" in
+            "" | "#"*) return 1 ;;
+            *=*)
+              lhs="${trimmed%%=*}"
+              case "$lhs" in
+                export[[:space:]]*)
+                  lhs="${lhs#export}"
+                  lhs="${lhs#"${lhs%%[![:space:]]*}"}"
+                  ;;
+              esac
+              while :; do
+                case "$lhs" in
+                  *[[:space:]]) lhs="${lhs%[[:space:]]}" ;;
+                  *) break ;;
+                esac
+              done
+              [ -n "$lhs" ] || return 1
+              printf "%s" "$lhs"
+              return 0
+              ;;
+            *) return 1 ;;
+          esac
+        }
+
+        deno_count=0
+        exact_deno=0
+        saw_app_key=0
+        while IFS= read -r line || [ -n "$line" ]; do
+          if key="$(parse_key "$line")"; then
+            if [ "$key" = "SUPERMAN_APP_KEY_PATH" ]; then
+              saw_app_key=1
+            elif [ "$key" = "SUPERMAN_DENO_BIN" ]; then
+              deno_count=$((deno_count + 1))
+              if [ "$line" = "SUPERMAN_DENO_BIN=$deno_val" ]; then
+                exact_deno=1
+              fi
+            fi
           fi
+        done < "$env_path"
+        if [ "$saw_app_key" -ne 0 ]; then
+          exit 11
         fi
-      fi
-    done <"$env_file"
-    if [ "$saw_app_key" -ne 0 ]; then
-      log "ERROR: $env_file still defines SUPERMAN_APP_KEY_PATH; CI jobs must carry no secrets"
-      exit 1
-    fi
-    if [ "$deno_count" -ne 1 ] || [ "$exact_deno" -ne 1 ]; then
-      log "ERROR: $env_file does not record a single canonical SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH"
-      exit 1
-    fi
+        if [ "$deno_count" -ne 1 ] || [ "$exact_deno" -ne 1 ]; then
+          exit 12
+        fi
+      ' sh "$DENO_INSTALL_PATH" "$env_file" || status=$?
+    case "$status" in
+      0) ;;
+      2)
+        log "ERROR: could not switch to $owner to verify $env_file"
+        exit 1
+        ;;
+      11)
+        log "ERROR: $env_file still defines SUPERMAN_APP_KEY_PATH; CI jobs must carry no secrets"
+        exit 1
+        ;;
+      *)
+        log "ERROR: $env_file is unreadable by $owner or does not record a single canonical SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH"
+        exit 1
+        ;;
+    esac
   done < <(runner_home_dirs)
 }
 

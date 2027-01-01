@@ -76,10 +76,10 @@ RUNNER_START_INDEX=8 RUNNER_COUNT=1 ./scripts/provision-colima-ci.sh --recreate
 
 ## 4. Native Linux and macOS Runner Hosts
 
-On native Linux (the Precision x64 host serving `r3dlex-linux-x64-1..4`, and the Colima ARM64 VM) and macOS (`mac-arm64-primary`) hosts, invoke `uv run gh-runners provision` as the normal operator account (letting `provision-host.sh` escalate privileged steps via `sudo` so `uv` and Homebrew `brew` remain on `PATH` and `.venv` stays user-owned), or invoke the self-contained `provision-host.sh --doctor-prereqs-only` directly under `sudo`:
+On native Linux (the Precision x64 host serving `r3dlex-linux-x64-1..4`, and the Colima ARM64 VM) and macOS (`mac-arm64-primary`) hosts, invoke `uv run gh-runners provision` as `<runner-user>` (letting `provision-host.sh` escalate privileged steps via `sudo` so `uv` and Homebrew `brew` remain on `PATH` and `.venv` stays user-owned), or invoke the self-contained `provision-host.sh --doctor-prereqs-only` under `sudo` (required when `/home/<runner-user>` is mode `0750` and the operator is signed in as a separate account):
 
 ```bash
-# Full host toolchain + Deno/Superman provisioning (escalates privileged writes via sudo):
+# Run as <runner-user> for full host toolchain + Deno/Superman provisioning:
 RUNNER_HOMES="/home/<runner-user>/actions-runner-1 /home/<runner-user>/actions-runner-2" \
   uv run gh-runners provision
 

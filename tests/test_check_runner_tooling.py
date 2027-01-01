@@ -122,6 +122,26 @@ def test_runner_env_keys_normalizes_export_and_whitespace_without_values(tmp_pat
     }
 
 
+def test_evaluate_tier_with_default_os_environ_prints_present(monkeypatch, capsys) -> None:
+    monkeypatch.setenv("SUPERMAN_DENO_BIN", "/usr/local/bin/deno")
+    monkeypatch.delenv("SUPERMAN_APP_KEY_PATH", raising=False)
+
+    def ok_run(cmd, **_k):
+        if cmd[:2] == ["pnpm", "--version"]:
+            return subprocess.CompletedProcess(cmd, 0, "12.29.0\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    errors = evaluate_tier(
+        "linux-x64",
+        env=None,
+        which=lambda name: f"/usr/local/bin/{name}",
+        run=ok_run,
+        runner_keys=set(),
+    )
+    assert errors == []
+    assert "SUPERMAN_DENO_BIN: present" in capsys.readouterr().out
+
+
 def test_main_ok_on_non_x64_tier(capsys) -> None:
     assert main(["--tier", "mac-arm64-primary"]) == 0
     assert "not required" in capsys.readouterr().out

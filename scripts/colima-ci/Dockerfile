@@ -61,7 +61,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN curl -fsSL -o /tmp/node.tar.xz \
       "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
     && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
-    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
+    && chown root:root /usr/local /usr/local/bin /usr/local/lib \
+    && chmod 0755 /usr/local /usr/local/bin /usr/local/lib \
     && rm /tmp/node.tar.xz \
     && node --version && npm --version
 
@@ -134,8 +136,8 @@ RUN curl -fsSL -o /tmp/lefthook.gz \
       "https://registry.npmjs.org/@tsrs/linux-x64-gnu/-/linux-x64-gnu-${TSRS_VERSION}.tgz" \
     && echo "${TSRS_LINUX_X64_SHA256}  /tmp/tsrs-linux-x64.tgz" | sha256sum -c - \
     && mkdir -p /opt/tsrs/node_modules/tsrs /opt/tsrs/node_modules/@tsrs/linux-x64-gnu \
-    && tar -xzf /tmp/tsrs.tgz -C /opt/tsrs/node_modules/tsrs --strip-components=1 \
-    && tar -xzf /tmp/tsrs-linux-x64.tgz -C /opt/tsrs/node_modules/@tsrs/linux-x64-gnu --strip-components=1 \
+    && tar -xzf /tmp/tsrs.tgz -C /opt/tsrs/node_modules/tsrs --strip-components=1 --no-same-owner \
+    && tar -xzf /tmp/tsrs-linux-x64.tgz -C /opt/tsrs/node_modules/@tsrs/linux-x64-gnu --strip-components=1 --no-same-owner \
     && rm -f /tmp/tsrs.tgz /tmp/tsrs-linux-x64.tgz \
     && chmod 0755 /opt/tsrs/node_modules/tsrs/bin/tsrs /opt/tsrs/node_modules/@tsrs/linux-x64-gnu/tsrs \
     && chmod -R a+rX,go-w /opt/tsrs \
@@ -147,7 +149,7 @@ RUN curl -fsSL -o /tmp/superman.tar.gz \
       "https://github.com/${SUPERMAN_REPO}/archive/${SUPERMAN_COMMIT}.tar.gz" \
     && echo "${SUPERMAN_SOURCE_SHA256}  /tmp/superman.tar.gz" | sha256sum -c - \
     && mkdir -p /usr/local/lib/superman \
-    && tar -xzf /tmp/superman.tar.gz -C /usr/local/lib/superman \
+    && tar -xzf /tmp/superman.tar.gz -C /usr/local/lib/superman --no-same-owner \
     && test -f "/usr/local/lib/superman/superman-${SUPERMAN_COMMIT}/src/main.ts" \
     && printf '%s\n' "${SUPERMAN_SOURCE_SHA256}" > "/usr/local/lib/superman/superman-${SUPERMAN_COMMIT}/.superman-source-sha256" \
     && ln -sfn "/usr/local/lib/superman/superman-${SUPERMAN_COMMIT}" /usr/local/lib/superman/current \
@@ -185,6 +187,10 @@ ENV HOME=/home/runner \
 RUN test "$(id -u)" -eq 1001 \
     && test -x "$SUPERMAN_DENO_BIN" \
     && test -z "${SUPERMAN_APP_KEY_PATH:-}" \
+    && test ! -w /usr/local/bin \
+    && test ! -w /usr/local/lib \
+    && test ! -w /usr/local/bin/deno \
+    && test ! -w /usr/local/bin/superman \
     && command -v git \
     && command -v gh \
     && command -v node \
