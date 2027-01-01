@@ -581,9 +581,16 @@ ensure_node_linux() {
   # be deleted and replaced. A prefix that shares its bin dir with the
   # GitHub CLI is refused instead of silently handing the gh to the
   # runner user.
-  if dir_holds_the_gh "$npm_bin" || dir_holds_host_binary "$npm_bin" "$DENO_INSTALL_PATH" || dir_holds_host_binary "$npm_bin" "$SUPERMAN_INSTALL_PATH"; then
+  if dir_holds_the_gh "$npm_bin"; then
     log "ERROR: the npm prefix $NPM_PREFIX puts its binaries in $npm_bin"
-    log "ERROR: that directory holds a protected host-wide binary ($GH_INSTALL_PATH, $DENO_INSTALL_PATH, or $SUPERMAN_INSTALL_PATH)"
+    log "ERROR: that directory holds the host-wide GitHub CLI ($GH_INSTALL_PATH)"
+    log "ERROR: making it writable by $user would let a job replace the gh"
+    log "ERROR: set NPM_PREFIX to a directory that is not shared with the host binaries"
+    exit 1
+  fi
+  if dir_holds_host_binary "$npm_bin" "$DENO_INSTALL_PATH" || dir_holds_host_binary "$npm_bin" "$SUPERMAN_INSTALL_PATH"; then
+    log "ERROR: the npm prefix $NPM_PREFIX puts its binaries in $npm_bin"
+    log "ERROR: that directory holds a protected host-wide binary ($DENO_INSTALL_PATH or $SUPERMAN_INSTALL_PATH)"
     log "ERROR: making it writable by $user would let a job replace a host-wide CLI"
     log "ERROR: set NPM_PREFIX to a directory that is not shared with the host binaries"
     exit 1
@@ -2756,36 +2763,6 @@ is_configured_runner_home() {
   [ -e "$runner_dir/.env" ] || [ -L "$runner_dir/.env" ] ||
     [ -f "$runner_dir/.path" ] || [ -f "$runner_dir/.runner" ] ||
     [ -f "$runner_dir/run.sh" ] || [ -f "$runner_dir/config.sh" ]
-}
-
-# Parse a .env line's key name identically across detection, atomic rewrite,
-# and verification: strips leading whitespace, optional `export` + whitespace,
-# and trailing whitespace before `=`. Comment/blank/non-assignment lines fail.
-parse_env_assignment_key() {
-  local line="$1" trimmed lhs
-  trimmed="${line#"${line%%[![:space:]]*}"}"
-  case "$trimmed" in
-    "" | "#"*) return 1 ;;
-    *=*)
-      lhs="${trimmed%%=*}"
-      case "$lhs" in
-        export[[:space:]]*)
-          lhs="${lhs#export}"
-          lhs="${lhs#"${lhs%%[![:space:]]*}"}"
-          ;;
-      esac
-      while :; do
-        case "$lhs" in
-          *[[:space:]]) lhs="${lhs%[[:space:]]}" ;;
-          *) break ;;
-        esac
-      done
-      [ -n "$lhs" ] || return 1
-      printf '%s' "$lhs"
-      return 0
-      ;;
-    *) return 1 ;;
-  esac
 }
 
 # Atomically maintain SUPERMAN_DENO_BIN in each runner home's .env file as
