@@ -136,7 +136,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── test_provision_gh.py     # Sandbox tests for pinned gh install & runner-user check
 │   ├── test_provision_path.py   # Sandbox tests for atomic runner .path updates
 │   ├── test_ci_queue_probe.py   # The overflow probe's decision table
-│   └── test_workflow_overflow.py  # The three-lane contract, as text invariants
+│   └── test_workflow_overflow.py  # Hybrid-lane workflow contracts + composite-action argv/fail-closed tests
 ├── specs/                       # Documentation
 │   ├── architecture.md
 │   └── PIPELINES.md

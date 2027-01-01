@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from pathlib import Path
 
-WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
-ACTIONS = Path(__file__).resolve().parents[1] / ".github" / "actions"
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = ROOT / ".github" / "workflows"
+ACTIONS = ROOT / ".github" / "actions"
 
 NON_MATRIX_CI = {
     "build.yml": ("Build (self-hosted)", "build"),
@@ -37,6 +43,96 @@ def _workflow_text(filename: str) -> str:
 
 def _action_text(name: str) -> str:
     return (ACTIONS / name / "action.yml").read_text()
+
+
+def _parse_action_step(
+    action_name: str, step_name: str, inputs: dict[str, str]
+) -> tuple[str, dict[str, str]]:
+    """Parse action.yml as YAML and return (run_script, resolved_env) for the named step."""
+    action = yaml.safe_load(_action_text(action_name))
+    steps = action["runs"]["steps"]
+    matching = [step for step in steps if step.get("name") == step_name]
+    if len(matching) != 1:
+        raise ValueError(
+            f"{action_name}: expected one step named {step_name!r}, found {len(matching)}"
+        )
+    step = matching[0]
+    context = f"{action_name} step {step_name!r}"
+    script = step["run"].strip() + "\n"
+    if "set -euo pipefail" not in script:
+        raise ValueError(f"{context}: run script is not fail-closed (missing set -euo pipefail)")
+    env: dict[str, str] = {}
+    for key, expression in step.get("env", {}).items():
+        input_match = re.fullmatch(r"\$\{\{\s*inputs\.([A-Za-z0-9_-]+)\s*\}\}", expression)
+        if input_match:
+            input_name = input_match.group(1)
+            if input_name not in inputs:
+                raise ValueError(f"{context}: input {input_name!r} was not supplied")
+            env[key] = inputs[input_name]
+        elif re.fullmatch(r"\$\{\{\s*github\.token\s*\}\}", expression):
+            env[key] = "test-token"
+        else:
+            raise ValueError(f"{context}: unsupported expression {expression!r}")
+    return script, env
+
+
+def _inject_mid_script_failure(script: str, context: str) -> str:
+    """Insert a failing command right after the fail-closed preamble."""
+    lines = script.splitlines()
+    preamble = next(
+        (index for index, line in enumerate(lines) if line.strip() == "set -euo pipefail"),
+        None,
+    )
+    if preamble is None:
+        raise ValueError(f"{context}: no set -euo pipefail line to inject a failure after")
+    return "\n".join([*lines[: preamble + 1], "false", *lines[preamble + 1 :]]) + "\n"
+
+
+def _execute_action_step(
+    action_name: str,
+    step_name: str,
+    *,
+    inputs: dict[str, str],
+    tmp_path: Path,
+    python_exit: int = 0,
+    mid_script_failure: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    script, action_env = _parse_action_step(action_name, step_name, inputs)
+    if mid_script_failure:
+        script = _inject_mid_script_failure(script, f"{action_name} step {step_name!r}")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+    argv_file = tmp_path / "argv"
+    stub = bin_dir / "python3"
+    stub.write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\0\' "$@" > "$ARGV_FILE"\nexit "$STUB_PYTHON_EXIT"\n'
+    )
+    stub.chmod(0o755)
+    process_env = {
+        "PATH": f"{bin_dir}{os.pathsep}/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "LANG": "C",
+        "LC_ALL": "C",
+    }
+    process_env.update(action_env)
+    process_env.update(
+        ARGV_FILE=str(argv_file),
+        STUB_PYTHON_EXIT=str(python_exit),
+    )
+    completed = subprocess.run(
+        ["bash", "-c", script],
+        cwd=ROOT,
+        env=process_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    argv = (
+        [argument.decode() for argument in argv_file.read_bytes().split(b"\0")[:-1]]
+        if argv_file.exists()
+        else []
+    )
+    return completed, argv
 
 
 def _job_blocks(text: str) -> dict[str, str]:
@@ -194,6 +290,119 @@ def test_local_lane_actions_keep_checkout_and_contracts_in_the_caller() -> None:
     verdict_action = _action_text("ci-overflow-verdict")
     assert "using: composite" in verdict_action
     assert "tools/ci_overflow_verdict.py --once" in verdict_action
+
+
+_QUEUE_PROBE_INPUTS = {
+    "grace-seconds": "900",
+    "watched-step": "Test (self-hosted) (3.11)",
+    "legs": "311=Test (self-hosted) (3.11)\n\nbuild=Build (self-hosted)\n",
+}
+_QUEUE_PROBE_ARGV = [
+    "tools/ci_queue_probe.py",
+    "--grace",
+    "900",
+    "--step",
+    "Test (self-hosted) (3.11)",
+    "--leg",
+    "311=Test (self-hosted) (3.11)",
+    "--leg",
+    "build=Build (self-hosted)",
+]
+_VERDICT_INPUTS = {
+    "primary-job": "Lint (self-hosted)",
+    "watched-step": "Ruff format check",
+    "hosted-job": "lint (hosted overflow)",
+    "gcp-job": "lint (gcp-x64-run overflow)",
+    "vm-job": "lint (gcp-x64-vm overflow)",
+}
+_VERDICT_ARGV = [
+    "tools/ci_overflow_verdict.py",
+    "--once",
+    "--primary",
+    "Lint (self-hosted)",
+    "--step",
+    "Ruff format check",
+    "--hosted-job",
+    "lint (hosted overflow)",
+    "--gcp-job",
+    "lint (gcp-x64-run overflow)",
+    "--vm-job",
+    "lint (gcp-x64-vm overflow)",
+]
+
+_ACTION_STEP_CASES = (
+    pytest.param(
+        "ci-queue-probe",
+        "Queue probe",
+        _QUEUE_PROBE_INPUTS,
+        _QUEUE_PROBE_ARGV,
+        23,
+        id="queue-probe",
+    ),
+    pytest.param(
+        "ci-overflow-verdict",
+        "Verdict",
+        _VERDICT_INPUTS,
+        _VERDICT_ARGV,
+        29,
+        id="overflow-verdict",
+    ),
+)
+
+_ACTION_STEP_MINIMAL_CASES = (
+    pytest.param("ci-queue-probe", "Queue probe", _QUEUE_PROBE_INPUTS, id="queue-probe"),
+    pytest.param("ci-overflow-verdict", "Verdict", _VERDICT_INPUTS, id="overflow-verdict"),
+)
+
+
+@pytest.mark.parametrize(
+    ("action_name", "step_name", "inputs", "expected_argv", "python_exit"),
+    _ACTION_STEP_CASES,
+)
+def test_action_step_preserves_argv_and_propagates_python_failure(
+    action_name: str,
+    step_name: str,
+    inputs: dict[str, str],
+    expected_argv: list[str],
+    python_exit: int,
+    tmp_path: Path,
+) -> None:
+    completed, argv = _execute_action_step(
+        action_name, step_name, inputs=inputs, tmp_path=tmp_path / "success"
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert argv == expected_argv
+
+    failed, failed_argv = _execute_action_step(
+        action_name,
+        step_name,
+        inputs=inputs,
+        tmp_path=tmp_path / "failure",
+        python_exit=python_exit,
+    )
+    assert failed.returncode == python_exit, (failed.stdout, failed.stderr)
+    assert failed_argv == argv
+
+
+@pytest.mark.parametrize(
+    ("action_name", "step_name", "inputs"),
+    _ACTION_STEP_MINIMAL_CASES,
+)
+def test_action_step_fails_closed_on_a_mid_script_failure(
+    action_name: str,
+    step_name: str,
+    inputs: dict[str, str],
+    tmp_path: Path,
+) -> None:
+    completed, argv = _execute_action_step(
+        action_name,
+        step_name,
+        inputs=inputs,
+        tmp_path=tmp_path / "mid-script-failure",
+        mid_script_failure=True,
+    )
+    assert completed.returncode != 0, (completed.stdout, completed.stderr)
+    assert argv == []
 
 
 def test_canonical_display_names_keep_the_required_contexts() -> None:
