@@ -52,7 +52,8 @@ Four Python modules plus bundled host scripts:
   `--service`, `--service-user`, `--non-interactive`, `--add`, `--remove`,
   `--set`, `--version`, and `--env-file` flags.
 - `scripts/` (bundled inside the package) — `provision-host.sh` +
-  `gh_2.103.3_checksums.txt` (idempotent host toolchain + pinned `gh`
+  `gh_2.103.3_checksums.txt` (idempotent host toolchain, pinned `gh`,
+  checksum-locked Deno `SUPERMAN_DENO_BIN`, and pinned `superman`
   verification), `cleanup-host-disk.sh` (pressure-adaptive 15-minute disk
   reclaim with `/proc` / `lsof` liveness scanning), and
   `install-disk-cleanup.sh` (fail-closed systemd unit installer).
@@ -74,7 +75,9 @@ reproducible Linux x64 runner containers inside a Colima VM for horizontal
 pool capacity (`r3dlex-linux-x64-5..8` and beyond):
 
 - `scripts/colima-ci/Dockerfile` — digest-pinned non-root (`uid 1001`) x64
-  runner image with SHA-256-verified `actions/runner` tarball.
+  runner image with SHA-256-verified `actions/runner`, Node 26, `pnpm`,
+  `gh`, `uv`, checksum-locked Deno (`SUPERMAN_DENO_BIN`), x64 gate tools,
+  and pinned `superman` on `PATH` (never `SUPERMAN_APP_KEY_PATH`).
 - `scripts/colima-ci/entrypoint.sh` — recovers dangling `bin` symlinks,
   supports `--register-only` one-shot token registration via stdin (keeping
   `RUNNER_TOKEN` out of long-lived container env/inspect), then `exec`s

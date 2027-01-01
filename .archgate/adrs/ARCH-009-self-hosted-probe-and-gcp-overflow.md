@@ -45,8 +45,10 @@ Runner order remains: self-hosted fleet, GitHub-hosted, Cloud Run
    it every 15 minutes without hosted minutes. The GitHub cron remains
    best-effort.
 5. The linux-x64 heartbeat flags missing pnpm 12.29.0, biome, tsrs, trivy,
-   Deno, Python `jsonschema`, and the presence (never values) of
-   `SUPERMAN_DENO_BIN` and `SUPERMAN_APP_KEY_PATH`.
+   Deno, `superman`, Python `jsonschema`, and the presence (never values) of
+   `SUPERMAN_DENO_BIN`. Runners and CI jobs carry no GitHub App private key
+   (`SUPERMAN_APP_KEY_PATH`); a legacy definition emits a value-free warning
+   until Superman ticket 185 rollout removes it.
 
 ## Consequences
 

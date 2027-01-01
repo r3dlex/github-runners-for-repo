@@ -2,12 +2,14 @@
 """Flag missing runner tooling and required env-var presence.
 
 The heartbeat already checks git/node/python3. Superman and the x64 image
-contract also need pnpm 12.29.0, biome, tsrs, trivy, Deno, and (on Linux
-x64) the Python `jsonschema` package. Two Superman path variables are checked
-for presence in the job environment and, when the job does not export them,
+contract also need pnpm 12.29.0, biome, tsrs, trivy, Deno, `superman`, and
+(on Linux x64) the Python `jsonschema` package. `SUPERMAN_DENO_BIN` is checked
+for presence in the job environment and, when the job does not export it,
 in the runner `.env` file. The check reports presence only and never prints
-their values. The check fails when a name is absent from both the job
-environment and the runner `.env`.
+values. Runners and CI jobs must carry no GitHub App private key
+(`SUPERMAN_APP_KEY_PATH`); if a legacy runner still defines it prior to the
+Superman ticket 185 rollout, a value-free warning is emitted instead of
+requiring a secret on runners.
 
 The extra tools are required on the linux-x64 heartbeat tier. The
 arm64-mini containers ship almost no host toolchain, so applying the x64
@@ -34,8 +36,9 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 PNPM_VERSION = "12.29.0"
-X64_TOOLS = ("pnpm", "biome", "tsrs", "trivy", "deno")
-PRESENCE_ENV_VARS = ("SUPERMAN_DENO_BIN", "SUPERMAN_APP_KEY_PATH")
+X64_TOOLS = ("pnpm", "biome", "tsrs", "trivy", "deno", "superman")
+PRESENCE_ENV_VARS = ("SUPERMAN_DENO_BIN",)
+LEGACY_SECRET_ENV_VARS = ("SUPERMAN_APP_KEY_PATH",)
 LINUX_X64_TIER = "linux-x64"
 
 
@@ -185,6 +188,14 @@ def evaluate_tier(
             print(f"{name}: present")
         elif name in runner_keys:
             print(f"{name}: present")
+    mapping = env if env is not None else os.environ
+    for secret_name in LEGACY_SECRET_ENV_VARS:
+        if (secret_name in mapping and mapping[secret_name] != "") or secret_name in runner_keys:
+            print(
+                f"::warning::{secret_name} is present on this runner; "
+                "remove GitHub App private key paths once Superman ticket 185 is deployed "
+                "(CI jobs must carry no secrets)"
+            )
     return errors
 
 
@@ -209,8 +220,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not errors:
         print(
             "linux-x64 tooling OK "
-            f"(pnpm {PNPM_VERSION}, biome, tsrs, trivy, deno, jsonschema, "
-            "SUPERMAN_DENO_BIN present, SUPERMAN_APP_KEY_PATH present)"
+            f"(pnpm {PNPM_VERSION}, biome, tsrs, trivy, deno, superman, jsonschema, "
+            "SUPERMAN_DENO_BIN present)"
         )
         return 0
     for error in errors:

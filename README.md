@@ -65,6 +65,19 @@ gap once per host:
   upstream checksum file cannot stand in for one, since it arrives from
   the same origin as the tarball. The install path is checked against
   the default job `PATH` *before* anything is downloaded.
+- **Checksum-locked Deno (`SUPERMAN_DENO_BIN`) and pinned `superman`** —
+  installs Deno (`DENO_VERSION`, default `v2.9.9`) verified against both
+  the archive SHA-256 and extracted binary SHA-256 from
+  `.superman/ci/tool-assets.json` to `/usr/local/bin/deno`, writes
+  `SUPERMAN_DENO_BIN=/usr/local/bin/deno` atomically into each runner
+  home's `.env` file as the runner owner (removing any legacy
+  `SUPERMAN_APP_KEY_PATH` without printing values — CI jobs carry no
+  secrets), and installs a pinned, SHA-256-verified `superman` source
+  tree with a startup-neutralized `/usr/local/bin/superman` launcher on
+  the default CI job `PATH`. Pass `--doctor-prereqs-only` to
+  `provision-host.sh` for minimal container runners such as
+  `r3dlex-linux-arm64-mini-*`; see
+  [`docs/runner-doctor-provisioning.md`](docs/runner-doctor-provisioning.md).
 
 ```bash
 gh-runners provision        # safe to re-run; checks before it installs

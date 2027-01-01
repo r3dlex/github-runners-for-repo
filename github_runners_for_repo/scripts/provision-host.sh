@@ -69,6 +69,14 @@
 #     installs the native binary to ~/.archgate/bin/archgate. On Linux/x64
 #     and macOS the official install script downloads the platform binary
 #     to the same location.
+#   - Deno (pinned to the reviewed .superman/ci/tool-assets.json release,
+#     verified by both archive and extracted-binary sha256, installed to
+#     /usr/local/bin/deno and exposed via SUPERMAN_DENO_BIN in each
+#     runner's .env file; never writes SUPERMAN_APP_KEY_PATH).
+#   - superman (pinned to a 40-hex commit and recorded source-archive
+#     sha256, unpacked under /usr/local/lib/superman and exposed on the
+#     default CI job PATH via a startup-neutralized /usr/local/bin/superman
+#     launcher).
 #   - All installed user-local bin dirs are prepended to the runner's
 #     `.path` file so the actions-runner service inherits them.
 #
@@ -126,6 +134,25 @@ ARCHGATE_VERSION="${ARCHGATE_VERSION:-v0.60.0}"
 GH_INSTALL_PATH="${GH_INSTALL_PATH:-/usr/local/bin/gh}"
 GH_VERSION="${GH_VERSION:-v2.103.3}"
 
+# Pinned Deno runtime matching the reviewed .superman/ci/tool-assets.json
+# contract. Both the release zip sha256 and the extracted binary sha256 are
+# verified before installation, and SUPERMAN_DENO_BIN is written to each
+# runner home's .env file (never SUPERMAN_APP_KEY_PATH — CI jobs must carry
+# no secrets).
+DENO_INSTALL_PATH="${DENO_INSTALL_PATH:-/usr/local/bin/deno}"
+DENO_VERSION="${DENO_VERSION:-v2.9.9}"
+
+# Pinned Superman CLI source archive and startup-neutralized launcher on the
+# default CI job PATH. SUPERMAN_COMMIT must be a full 40-character lowercase
+# hex commit SHA paired with a recorded (or explicitly supplied 64-hex)
+# SUPERMAN_SOURCE_SHA256; mutable refs such as latest, main or HEAD are
+# refused before any download.
+SUPERMAN_INSTALL_PATH="${SUPERMAN_INSTALL_PATH:-/usr/local/bin/superman}"
+SUPERMAN_INSTALL_ROOT="${SUPERMAN_INSTALL_ROOT:-/usr/local/lib/superman}"
+SUPERMAN_REPO="${SUPERMAN_REPO:-r3dlex/superman}"
+SUPERMAN_COMMIT="${SUPERMAN_COMMIT:-6505e6b9400bc2c8fa5f8edb4c7deb2f7650a846}"
+SUPERMAN_SOURCE_SHA256="${SUPERMAN_SOURCE_SHA256:-}"
+
 # The runner homes on this host, as ABSOLUTE paths, separated by spaces.
 # Same knob as install-disk-cleanup.sh uses, so an operator points both
 # at the same place. Unset means "discover them" (see home_parents): a
@@ -163,6 +190,7 @@ fi
 # `sudo -n`, where a missing password fails the provisioning instead of
 # hanging on a prompt.
 NON_INTERACTIVE=0
+DOCTOR_PREREQS_ONLY=0
 
 # Whether the escalation command is a real sudo. The flags that belong to
 # sudo are only passed to it: a pinned escalation command — the tests pin
@@ -172,10 +200,12 @@ is_sudo() {
 }
 
 usage() {
-  log "usage: $0 [--non-interactive]"
-  log "  --non-interactive  the privileged steps must not prompt for a password;"
-  log "                     a missing password fails the provisioning instead"
-  log "                     of hanging on a prompt"
+  log "usage: $0 [--non-interactive] [--doctor-prereqs-only]"
+  log "  --non-interactive      the privileged steps must not prompt for a password;"
+  log "                         a missing password fails the provisioning instead"
+  log "                         of hanging on a prompt"
+  log "  --doctor-prereqs-only  provision and verify only checksum-locked Deno"
+  log "                         (SUPERMAN_DENO_BIN) and pinned superman on PATH"
 }
 
 parse_args() {
@@ -183,6 +213,7 @@ parse_args() {
   for arg in "$@"; do
     case "$arg" in
       --non-interactive) NON_INTERACTIVE=1 ;;
+      --doctor-prereqs-only) DOCTOR_PREREQS_ONLY=1 ;;
       -h | --help)
         usage
         exit 0
@@ -550,10 +581,10 @@ ensure_node_linux() {
   # be deleted and replaced. A prefix that shares its bin dir with the
   # GitHub CLI is refused instead of silently handing the gh to the
   # runner user.
-  if dir_holds_the_gh "$npm_bin"; then
+  if dir_holds_the_gh "$npm_bin" || dir_holds_host_binary "$npm_bin" "$DENO_INSTALL_PATH" || dir_holds_host_binary "$npm_bin" "$SUPERMAN_INSTALL_PATH"; then
     log "ERROR: the npm prefix $NPM_PREFIX puts its binaries in $npm_bin"
-    log "ERROR: that directory holds the host-wide GitHub CLI ($GH_INSTALL_PATH)"
-    log "ERROR: making it writable by $user would let a job replace the gh"
+    log "ERROR: that directory holds a protected host-wide binary ($GH_INSTALL_PATH, $DENO_INSTALL_PATH, or $SUPERMAN_INSTALL_PATH)"
+    log "ERROR: making it writable by $user would let a job replace a host-wide CLI"
     log "ERROR: set NPM_PREFIX to a directory that is not shared with the host binaries"
     exit 1
   fi
@@ -1974,8 +2005,985 @@ verify_gh_for_every_user() {
   log "verified: $gh_path is executable by every user on this host"
 }
 
+# Root owner:group specification across Linux (root:root) and Darwin
+# (root:wheel). When `id -gn root` cannot resolve, root:root is used.
+root_owner_spec() {
+  local grp
+  grp="$(id -gn root 2>/dev/null || true)"
+  if [ -z "$grp" ]; then
+    grp="root"
+  fi
+  printf 'root:%s' "$grp"
+}
+
+# Canonical directory containing a target binary or tree path.
+canonical_parent_dir() {
+  local target="$1" dir
+  dir="$(dirname "$target")"
+  if [ -d "$dir" ]; then
+    (cd "$dir" 2>/dev/null && pwd -P) || printf '%s' "$dir"
+  else
+    printf '%s' "$dir"
+  fi
+}
+
+# True when $1 equals or contains the directory holding $2.
+dir_holds_host_binary() {
+  local dir="$1" target="$2" target_dir
+  [ -n "$dir" ] || return 1
+  [ -n "$target" ] || return 1
+  if [ -d "$dir" ]; then
+    dir="$( (cd "$dir" 2>/dev/null && pwd -P) || printf '%s' "$dir" )"
+  fi
+  target_dir="$(canonical_parent_dir "$target")"
+  if [ "$dir" = "$target_dir" ]; then
+    return 0
+  fi
+  if [ "${target_dir#"$dir"/}" != "$target_dir" ]; then
+    return 0
+  fi
+  return 1
+}
+
+# Assert that a directory holding a host-wide tool belongs to root and is
+# neither group nor world writable, so pull-request code running as the
+# runner user cannot unlink or replace the binary.
+assert_dir_root_protected() {
+  local raw_dir="$1" label="$2" dir mode owner group_bit other_bit
+  if [ -d "$raw_dir" ]; then
+    dir="$( (cd "$raw_dir" 2>/dev/null && pwd -P) || printf '%s' "$raw_dir" )"
+  else
+    dir="$raw_dir"
+  fi
+  mode="$(path_mode "$dir")"
+  if [ -z "$mode" ]; then
+    log "ERROR: could not read the mode of $dir"
+    log "ERROR: the directory that holds $label could not be checked"
+    return 1
+  fi
+  mode="${mode: -3}"
+  group_bit="${mode:1:1}"
+  other_bit="${mode:2:1}"
+  case "$group_bit" in
+    2 | 3 | 6 | 7)
+      log "ERROR: $dir is group writable"
+      log "ERROR: a member of the group could replace $label"
+      return 1
+      ;;
+  esac
+  case "$other_bit" in
+    2 | 3 | 6 | 7)
+      log "ERROR: $dir is writable by every user on this host"
+      log "ERROR: any of them could replace $label"
+      return 1
+      ;;
+  esac
+  owner="$(path_owner "$dir")"
+  if [ "$owner" != "root" ]; then
+    log "ERROR: $dir is not owned by root"
+    log "ERROR: only root may replace $label"
+    return 1
+  fi
+  log "verified: $dir is owned by root and is not writable by anyone but root"
+}
+
+assert_host_install_path_on_job_path() {
+  local install_path="$1" tool_name="$2" install_dir
+  install_dir="$(dirname "$install_path")"
+  case ":${DEFAULT_JOB_PATH}:" in
+    *":${install_dir}:"*) return 0 ;;
+  esac
+  log "ERROR: $install_dir is not on the default job PATH"
+  log "ERROR: jobs that call '$tool_name' would fail with '$tool_name: not found'"
+  log "ERROR: the default job PATH is $DEFAULT_JOB_PATH"
+  return 1
+}
+
+repair_host_binary() {
+  local binary_path="$1" owner_spec
+  owner_spec="$(root_owner_spec)"
+  if ! run_privileged chmod 0755 "$binary_path"; then
+    log "ERROR: could not make $binary_path world executable"
+    return 1
+  fi
+  if ! run_privileged chown "$owner_spec" "$binary_path"; then
+    log "ERROR: could not set the owner of $binary_path to $owner_spec"
+    return 1
+  fi
+}
+
+world_readable() {
+  local file="$1" mode other
+  mode="$(path_mode "$file")"
+  [ -n "$mode" ] || return 1
+  other="${mode: -1}"
+  case "$other" in
+    4 | 5 | 6 | 7) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+job_path_binary() {
+  local name="$1" dir
+  local IFS=:
+  for dir in $DEFAULT_JOB_PATH; do
+    if [ -x "$dir/$name" ]; then
+      printf '%s' "$dir/$name"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Download an HTTPS asset using curl, falling back to Node's built-in fetch
+# on minimal containers (such as r3dlex-linux-arm64-mini-*) that ship node
+# and git without curl.
+download_https_file() {
+  local url="$1" dest="$2"
+  case "$url" in
+    https://*) ;;
+    *)
+      log "ERROR: refusing non-HTTPS download URL: $url"
+      return 1
+      ;;
+  esac
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$dest"
+    return $?
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("node:fs");
+      const [url, dest] = process.argv.slice(1);
+      fetch(url, { redirect: "follow" }).then(async (res) => {
+        if (!res.ok) {
+          process.stderr.write(`HTTP ${res.status} for ${url}\n`);
+          process.exit(1);
+        }
+        fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+      }).catch((err) => {
+        process.stderr.write(`${err.message}\n`);
+        process.exit(1);
+      });
+    ' "$url" "$dest"
+    return $?
+  fi
+  log "ERROR: neither curl nor node is available to download $url"
+  return 1
+}
+
+# Extract a single named member from a .zip archive without relying on
+# host-specific tools: tries unzip, then python3 zipfile, then Node's
+# built-in node:zlib inflateRawSync (matching Superman's deno-bootstrap
+# zip extractor for minimal Node-only container runners).
+extract_zip_entry() {
+  local zip_file="$1" entry_name="$2" dest_file="$3"
+  if command -v unzip >/dev/null 2>&1; then
+    if unzip -p "$zip_file" "$entry_name" >"$dest_file"; then
+      [ -s "$dest_file" ] && return 0
+    fi
+    return 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("node:fs");
+      const zlib = require("node:zlib");
+      const [zipPath, wanted, outPath] = process.argv.slice(1);
+      const buf = fs.readFileSync(zipPath);
+      let eocd = -1;
+      for (let i = buf.length - 22; i >= 0 && i >= buf.length - 22 - 0xffff; i--) {
+        if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+      }
+      if (eocd < 0) throw new Error("not a zip archive");
+      const count = buf.readUInt16LE(eocd + 10);
+      let at = buf.readUInt32LE(eocd + 16);
+      for (let idx = 0; idx < count; idx++) {
+        if (at + 46 > buf.length || buf.readUInt32LE(at) !== 0x02014b50) {
+          throw new Error("malformed zip central directory");
+        }
+        const method = buf.readUInt16LE(at + 10);
+        const compSize = buf.readUInt32LE(at + 20);
+        const uncompSize = buf.readUInt32LE(at + 24);
+        const nameLen = buf.readUInt16LE(at + 28);
+        const extraLen = buf.readUInt16LE(at + 30);
+        const commentLen = buf.readUInt16LE(at + 32);
+        const localOff = buf.readUInt32LE(at + 42);
+        const name = buf.subarray(at + 46, at + 46 + nameLen).toString("utf8");
+        at += 46 + nameLen + extraLen + commentLen;
+        if (name !== wanted) continue;
+        if (localOff + 30 > buf.length || buf.readUInt32LE(localOff) !== 0x04034b50) {
+          throw new Error("malformed zip local header");
+        }
+        const lName = buf.readUInt16LE(localOff + 26);
+        const lExtra = buf.readUInt16LE(localOff + 28);
+        const start = localOff + 30 + lName + lExtra;
+        const raw = buf.subarray(start, start + compSize);
+        const out = method === 0 ? Buffer.from(raw) : method === 8 ? zlib.inflateRawSync(raw) : null;
+        if (!out || out.length !== uncompSize) throw new Error("zip entry inflate mismatch");
+        fs.writeFileSync(outPath, out, { mode: 0o755 });
+        process.exit(0);
+      }
+      throw new Error(`entry ${wanted} not found in zip`);
+    ' "$zip_file" "$entry_name" "$dest_file"
+    return $?
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import pathlib, sys, zipfile
+zip_path, wanted, out_path = sys.argv[1:4]
+with zipfile.ZipFile(zip_path) as zf:
+    data = zf.read(wanted)
+path = pathlib.Path(out_path)
+path.write_bytes(data)
+path.chmod(0o755)
+' "$zip_file" "$entry_name" "$dest_file"
+    return $?
+  fi
+  log "ERROR: none of unzip, node, or python3 is available to unpack $zip_file"
+  return 1
+}
+
+deno_version() {
+  if [ "$DENO_VERSION" = "latest" ] || [ -z "$DENO_VERSION" ]; then
+    log_stderr "ERROR: DENO_VERSION=latest is not supported: the Deno install is pinned"
+    log_stderr "ERROR: set DENO_VERSION to a release recorded in deno_expected_sha256"
+    return 1
+  fi
+  printf '%s' "${DENO_VERSION#v}"
+}
+
+deno_platform() {
+  case "${uname_s}-${uname_m}" in
+    Linux-aarch64 | Linux-arm64) printf 'linux-arm64' ;;
+    Linux-x86_64 | Linux-amd64) printf 'linux-x64' ;;
+    Darwin-arm64 | Darwin-aarch64) printf 'darwin-arm64' ;;
+    *)
+      log_stderr "ERROR: unsupported platform '${uname_s}/${uname_m}' for pinned Deno install"
+      return 1
+      ;;
+  esac
+}
+
+deno_target() {
+  case "$1" in
+    linux-arm64) printf 'aarch64-unknown-linux-gnu' ;;
+    linux-x64) printf 'x86_64-unknown-linux-gnu' ;;
+    darwin-arm64) printf 'aarch64-apple-darwin' ;;
+    *) return 1 ;;
+  esac
+}
+
+# Exact archive sha256 pins from .superman/ci/tool-assets.json (Deno 2.9.9).
+deno_expected_sha256() {
+  local version="$1" platform="$2"
+  case "${version}-${platform}" in
+    2.9.9-darwin-arm64)
+      printf '09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f'
+      ;;
+    2.9.9-linux-x64)
+      printf '96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909'
+      ;;
+    2.9.9-linux-arm64)
+      printf '038787cef2029b4c8260abfea17bbfd7b7af2d62e023d4d629d0006848c36df1'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Exact extracted binary sha256 pins from .superman/ci/tool-assets.json (Deno 2.9.9).
+deno_binary_sha256() {
+  local version="$1" platform="$2"
+  case "${version}-${platform}" in
+    2.9.9-darwin-arm64)
+      printf 'ae2721a7c8ab143131475fe3c28f36ac8b8a0fc0570821cb441e39e2f9e7f98d'
+      ;;
+    2.9.9-linux-x64)
+      printf 'db2a5857522380eb5181819a52be76d0d2dec03145873e0da95a322bf9ebd730'
+      ;;
+    2.9.9-linux-arm64)
+      printf 'f09244447cc8b457198f4979fd1533b7ad6d65816ac5260aecbe8d1d508e12a5'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+deno_file_matches_pin() {
+  local version="$1" platform="$2" actual expected
+  [ -f "$DENO_INSTALL_PATH" ] || return 1
+  [ -L "$DENO_INSTALL_PATH" ] && return 1
+  expected="$(deno_binary_sha256 "$version" "$platform" || true)"
+  [ -n "$expected" ] || return 1
+  actual="$(file_sha256 "$DENO_INSTALL_PATH")" || return 1
+  [ "$actual" = "$expected" ]
+}
+
+install_deno_release() {
+  local tmpdir="$1" version="$2" platform="$3" asset="$4" url="$5"
+  local expected_zip actual_zip expected_bin actual_bin binary install_dir staged
+
+  expected_zip="$(deno_expected_sha256 "$version" "$platform" || true)"
+  expected_bin="$(deno_binary_sha256 "$version" "$platform" || true)"
+  if [ -z "$expected_zip" ] || [ -z "$expected_bin" ]; then
+    log "ERROR: no pinned sha256 for Deno ${version} ${platform}"
+    return 1
+  fi
+  if ! download_https_file "$url" "$tmpdir/$asset"; then
+    log "ERROR: the download of $asset failed"
+    return 1
+  fi
+  if ! actual_zip="$(file_sha256 "$tmpdir/$asset")"; then
+    log "ERROR: could not compute the sha256 of $asset"
+    return 1
+  fi
+  if [ "$actual_zip" != "$expected_zip" ]; then
+    log "ERROR: sha256 mismatch for $asset"
+    log "ERROR: expected $expected_zip"
+    log "ERROR: got      $actual_zip"
+    return 1
+  fi
+  binary="$tmpdir/deno"
+  if ! extract_zip_entry "$tmpdir/$asset" "deno" "$binary"; then
+    log "ERROR: could not unpack deno from $asset"
+    return 1
+  fi
+  if ! actual_bin="$(file_sha256 "$binary")"; then
+    log "ERROR: could not compute the sha256 of the unpacked deno binary"
+    return 1
+  fi
+  if [ "$actual_bin" != "$expected_bin" ]; then
+    log "ERROR: binary sha256 mismatch for deno (${version} ${platform})"
+    log "ERROR: expected $expected_bin"
+    log "ERROR: got      $actual_bin"
+    return 1
+  fi
+  log "verified: $asset matches archive sha256 $actual_zip and binary sha256 $actual_bin"
+
+  install_dir="$(dirname "$DENO_INSTALL_PATH")"
+  if ! run_privileged mkdir -p -m 0755 "$install_dir"; then
+    log "ERROR: could not create $install_dir"
+    return 1
+  fi
+  if ! assert_dir_root_protected "$install_dir" "$DENO_INSTALL_PATH"; then
+    log "ERROR: Deno was not installed into a root-protected directory"
+    return 1
+  fi
+  staged="${DENO_INSTALL_PATH}.new.$$"
+  if ! run_privileged install -m 0755 "$binary" "$staged"; then
+    log "ERROR: could not stage deno to $staged"
+    run_privileged rm -f "$staged" || true
+    return 1
+  fi
+  if ! run_privileged mv -f "$staged" "$DENO_INSTALL_PATH"; then
+    log "ERROR: could not install deno to $DENO_INSTALL_PATH"
+    run_privileged rm -f "$staged" || true
+    return 1
+  fi
+}
+
+ensure_deno() {
+  local version platform target asset url tmpdir previous_exit_trap
+  if ! version="$(deno_version)"; then
+    exit 1
+  fi
+  if ! platform="$(deno_platform)"; then
+    exit 1
+  fi
+  target="$(deno_target "$platform")" || {
+    log "ERROR: no Deno target triple for $platform"
+    exit 1
+  }
+  if ! assert_host_install_path_on_job_path "$DENO_INSTALL_PATH" "deno"; then
+    exit 1
+  fi
+  if ! deno_expected_sha256 "$version" "$platform" >/dev/null ||
+    ! deno_binary_sha256 "$version" "$platform" >/dev/null; then
+    log "ERROR: no pinned sha256 for Deno ${version} ${platform}"
+    log "ERROR: add the archive and binary digests from .superman/ci/tool-assets.json"
+    exit 1
+  fi
+
+  if [ -e "$DENO_INSTALL_PATH" ] || [ -L "$DENO_INSTALL_PATH" ]; then
+    if ! assert_dir_root_protected "$(dirname "$DENO_INSTALL_PATH")" "$DENO_INSTALL_PATH"; then
+      exit 1
+    fi
+    if [ ! -L "$DENO_INSTALL_PATH" ] && [ -f "$DENO_INSTALL_PATH" ] &&
+      deno_file_matches_pin "$version" "$platform"; then
+      log "deno ${version} already present at $DENO_INSTALL_PATH"
+      if ! repair_host_binary "$DENO_INSTALL_PATH"; then
+        exit 1
+      fi
+      return
+    fi
+    log "replacing Deno at $DENO_INSTALL_PATH (the on-disk file is not the pinned binary)"
+  else
+    log "installing Deno ${version} (${platform})"
+  fi
+
+  asset="deno-${target}.zip"
+  url="https://github.com/denoland/deno/releases/download/v${version}/${asset}"
+
+  tmpdir="$(mktemp -d)"
+  previous_exit_trap="$(trap -p EXIT)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmpdir'" EXIT
+  if ! install_deno_release "$tmpdir" "$version" "$platform" "$asset" "$url"; then
+    rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
+    restore_exit_trap "$previous_exit_trap"
+    exit 1
+  fi
+  rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
+  restore_exit_trap "$previous_exit_trap"
+  if ! repair_host_binary "$DENO_INSTALL_PATH"; then
+    exit 1
+  fi
+  log "deno $("$DENO_INSTALL_PATH" --version | head -1) installed to $DENO_INSTALL_PATH"
+}
+
+superman_commit() {
+  case "$SUPERMAN_COMMIT" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+      printf '%s' "$SUPERMAN_COMMIT"
+      return 0
+      ;;
+  esac
+  log_stderr "ERROR: SUPERMAN_COMMIT must be a full 40-character lowercase hex commit SHA (got '$SUPERMAN_COMMIT')"
+  log_stderr "ERROR: mutable refs such as latest, main or HEAD are refused"
+  return 1
+}
+
+superman_repo_slug() {
+  if [[ "$SUPERMAN_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    printf '%s' "$SUPERMAN_REPO"
+    return 0
+  fi
+  log_stderr "ERROR: invalid SUPERMAN_REPO '$SUPERMAN_REPO' (expected owner/repo)"
+  return 1
+}
+
+# Recorded sha256 of https://github.com/r3dlex/superman/archive/<commit>.tar.gz.
+superman_recorded_source_sha256() {
+  local commit="$1"
+  case "$commit" in
+    6505e6b9400bc2c8fa5f8edb4c7deb2f7650a846)
+      printf '57cb3bf97b03ce843630b30798d4eaa4860644a05f384ed71e08aa6d05259b3f'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+superman_expected_source_sha256() {
+  local commit="$1" recorded=""
+  recorded="$(superman_recorded_source_sha256 "$commit" || true)"
+  if [ -n "$SUPERMAN_SOURCE_SHA256" ]; then
+    if ! [[ "$SUPERMAN_SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+      log_stderr "ERROR: SUPERMAN_SOURCE_SHA256 must be a 64-character lowercase hex sha256"
+      return 1
+    fi
+    if [ -n "$recorded" ] && [ "$SUPERMAN_SOURCE_SHA256" != "$recorded" ]; then
+      log_stderr "ERROR: SUPERMAN_SOURCE_SHA256 disagrees with the recorded sha256 for $commit"
+      return 1
+    fi
+    printf '%s' "$SUPERMAN_SOURCE_SHA256"
+    return 0
+  fi
+  if [ -n "$recorded" ]; then
+    printf '%s' "$recorded"
+    return 0
+  fi
+  log_stderr "ERROR: no pinned sha256 for Superman commit $commit"
+  log_stderr "ERROR: record the archive digest in superman_recorded_source_sha256 or pass a verified 64-hex SUPERMAN_SOURCE_SHA256"
+  return 1
+}
+
+# Render the startup-neutralized POSIX sh launcher matching Superman's
+# .superman/release/manifest.json sourceLaunch contract:
+# - scrubs forbidden Deno/Node/linker startup controls via /usr/bin/env -i;
+# - preserves only allowlisted CI/caller variables without word-splitting;
+# - uses SUPERMAN_DENO_BIN when set and falls back to DENO_INSTALL_PATH only
+#   for executing Deno itself, so `superman doctor` still catches a runner
+#   whose environment failed to export SUPERMAN_DENO_BIN.
+render_superman_launcher() {
+  local entrypoint="$1" default_deno="$2"
+  local q_entry q_deno
+  q_entry="$(quote_for_shell "$entrypoint")"
+  q_deno="$(quote_for_shell "$default_deno")"
+  cat <<EOF
+#!/bin/sh
+set -eu
+SUPERMAN_ENTRYPOINT=$q_entry
+DEFAULT_DENO_BIN=$q_deno
+deno_exec="\${SUPERMAN_DENO_BIN:-\$DEFAULT_DENO_BIN}"
+if [ ! -x "\$deno_exec" ]; then
+  printf 'superman: pinned deno runtime is missing or not executable at %s\n' "\$deno_exec" >&2
+  exit 127
+fi
+if [ ! -f "\$SUPERMAN_ENTRYPOINT" ]; then
+  printf 'superman: pinned entrypoint is missing at %s\n' "\$SUPERMAN_ENTRYPOINT" >&2
+  exit 127
+fi
+PATH="\${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+export PATH
+set -- \\
+  "DENO_NO_UPDATE_CHECK=1" \\
+  "DENO_NO_PACKAGE_JSON=1" \\
+  "DENO_NO_PROMPT=1" \\
+  "\$deno_exec" run \\
+  --no-prompt --no-config --no-lock --no-npm --no-remote \\
+  --allow-read --allow-write --allow-env --allow-run --allow-net=api.github.com \\
+  "\$SUPERMAN_ENTRYPOINT" "\$@"
+for _var in \\
+  PATH HOME TMPDIR USER LOGNAME LANG LC_ALL CI NO_COLOR \\
+  RUNNER_TEMP RUNNER_NAME RUNNER_OS RUNNER_ARCH \\
+  GITHUB_ACTIONS GITHUB_EVENT_NAME GITHUB_EVENT_PATH \\
+  GITHUB_REF GITHUB_REF_NAME GITHUB_REF_TYPE GITHUB_HEAD_REF GITHUB_BASE_REF \\
+  GITHUB_SHA GITHUB_WORKSPACE GITHUB_REPOSITORY GITHUB_RUN_ID GITHUB_RUN_ATTEMPT \\
+  HEAD_REF BASE_REF HEAD_SHA BASE_SHA \\
+  GH_TOKEN GITHUB_TOKEN GH_CONFIG_DIR CLAUDE_CONFIG_DIR \\
+  ARCHGATE_BIN ARCHGATE_TELEMETRY TRIVY_BIN TRIVY_CACHE_DIR \\
+  SUPERMAN_DENO_BIN SUPERMAN_NODE_BIN SUPERMAN_APP_ID SUPERMAN_APP_INSTALLATION_ID \\
+  SUPERMAN_APP_KEY_PATH SUPERMAN_LEG SUPERMAN_WORKFLOW SUPERMAN_JOB \\
+  SUPERMAN_NIGHTLY_UNCACHED SUPERMAN_COVERAGE_REPORT COVERAGE_MODE
+do
+  eval 'if [ "\${'"\$_var"'+x}" = "x" ]; then set -- "'"\$_var"'=\$'"\$_var"'" "\$@"; fi'
+done
+exec /usr/bin/env -i "\$@"
+EOF
+}
+
+superman_tree_matches_pin() {
+  local tree_dir="$1" expected_sha="$2" stamp=""
+  [ ! -L "$tree_dir" ] || return 1
+  [ -d "$tree_dir" ] || return 1
+  [ -f "$tree_dir/src/main.ts" ] || return 1
+  [ -f "$tree_dir/.superman-source-sha256" ] || return 1
+  [ ! -L "$tree_dir/.superman-source-sha256" ] || return 1
+  IFS= read -r stamp <"$tree_dir/.superman-source-sha256" 2>/dev/null || return 1
+  [ "$stamp" = "$expected_sha" ]
+}
+
+install_superman_release() {
+  local tmpdir="$1" repo="$2" commit="$3" expected_sha="$4" tree_dir="$5" launcher_file="$6"
+  local archive url actual_sha unpacked owner_spec install_dir staged_tree old_tree staged_bin
+
+  archive="$tmpdir/superman-${commit}.tar.gz"
+  url="https://github.com/${repo}/archive/${commit}.tar.gz"
+
+  if ! superman_tree_matches_pin "$tree_dir" "$expected_sha"; then
+    if ! download_https_file "$url" "$archive"; then
+      log "ERROR: the download of Superman source archive $url failed"
+      return 1
+    fi
+    if ! actual_sha="$(file_sha256 "$archive")"; then
+      log "ERROR: could not compute the sha256 of $archive"
+      return 1
+    fi
+    if [ "$actual_sha" != "$expected_sha" ]; then
+      log "ERROR: sha256 mismatch for Superman archive ${commit}.tar.gz"
+      log "ERROR: expected $expected_sha"
+      log "ERROR: got      $actual_sha"
+      return 1
+    fi
+    mkdir -p "$tmpdir/unpack"
+    if ! tar -xzf "$archive" -C "$tmpdir/unpack"; then
+      log "ERROR: could not unpack Superman archive $archive"
+      return 1
+    fi
+    unpacked="$tmpdir/unpack/superman-${commit}"
+    if [ ! -d "$unpacked" ]; then
+      # Support repositories whose archive root directory uses the repo name.
+      local cand
+      for cand in "$tmpdir/unpack"/*; do
+        if [ -d "$cand" ]; then
+          unpacked="$cand"
+          break
+        fi
+      done
+    fi
+    if [ -z "$unpacked" ] || [ ! -f "$unpacked/src/main.ts" ]; then
+      log "ERROR: Superman archive for $commit does not contain src/main.ts"
+      return 1
+    fi
+    printf '%s\n' "$expected_sha" >"$unpacked/.superman-source-sha256"
+    chmod -R a+rX,go-w "$unpacked"
+
+    if ! run_privileged mkdir -p -m 0755 "$SUPERMAN_INSTALL_ROOT"; then
+      log "ERROR: could not create $SUPERMAN_INSTALL_ROOT"
+      return 1
+    fi
+    if ! assert_dir_root_protected "$SUPERMAN_INSTALL_ROOT" "$tree_dir"; then
+      log "ERROR: Superman root $SUPERMAN_INSTALL_ROOT is not root-protected"
+      return 1
+    fi
+    owner_spec="$(root_owner_spec)"
+    staged_tree="${tree_dir}.new.$$"
+    run_privileged rm -rf "$staged_tree" || true
+    if ! run_privileged mv -f "$unpacked" "$staged_tree"; then
+      log "ERROR: could not stage Superman source tree to $staged_tree"
+      run_privileged rm -rf "$staged_tree" || true
+      return 1
+    fi
+    if ! run_privileged chmod -R a+rX,go-w "$staged_tree" ||
+      ! run_privileged chown -R "$owner_spec" "$staged_tree"; then
+      log "ERROR: could not set permissions/ownership on $staged_tree"
+      run_privileged rm -rf "$staged_tree" || true
+      return 1
+    fi
+    old_tree="${tree_dir}.old.$$"
+    if [ -e "$tree_dir" ] || [ -L "$tree_dir" ]; then
+      run_privileged mv -f "$tree_dir" "$old_tree" || {
+        run_privileged rm -rf "$staged_tree" || true
+        return 1
+      }
+    fi
+    if ! run_privileged mv -f "$staged_tree" "$tree_dir"; then
+      log "ERROR: could not move $staged_tree into $tree_dir"
+      if [ -e "$old_tree" ]; then
+        run_privileged mv -f "$old_tree" "$tree_dir" || true
+      fi
+      run_privileged rm -rf "$staged_tree" || true
+      return 1
+    fi
+    run_privileged rm -rf "$old_tree" || true
+    log "verified: Superman ${commit} matches sha256 $expected_sha"
+  fi
+
+  install_dir="$(dirname "$SUPERMAN_INSTALL_PATH")"
+  if ! run_privileged mkdir -p -m 0755 "$install_dir"; then
+    log "ERROR: could not create $install_dir"
+    return 1
+  fi
+  if ! assert_dir_root_protected "$install_dir" "$SUPERMAN_INSTALL_PATH"; then
+    log "ERROR: Superman launcher was not installed into a root-protected directory"
+    return 1
+  fi
+  staged_bin="${SUPERMAN_INSTALL_PATH}.new.$$"
+  if ! run_privileged install -m 0755 "$launcher_file" "$staged_bin"; then
+    log "ERROR: could not stage superman launcher to $staged_bin"
+    run_privileged rm -f "$staged_bin" || true
+    return 1
+  fi
+  if ! run_privileged mv -f "$staged_bin" "$SUPERMAN_INSTALL_PATH"; then
+    log "ERROR: could not install superman launcher to $SUPERMAN_INSTALL_PATH"
+    run_privileged rm -f "$staged_bin" || true
+    return 1
+  fi
+}
+
+ensure_superman() {
+  local commit repo expected_sha tree_dir tmpdir launcher_file expected_launcher_sha actual_launcher_sha
+  local previous_exit_trap
+
+  if ! commit="$(superman_commit)"; then
+    exit 1
+  fi
+  if ! repo="$(superman_repo_slug)"; then
+    exit 1
+  fi
+  if ! expected_sha="$(superman_expected_source_sha256 "$commit")"; then
+    exit 1
+  fi
+  if ! assert_host_install_path_on_job_path "$SUPERMAN_INSTALL_PATH" "superman"; then
+    exit 1
+  fi
+
+  tree_dir="${SUPERMAN_INSTALL_ROOT}/superman-${commit}"
+  tmpdir="$(mktemp -d)"
+  previous_exit_trap="$(trap -p EXIT)"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmpdir'" EXIT
+
+  launcher_file="$tmpdir/superman-launcher"
+  render_superman_launcher "$tree_dir/src/main.ts" "$DENO_INSTALL_PATH" >"$launcher_file"
+  chmod 0755 "$launcher_file"
+  expected_launcher_sha="$(file_sha256 "$launcher_file" || true)"
+
+  if { [ -e "$SUPERMAN_INSTALL_PATH" ] || [ -L "$SUPERMAN_INSTALL_PATH" ]; } &&
+    [ -d "$SUPERMAN_INSTALL_ROOT" ]; then
+    if ! assert_dir_root_protected "$(dirname "$SUPERMAN_INSTALL_PATH")" "$SUPERMAN_INSTALL_PATH" ||
+      ! assert_dir_root_protected "$SUPERMAN_INSTALL_ROOT" "$tree_dir"; then
+      rm -rf "$tmpdir" || true
+      restore_exit_trap "$previous_exit_trap"
+      exit 1
+    fi
+    actual_launcher_sha=""
+    if [ ! -L "$SUPERMAN_INSTALL_PATH" ] && [ -f "$SUPERMAN_INSTALL_PATH" ]; then
+      actual_launcher_sha="$(file_sha256 "$SUPERMAN_INSTALL_PATH" || true)"
+    fi
+    if [ -n "$expected_launcher_sha" ] && [ "$actual_launcher_sha" = "$expected_launcher_sha" ] &&
+      superman_tree_matches_pin "$tree_dir" "$expected_sha"; then
+      rm -rf "$tmpdir" || true
+      restore_exit_trap "$previous_exit_trap"
+      log "superman (${commit:0:12}) already present at $SUPERMAN_INSTALL_PATH"
+      if ! repair_host_binary "$SUPERMAN_INSTALL_PATH"; then
+        exit 1
+      fi
+      return
+    fi
+    log "replacing superman at $SUPERMAN_INSTALL_PATH (updating to pinned commit ${commit:0:12})"
+  else
+    log "installing superman (${commit:0:12}) to $SUPERMAN_INSTALL_PATH"
+  fi
+
+  if ! install_superman_release "$tmpdir" "$repo" "$commit" "$expected_sha" "$tree_dir" "$launcher_file"; then
+    rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
+    restore_exit_trap "$previous_exit_trap"
+    exit 1
+  fi
+  rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
+  restore_exit_trap "$previous_exit_trap"
+  if ! repair_host_binary "$SUPERMAN_INSTALL_PATH"; then
+    exit 1
+  fi
+  log "superman (${commit:0:12}) installed to $SUPERMAN_INSTALL_PATH"
+}
+
+is_configured_runner_home() {
+  local runner_dir="$1"
+  [ -e "$runner_dir/.env" ] || [ -L "$runner_dir/.env" ] ||
+    [ -f "$runner_dir/.path" ] || [ -f "$runner_dir/.runner" ] ||
+    [ -f "$runner_dir/run.sh" ] || [ -f "$runner_dir/config.sh" ]
+}
+
+# Atomically maintain SUPERMAN_DENO_BIN in each runner home's .env file as
+# the runner home's owner, and scrub any SUPERMAN_APP_KEY_PATH entry without
+# printing its value (CI jobs must carry no secrets; Superman ticket 185
+# fails closed when SUPERMAN_APP_KEY_PATH is present in GITHUB_ACTIONS=true).
+ensure_superman_env_in_runner() {
+  local runner_dir env_file owner tmp_file deno_count
+  while IFS= read -r runner_dir; do
+    [ -n "$runner_dir" ] || continue
+    is_configured_runner_home "$runner_dir" || continue
+    env_file="$runner_dir/.env"
+    if [ -L "$env_file" ]; then
+      log "ERROR: refusing to follow symlinked runner env file $env_file"
+      exit 1
+    fi
+    if [ -f "$env_file" ] &&
+      grep -Eq '^[[:space:]]*(export[[:space:]]+)?SUPERMAN_APP_KEY_PATH=' "$env_file" 2>/dev/null; then
+      log "WARN: removing SUPERMAN_APP_KEY_PATH from $env_file (CI jobs must carry no secrets)"
+    elif [ -f "$env_file" ]; then
+      deno_count="$(grep -Ec '^[[:space:]]*(export[[:space:]]+)?SUPERMAN_DENO_BIN=' "$env_file" 2>/dev/null || true)"
+      if [ "$deno_count" = "1" ] &&
+        grep -Fxq -- "SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH" "$env_file" 2>/dev/null; then
+        continue
+      fi
+    fi
+
+    owner="$(dir_owner "$runner_dir")"
+    if [ -z "$owner" ]; then
+      log "WARN: cannot determine the owner of $runner_dir; leaving $env_file untouched"
+      continue
+    fi
+    tmp_file="$env_file.provision.$$"
+    # shellcheck disable=SC2016
+    if ! as_user "$owner" sh -c '
+        wrote_deno=0
+        if [ -f "$2" ]; then
+          while IFS= read -r line || [ -n "$line" ]; do
+            trimmed="${line#"${line%%[![:space:]]*}"}"
+            case "$trimmed" in
+              SUPERMAN_APP_KEY_PATH=* | "export SUPERMAN_APP_KEY_PATH="*)
+                continue
+                ;;
+              SUPERMAN_DENO_BIN=* | "export SUPERMAN_DENO_BIN="*)
+                if [ "$wrote_deno" -eq 0 ]; then
+                  printf "SUPERMAN_DENO_BIN=%s\n" "$1"
+                  wrote_deno=1
+                fi
+                continue
+                ;;
+            esac
+            printf "%s\n" "$line"
+          done < "$2" > "$3"
+        else
+          : > "$3"
+        fi
+        if [ "$wrote_deno" -eq 0 ]; then
+          printf "SUPERMAN_DENO_BIN=%s\n" "$1" >> "$3"
+        fi
+      ' sh "$DENO_INSTALL_PATH" "$env_file" "$tmp_file"; then
+      log "ERROR: could not write $tmp_file as $owner; leaving $env_file untouched"
+      rm -f "$tmp_file" 2>/dev/null || true
+      exit 1
+    fi
+    if ! as_user "$owner" mv -f -- "$tmp_file" "$env_file"; then
+      log "ERROR: could not replace $env_file; leaving it untouched"
+      rm -f "$tmp_file" 2>/dev/null || true
+      exit 1
+    fi
+    log "updated $env_file (set SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH)"
+  done < <(runner_home_dirs)
+}
+
+verify_binary_for_every_user() {
+  local bin_path="$1" tool_name="$2" bin_dir
+  bin_dir="$(dirname "$bin_path")"
+  if ! world_executable "$bin_path"; then
+    log "ERROR: $bin_path is not executable by every user on this host"
+    log "ERROR: jobs that call '$tool_name' would fail with '$tool_name: not found'"
+    exit 1
+  fi
+  if ! world_executable "$bin_dir"; then
+    log "ERROR: $bin_dir is not traversable by every user on this host"
+    log "ERROR: jobs that call '$tool_name' would fail with '$tool_name: not found'"
+    exit 1
+  fi
+  log "verified: $bin_path is executable by every user on this host"
+}
+
+verify_runner_superman_env() {
+  local runner_dir env_file
+  while IFS= read -r runner_dir; do
+    [ -n "$runner_dir" ] || continue
+    is_configured_runner_home "$runner_dir" || continue
+    env_file="$runner_dir/.env"
+    if [ -L "$env_file" ] || [ ! -f "$env_file" ]; then
+      log "ERROR: $env_file is missing or not a regular file"
+      exit 1
+    fi
+    if ! grep -Fxq -- "SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH" "$env_file" 2>/dev/null; then
+      log "ERROR: $env_file does not record SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH"
+      exit 1
+    fi
+    if grep -Eq '^[[:space:]]*(export[[:space:]]+)?SUPERMAN_APP_KEY_PATH=' "$env_file" 2>/dev/null; then
+      log "ERROR: $env_file still defines SUPERMAN_APP_KEY_PATH; CI jobs must carry no secrets"
+      exit 1
+    fi
+  done < <(runner_home_dirs)
+}
+
+verify_deno_runnable() {
+  local expected_version resolved owners user status checked=0 out
+  expected_version="$(deno_version)" || exit 1
+  if ! assert_host_install_path_on_job_path "$DENO_INSTALL_PATH" "deno"; then
+    exit 1
+  fi
+  if ! resolved="$(job_path_binary "deno")"; then
+    log "ERROR: no deno on the default job PATH"
+    exit 1
+  fi
+  if [ "$resolved" != "$DENO_INSTALL_PATH" ]; then
+    log "ERROR: the default job PATH resolves deno to $resolved, not to $DENO_INSTALL_PATH"
+    exit 1
+  fi
+
+  owners="$(runner_home_owners)"
+  while IFS= read -r user; do
+    [ -n "$user" ] || continue
+    if [ "$(id -u "$user" 2>/dev/null || true)" = "0" ]; then
+      log "WARN: a runner home is owned by root ($user) — that home was skipped"
+      continue
+    fi
+    checked=1
+    status=0
+    out="$(as_user "$user" env PATH="$DEFAULT_JOB_PATH" deno --version 2>&1)" || status=$?
+    if [ "$status" = "2" ]; then
+      log "ERROR: could not verify that $user can run deno (user switch failed)"
+      exit 1
+    elif [ "$status" != "0" ]; then
+      log "ERROR: $user cannot run deno on the default job PATH"
+      exit 1
+    fi
+    case "$out" in
+      "deno ${expected_version}"*)
+        log "verified: $user can run deno ${expected_version} on the default job PATH"
+        ;;
+      *)
+        log "ERROR: deno on the default job PATH reported unexpected version (want ${expected_version})"
+        exit 1
+        ;;
+    esac
+  done <<<"$owners"
+
+  if [ "$checked" = "0" ]; then
+    if [ ! -x "$DENO_INSTALL_PATH" ]; then
+      log "ERROR: $DENO_INSTALL_PATH is not executable"
+      exit 1
+    fi
+    verify_binary_for_every_user "$DENO_INSTALL_PATH" "deno"
+  fi
+}
+
+verify_superman_runnable() {
+  local commit tree_dir resolved owners user status checked=0
+  commit="$(superman_commit)" || exit 1
+  tree_dir="${SUPERMAN_INSTALL_ROOT}/superman-${commit}"
+  if ! assert_host_install_path_on_job_path "$SUPERMAN_INSTALL_PATH" "superman"; then
+    exit 1
+  fi
+  if ! resolved="$(job_path_binary "superman")"; then
+    log "ERROR: no superman on the default job PATH"
+    exit 1
+  fi
+  if [ "$resolved" != "$SUPERMAN_INSTALL_PATH" ]; then
+    log "ERROR: the default job PATH resolves superman to $resolved, not to $SUPERMAN_INSTALL_PATH"
+    exit 1
+  fi
+
+  owners="$(runner_home_owners)"
+  while IFS= read -r user; do
+    [ -n "$user" ] || continue
+    if [ "$(id -u "$user" 2>/dev/null || true)" = "0" ]; then
+      log "WARN: a runner home is owned by root ($user) — that home was skipped"
+      continue
+    fi
+    checked=1
+    status=0
+    as_user "$user" env PATH="$DEFAULT_JOB_PATH" SUPERMAN_DENO_BIN="$DENO_INSTALL_PATH" \
+      superman --version >/dev/null 2>&1 || status=$?
+    if [ "$status" = "2" ]; then
+      log "ERROR: could not verify that $user can run superman (user switch failed)"
+      exit 1
+    elif [ "$status" != "0" ]; then
+      log "ERROR: $user cannot run superman on the default job PATH"
+      exit 1
+    fi
+    log "verified: $user can run superman on the default job PATH"
+  done <<<"$owners"
+
+  if [ "$checked" = "0" ]; then
+    if [ ! -x "$SUPERMAN_INSTALL_PATH" ]; then
+      log "ERROR: $SUPERMAN_INSTALL_PATH is not executable"
+      exit 1
+    fi
+    verify_binary_for_every_user "$SUPERMAN_INSTALL_PATH" "superman"
+    if ! world_executable "$SUPERMAN_INSTALL_ROOT" ||
+      ! world_executable "$tree_dir" ||
+      ! world_executable "$tree_dir/src" ||
+      ! world_readable "$tree_dir/src/main.ts"; then
+      log "ERROR: $tree_dir/src/main.ts is not readable by every user on this host"
+      exit 1
+    fi
+  fi
+  verify_runner_superman_env
+}
+
 main() {
   parse_args "$@"
+
+  if [ "$DOCTOR_PREREQS_ONLY" = "1" ]; then
+    case "$uname_s" in
+      Linux | Darwin) ;;
+      *)
+        log "ERROR: unsupported OS '$uname_s' (expected Linux or Darwin)"
+        exit 1
+        ;;
+    esac
+    ensure_deno
+    ensure_superman
+    ensure_superman_env_in_runner
+    ensure_user_path_in_runner
+    verify_deno_runnable
+    verify_superman_runnable
+    log "doctor prerequisites provisioning complete (deno, SUPERMAN_DENO_BIN, superman on PATH)"
+    return
+  fi
 
   # The tool dirs are resolved once, up front: every install and every
   # PATH update below works with the same account and the same home.
@@ -2005,16 +3013,22 @@ main() {
       ;;
   esac
 
+  ensure_deno
+  ensure_superman
+
   ensure_uv
   ensure_bun
   ensure_archgate
 
   ensure_user_path_in_shell_rc
   ensure_user_path_in_runner
+  ensure_superman_env_in_runner
 
   verify_gh_runnable
+  verify_deno_runnable
+  verify_superman_runnable
 
-  log "host provisioning complete (node, pnpm, uv, bun, archgate, gh on PATH)"
+  log "host provisioning complete (node, pnpm, deno, superman, uv, bun, archgate, gh on PATH)"
 }
 
 # Run the provisioning when the script is executed. When it is sourced — the
