@@ -940,9 +940,15 @@ Measured over the 300 job dispatches of those 102 runs, 296 picked a
 runner up within **twelve seconds** of being created (median two, p95
 four) and the four that did not waited between 1129 and 20820 seconds,
 so the two separate cleanly. The check returns as soon as every tier is
-served, so the healthy case costs one API read. The wait is bounded by
-the grace period and not by the job's timestamp: a job the API cannot
-date is called starved rather than waited on forever.
+served, so the healthy case costs one API read. The wait is bounded by a
+wall-clock deadline, read once before the loop off a monotonic clock:
+the grace period plus one poll, with the poll count as a secondary
+bound, and not by the job's timestamp. A job the API cannot date is
+waited on as "waiting" until the deadline and then called starved, so
+one slow API read can push the wait past the grace by at most one call
+and the step still reports inside the workflow's 5-minute timeout
+instead of being killed log-less (#80). **Do not bound the wait by poll
+count alone.**
 
 **Not every runner on the fleet has a Python.** The two
 `r3dlex-linux-arm64-mini-*` runners are containers on the Mac mini and

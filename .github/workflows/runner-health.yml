@@ -232,8 +232,13 @@ jobs:
         # measured over the 300 dispatches of those 102 runs, 296 picked a
         # runner up within twelve seconds (median two, p95 four) and the
         # four that did not waited between 1129 and 20820 seconds. The wait
-        # is bounded by the grace period, so a tier whose job the API
-        # cannot date is called starved rather than waited on forever.
+        # is bounded by a wall-clock deadline, read once before the loop off
+        # a monotonic clock: the grace period plus one poll, with the poll
+        # count as a secondary bound, and not by the job's timestamp. A tier
+        # whose job the API cannot date is waited on as "waiting" until the
+        # deadline and then called starved, so one slow API read can push
+        # the wait past the grace by at most one call and the step still
+        # reports inside the 5-minute job timeout instead of a log-less kill.
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}

@@ -335,7 +335,9 @@ class TestWaitForTiers:
         re-stamped with the current time on every read, so it never
         looked older than the grace period, the tier never left the
         "waiting" state and the check spun forever. The wait is bounded
-        by the grace period, not by the job's timestamp.
+        by a wall-clock deadline (the grace period plus one poll, read
+        once off a monotonic clock), not by the job's timestamp; the poll
+        count remains a secondary bound.
         """
         queued = _api_job(
             job_name_for_tier("linux-x64"),
@@ -354,13 +356,14 @@ class TestWaitForTiers:
             poll_seconds=5,
             now=lambda: NOW,
             sleep=sleeps.append,
+            monotonic=lambda: 0.0,
         )
 
         assert sleeps == [5] * 18
         assert verdicts[0].state == "starved"
 
     def test_the_wait_ends_even_when_the_clock_does_not_move(self):
-        """The bound is the number of polls, not the wall clock.
+        """The poll count stays as a bound of last resort.
 
         The check runs inside a job whose clock it does not control, and
         a clock that stands still must not turn the wait into an
@@ -383,10 +386,87 @@ class TestWaitForTiers:
             poll_seconds=5,
             now=lambda: NOW,
             sleep=sleeps.append,
+            monotonic=lambda: 0.0,
         )
 
         assert sleeps == [5] * 18
         assert verdicts[0].state == "starved"
+
+    def test_a_slow_api_read_cannot_push_the_wait_past_the_deadline(self):
+        """Each read of the jobs API carries its own ~30 s timeout.
+
+        Bounding the wait by poll count alone let nineteen slow reads
+        and eighteen sleeps run to ~660 s inside a job whose timeout is
+        300 s, so the step was killed before it could report anything.
+        The wall-clock deadline ends the wait after the grace plus one
+        poll, so a slow read costs at most one extra call.
+        """
+        queued = _api_job(
+            job_name_for_tier("linux-x64"),
+            status="queued",
+            conclusion=None,
+            runner_name=None,
+            steps=0,
+            created_at=None,
+        )
+        clock = [0.0]
+        fetches = [0]
+        sleeps: list[float] = []
+
+        def fetch() -> list[Job]:
+            fetches[0] += 1
+            clock[0] += 30.0
+            return _jobs(queued)
+
+        def sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        verdicts = wait_for_tiers(
+            ["linux-x64"],
+            fetch,
+            grace_seconds=90,
+            poll_seconds=5,
+            now=lambda: NOW,
+            sleep=sleep,
+            monotonic=lambda: clock[0],
+        )
+
+        assert fetches[0] == 3
+        assert clock[0] == 100.0
+        assert sleeps == [5, 5]
+        assert verdicts[0].state == "starved"
+        assert verdicts[0].detail == "no runner took the job within 90s"
+
+    def test_a_tier_served_by_a_slow_read_is_still_healthy(self):
+        """The deadline bounds the wait, not the verdict.
+
+        A read that finally sees the tier served returns healthy even
+        when it finishes past the deadline: the served check runs
+        before the deadline check, so the deadline can never condemn a
+        tier that was served. The healthy path still costs one read
+        and no sleeps.
+        """
+        served = _api_job(job_name_for_tier("linux-x64"))
+        clock = [0.0]
+        sleeps: list[float] = []
+
+        def fetch() -> list[Job]:
+            clock[0] += 100.0
+            return _jobs(served)
+
+        verdicts = wait_for_tiers(
+            ["linux-x64"],
+            fetch,
+            grace_seconds=90,
+            poll_seconds=5,
+            now=lambda: NOW,
+            sleep=sleeps.append,
+            monotonic=lambda: clock[0],
+        )
+
+        assert sleeps == []
+        assert verdicts[0].state == "healthy"
 
 
 class TestMain:
