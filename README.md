@@ -693,7 +693,7 @@ scripts/                   # Host-side Colima x64 container-fleet provisioning (
 tools/                     # check_pr_link.py, check_cov_threshold_drift.py, check_runner_tiers.py, check_runner_isolation.py, ci_queue_probe.py
 tests/                     # Pytest suite (mocked unit tests + sandbox tests for shell scripts and probes)
 specs/                     # Architecture and pipeline documentation
-.archgate/                 # 8 ADRs + companion .rules.ts + archgate rule type definitions
+.archgate/                 # 9 ADRs + companion .rules.ts + archgate rule type definitions
 .github/                   # CODEOWNERS + PR/issue templates + 12 workflows (10 CI + 1 heartbeat + 1 manual pilot)
 ```
 
