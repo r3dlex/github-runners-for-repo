@@ -97,11 +97,13 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── github_api.py            # GitHub API interactions
 │   ├── runner_manager.py        # Native actions/runner binary lifecycle
 │   └── scripts/
-│       ├── provision-host.sh    # Idempotent host toolchain provisioning (Node/npm, pipx, gh)
+│       ├── provision-host.sh    # Idempotent host toolchain + pinned Deno/Superman provisioning
 │       ├── cleanup-host-disk.sh # Pressure-adaptive disk reclaim routine (timer-driven)
 │       └── install-disk-cleanup.sh  # Installs the routine + its two systemd units
 ├── scripts/                     # Container-fleet node provisioning (host-side, not shipped)
-│   ├── colima-ci/Dockerfile     # Fixed NON-ROOT x64 runner image (uid 1001, digest-pinned)
+│   ├── colima-ci/Dockerfile     # Fixed NON-ROOT x64 runner image (uid 1001, digest-pinned + Deno/Superman)
+│   ├── colima-ci/colima-entrypoint.sh  # Sanitizes reused runner volume .env before delegating to entrypoint.sh
+│   ├── colima-ci/superman-launcher.sh  # Startup-neutralized /usr/local/bin/superman launcher for Colima x64
 │   ├── colima-ci/entrypoint.sh  # Shared bin recovery, profile-selector checks, --register-only via stdin, then exec run.sh
 │   ├── provision-colima-ci.sh   # Colima VM, legacy image build or fresh-only PROFILE rollout, capped containers, autostart unit
 │   └── ci-images/               # Versioned GHCR image profiles and two-phase publisher
@@ -141,6 +143,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── test_provision_gh.py     # Sandbox tests for pinned gh install & runner-user check
 │   ├── test_provision_path.py   # Sandbox tests for atomic runner .path updates
 │   ├── test_provision_pnpm.py   # Sandbox tests for pinned pnpm provisioning
+│   ├── test_provision_superman_deno.py  # Sandbox & parity tests for pinned Deno (SUPERMAN_DENO_BIN) and superman
 │   ├── test_ci_queue_probe.py   # The overflow probe's decision table
 │   ├── test_ci_overflow_verdict.py  # Canonical required-check verdict decision table (ARCH-009)
 │   ├── test_ci_overflow_watch.py  # Overflow queue watchdog decision tests (ARCH-009)
@@ -159,7 +162,9 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 ├── .gitleaks.toml               # AC-19: secrets-scan baseline
 ├── .pre-commit-config.yaml      # AC-14: 8 local hooks
 ├── docs/
-│   └── branch-protection.md     # AC-1: policy + audit log
+│   ├── branch-protection.md     # AC-1: policy + audit log
+│   ├── ci-standard.md           # ARCH-008: combined base CI standard
+│   └── runner-doctor-provisioning.md  # Issue #114: pinned Deno + superman runner runbook
 └── .omc/                        # OMC artifacts (plans, specs, wiki, drafts, research)
 ```
 
@@ -304,8 +309,14 @@ The flow for one runner:
 
 0. `gh-runners provision` — one-time per host; installs the toolchain
    (Node/npm via NodeSource on Linux or Homebrew on macOS, npm global
-   prefix repointed to a user-writable dir on Linux, pip + pipx, the
-   GitHub CLI — the pinned release on Linux, Homebrew on macOS).
+   prefix repointed to a user-writable dir on Linux, pnpm, pip + pipx,
+   the GitHub CLI — the pinned release on Linux, Homebrew on macOS — plus
+   checksum-locked Deno `2.9.9` exposed via `SUPERMAN_DENO_BIN` in each
+   runner's `.env`, and the pinned startup-neutralized `superman`
+   launcher on `/usr/local/bin/superman`; `--doctor-prereqs-only` on
+   `provision-host.sh` runs only the Deno + `superman` slice for minimal
+   container runners, and strips any `SUPERMAN_APP_KEY_PATH` because CI
+   jobs carry no secrets).
 1. `gh-runners install` — downloads and extracts the official
    `actions-runner-<os>-<arch>-<ver>.tar.gz` from the GitHub release into
    a target directory.
