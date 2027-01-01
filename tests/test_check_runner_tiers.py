@@ -354,6 +354,7 @@ class TestWaitForTiers:
             poll_seconds=5,
             now=lambda: NOW,
             sleep=sleeps.append,
+            monotonic=lambda: 0.0,
         )
 
         assert sleeps == [5] * 18
@@ -383,6 +384,7 @@ class TestWaitForTiers:
             poll_seconds=5,
             now=lambda: NOW,
             sleep=sleeps.append,
+            monotonic=lambda: 0.0,
         )
 
         assert sleeps == [5] * 18
@@ -428,40 +430,11 @@ class TestWaitForTiers:
             monotonic=lambda: clock[0],
         )
 
-        assert fetches[0] <= 4
-        assert clock[0] < 300
+        assert fetches[0] == 3
+        assert clock[0] == 100.0
+        assert sleeps == [5, 5]
         assert verdicts[0].state == "starved"
         assert verdicts[0].detail == "no runner took the job within 90s"
-
-    def test_a_frozen_clock_still_ends_the_wait_at_the_poll_bound(self):
-        """The poll count is the secondary bound.
-
-        A monotonic clock that stands still never reaches the deadline,
-        so the poll count has to end the wait on its own - a frozen
-        clock must not turn the wait into an infinite loop.
-        """
-        queued = _api_job(
-            job_name_for_tier("linux-x64"),
-            status="queued",
-            conclusion=None,
-            runner_name=None,
-            steps=0,
-            created_at=None,
-        )
-        sleeps: list[float] = []
-
-        verdicts = wait_for_tiers(
-            ["linux-x64"],
-            lambda: _jobs(queued),
-            grace_seconds=90,
-            poll_seconds=5,
-            now=lambda: NOW,
-            sleep=sleeps.append,
-            monotonic=lambda: 0.0,
-        )
-
-        assert sleeps == [5] * 18
-        assert verdicts[0].state == "starved"
 
     def test_a_tier_served_by_a_slow_read_is_still_healthy(self):
         """The deadline bounds the wait, not the verdict.
