@@ -62,27 +62,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Queue probe
         id: queue
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python3 tools/ci_queue_probe.py --grace 900 --step "pip-audit" --leg "deptry-pip-audit=deptry-pip-audit (self-hosted)"
+        uses: ./.github/actions/ci-queue-probe
+        with:
+          watched-step: "pip-audit"
+          legs: "deptry-pip-audit=deptry-pip-audit (self-hosted)"
 
   _deptry-pip-audit-hosted:
     name: "deptry-pip-audit (hosted overflow)"
@@ -280,27 +265,12 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+
       - name: Verdict
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/ci_overflow_verdict.py --once \
-            --primary "deptry-pip-audit (self-hosted)" \
-            --step "pip-audit" \
-            --hosted-job "deptry-pip-audit (hosted overflow)" \
-            --gcp-job "deptry-pip-audit (gcp-x64-run overflow)" \
-            --vm-job "deptry-pip-audit (gcp-x64-vm overflow)"
+        uses: ./.github/actions/ci-overflow-verdict
+        with:
+          primary-job: "deptry-pip-audit (self-hosted)"
+          watched-step: "pip-audit"
+          hosted-job: "deptry-pip-audit (hosted overflow)"
+          gcp-job: "deptry-pip-audit (gcp-x64-run overflow)"
+          vm-job: "deptry-pip-audit (gcp-x64-vm overflow)"

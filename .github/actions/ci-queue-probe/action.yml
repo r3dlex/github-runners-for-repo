@@ -1,0 +1,93 @@
+name: CI queue probe
+description: >-
+  Run the repository's fail-closed queue probe for one or more CI legs.
+  The calling job must check out the repository before using this local action.
+
+inputs:
+  legs:
+    description: Newline-delimited KEY=DISPLAY_NAME pairs to watch.
+    required: true
+  watched-step:
+    description: The primary job's last work step, whose success proves service.
+    required: true
+  grace-seconds:
+    description: How long a leg may remain queued before overflow is required.
+    default: "900"
+    required: false
+  python-version:
+    description: Interpreter used only when the runner has no python3.
+    default: "3.12"
+    required: false
+
+outputs:
+  overflow_archgate:
+    description: Overflow decision for the archgate leg.
+    value: ${{ steps.queue.outputs.overflow_archgate }}
+  overflow_build:
+    description: Overflow decision for the build leg.
+    value: ${{ steps.queue.outputs.overflow_build }}
+  overflow_coverage:
+    description: Overflow decision for the coverage leg.
+    value: ${{ steps.queue.outputs.overflow_coverage }}
+  overflow_deptry-pip-audit:
+    description: Overflow decision for the deptry-pip-audit leg.
+    value: ${{ steps.queue.outputs.overflow_deptry-pip-audit }}
+  overflow_lint:
+    description: Overflow decision for the lint leg.
+    value: ${{ steps.queue.outputs.overflow_lint }}
+  overflow_pr-issue-link:
+    description: Overflow decision for the pr-issue-link leg.
+    value: ${{ steps.queue.outputs.overflow_pr-issue-link }}
+  overflow_secrets-scan:
+    description: Overflow decision for the secrets-scan leg.
+    value: ${{ steps.queue.outputs.overflow_secrets-scan }}
+  overflow_ty:
+    description: Overflow decision for the ty leg.
+    value: ${{ steps.queue.outputs.overflow_ty }}
+  overflow_311:
+    description: Overflow decision for the Python 3.11 test leg.
+    value: ${{ steps.queue.outputs.overflow_311 }}
+  overflow_312:
+    description: Overflow decision for the Python 3.12 test leg.
+    value: ${{ steps.queue.outputs.overflow_312 }}
+  overflow_313:
+    description: Overflow decision for the Python 3.13 test leg.
+    value: ${{ steps.queue.outputs.overflow_313 }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find the interpreter
+      id: interpreter
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v python3 >/dev/null 2>&1; then
+          echo "present=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "present=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install an interpreter where the runner ships none
+      if: steps.interpreter.outputs.present == 'false'
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Queue probe
+      id: queue
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        LEGS: ${{ inputs.legs }}
+        WATCHED_STEP: ${{ inputs.watched-step }}
+        GRACE_SECONDS: ${{ inputs.grace-seconds }}
+      run: |
+        set -euo pipefail
+        args=(--grace "$GRACE_SECONDS" --step "$WATCHED_STEP")
+        while IFS= read -r leg; do
+          if [[ -n "$leg" ]]; then
+            args+=(--leg "$leg")
+          fi
+        done <<< "$LEGS"
+        python3 tools/ci_queue_probe.py "${args[@]}"

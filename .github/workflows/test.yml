@@ -95,36 +95,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Queue probe
         id: queue
-        # One invocation watches all three matrix legs in a single poll
-        # loop — one API call per cycle serves every leg. The leg names
-        # must match the primary's display name exactly (job name plus the
-        # matrix suffix).
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/ci_queue_probe.py --grace 900 \
-            --step "Test" \
-            --leg "311=Test (self-hosted) (3.11)" \
-            --leg "312=Test (self-hosted) (3.12)" \
-            --leg "313=Test (self-hosted) (3.13)"
+        # One invocation watches all three matrix legs in a single poll loop.
+        # The leg names include the primary job name and matrix suffix.
+        uses: ./.github/actions/ci-queue-probe
+        with:
+          watched-step: "Test"
+          legs: |
+            311=Test (self-hosted) (3.11)
+            312=Test (self-hosted) (3.12)
+            313=Test (self-hosted) (3.13)
 
   _test-hosted-311:
     name: "test (hosted overflow) (3.11)"
@@ -602,30 +583,15 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+
       - name: Verdict
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/ci_overflow_verdict.py --once \
-            --primary "Test (self-hosted) (3.11)" \
-            --step "Test" \
-            --hosted-job "test (hosted overflow) (3.11)" \
-            --gcp-job "test (gcp-x64-run overflow) (3.11)" \
-            --vm-job "test (gcp-x64-vm overflow) (3.11)"
+        uses: ./.github/actions/ci-overflow-verdict
+        with:
+          primary-job: "Test (self-hosted) (3.11)"
+          watched-step: "Test"
+          hosted-job: "test (hosted overflow) (3.11)"
+          gcp-job: "test (gcp-x64-run overflow) (3.11)"
+          vm-job: "test (gcp-x64-vm overflow) (3.11)"
   test-312:
     name: "test (3.12)"
     needs: [_test-self-hosted, _test-hosted-312, _test-overflow-gcp-watch-312, _test-overflow-gcp-vm-watch-312]
@@ -637,30 +603,15 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+
       - name: Verdict
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/ci_overflow_verdict.py --once \
-            --primary "Test (self-hosted) (3.12)" \
-            --step "Test" \
-            --hosted-job "test (hosted overflow) (3.12)" \
-            --gcp-job "test (gcp-x64-run overflow) (3.12)" \
-            --vm-job "test (gcp-x64-vm overflow) (3.12)"
+        uses: ./.github/actions/ci-overflow-verdict
+        with:
+          primary-job: "Test (self-hosted) (3.12)"
+          watched-step: "Test"
+          hosted-job: "test (hosted overflow) (3.12)"
+          gcp-job: "test (gcp-x64-run overflow) (3.12)"
+          vm-job: "test (gcp-x64-vm overflow) (3.12)"
   test-313:
     name: "test (3.13)"
     needs: [_test-self-hosted, _test-hosted-313, _test-overflow-gcp-watch-313, _test-overflow-gcp-vm-watch-313]
@@ -672,27 +623,12 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v4
-      - name: Find the interpreter
-        id: interpreter
-        run: |
-          set -euo pipefail
-          if command -v python3 >/dev/null 2>&1; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Install an interpreter where the runner ships none
-        if: steps.interpreter.outputs.present == 'false'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+
       - name: Verdict
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 tools/ci_overflow_verdict.py --once \
-            --primary "Test (self-hosted) (3.13)" \
-            --step "Test" \
-            --hosted-job "test (hosted overflow) (3.13)" \
-            --gcp-job "test (gcp-x64-run overflow) (3.13)" \
-            --vm-job "test (gcp-x64-vm overflow) (3.13)"
+        uses: ./.github/actions/ci-overflow-verdict
+        with:
+          primary-job: "Test (self-hosted) (3.13)"
+          watched-step: "Test"
+          hosted-job: "test (hosted overflow) (3.13)"
+          gcp-job: "test (gcp-x64-run overflow) (3.13)"
+          vm-job: "test (gcp-x64-vm overflow) (3.13)"
