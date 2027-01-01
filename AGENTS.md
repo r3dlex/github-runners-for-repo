@@ -795,7 +795,8 @@ matrix entry):
   first, then Cloud Run (`gcp-x64-run`), then the e2-micro (`gcp-x64-vm`).
   A real hosted failure (`executed=true`) is not rerun on GCP. Self-hosted
   watchdogs fail closed if a GCP job has not started within 600s.
-- The CANONICAL required check keeps its display name, runs
+
+The **CANONICAL required-check verdict** keeps its display name, runs
   `if: ${{ !cancelled() }}` on `[self-hosted, Linux]`, and reports the
   verdict from `tools/ci_overflow_verdict.py --once`. It needs the primary
   and the overflow jobs, not the probe, and it starts only after those
