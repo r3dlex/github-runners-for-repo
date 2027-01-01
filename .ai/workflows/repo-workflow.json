@@ -108,7 +108,11 @@
       "ARCH-002-main-branch-protection",
       "ARCH-003-uv-only-toolchain",
       "ARCH-004-coverage-floor-95",
-      "ARCH-005-stacked-pr-phasing"
+      "ARCH-005-stacked-pr-phasing",
+      "ARCH-006-hybrid-lane-overflow",
+      "ARCH-007-ci-image-profiles-ghcr",
+      "ARCH-008-combined-base-ci-standard",
+      "ARCH-009-self-hosted-probe-and-gcp-overflow"
     ],
     "single_owner": true,
     "merge_deadlock_workaround": {
