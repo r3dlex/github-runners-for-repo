@@ -766,7 +766,7 @@ ever deletes, so it never leaves a root-owned artefact behind — **do not
 add a `mkdir` under a runner home to the sweep.**
 
 Every job in `.github/workflows/` sets `timeout-minutes` explicitly — 30 for
-test/build/lint work, 40 for the `*-overflow-probe` watchers (they have to out-wait
+test/build/lint work, 60 for the `*-overflow-probe` watchers (they have to out-wait
 a served primary's own 30m lifetime plus the grace, retries, and polling headroom),
 5 for the health heartbeat. GitHub's default is 360 minutes, and one hung job can
 occupy a runner for six hours.

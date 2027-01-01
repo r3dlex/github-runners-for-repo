@@ -486,7 +486,7 @@ self-hosted runner slot for six hours across the Linux fleet (2 Colima ARM64
 runners, 2 Mac mini ARM64 container runners, and 8 Linux x64 runners including
 the `r3dlex-linux-x64-5..8` Colima container nodes). Every job in
 `.github/workflows/` therefore sets `timeout-minutes` explicitly: 30 minutes
-for test/build/lint work, 40 minutes for the `*-overflow-probe` watchers, and
+for test/build/lint work, 60 minutes for the `*-overflow-probe` watchers, and
 5 minutes for the fleet health heartbeat.
 
 ### Hybrid lanes and GitHub-hosted overflow
