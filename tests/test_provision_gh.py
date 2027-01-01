@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import io
 import re
 import shutil
 import stat
@@ -120,6 +121,14 @@ case "$url" in
     fi
     cat "$STUB_CHECKSUMS" > "$out"
     ;;
+  *archgate*)
+    if [ -n "${STUB_ARCHGATE_TAR:-}" ]; then
+      cat "$STUB_ARCHGATE_TAR" > "$out"
+      exit 0
+    fi
+    printf 'not found\\n' >&2
+    exit 22
+    ;;
   *)
     if [ -n "${STUB_DOWNLOAD_FAILS:-}" ]; then
       printf 'download failed\n' >&2
@@ -174,6 +183,8 @@ REQUIRED_BINARIES = (
     "cat",
     "chmod",
     "chown",
+    # node_binary_major splits a --version string on dots with `cut`.
+    "cut",
     "dirname",
     "env",
     "grep",
@@ -208,7 +219,7 @@ REQUIRED_BINARIES = (
 SHA256_BINARIES = ("sha256sum", "shasum")
 
 # Not every test needs them, but they are cheap when the host has them.
-OPTIONAL_BINARIES = ("cp", "getent", "sudo", "tail")
+OPTIONAL_BINARIES = ("cp", "getent", "sudo", "tail", "xz")
 
 
 def _curated_bin(tmp_path: Path) -> Path:
@@ -321,6 +332,7 @@ case "$format" in
   %U | %Su)
     if [ -n "$target" ]; then
       case "$target" in
+        "${STUB_NODE_ROOT_DIR:-}" | "${STUB_NODE_ROOT_DIR_REAL:-}" | \\
         "${STUB_GH_DIR:-}" | "${STUB_GH_DIR_REAL:-}" | "${STUB_GH_PATH:-}" | "${STUB_GH_PATH_REAL:-}")
           printf '%s\\n' "root"
           exit 0
@@ -976,44 +988,58 @@ exec "$shell" -c "$cmd"
 """
 )
 
-
-# A `curl` stub for the piped remote install: the NodeSource script is
-# replaced by a marker so the test can see that it really ran.
-CURL_PIPE_STUB = """#!/usr/bin/env bash
-printf 'echo remote-install-script-ran\\n'
-"""
-
 # `apt-get` and `npm` stubs: the provisioning only has to get past them.
 NOOP_STUB = """#!/usr/bin/env bash
 exit 0
 """
 
-# A `git` stub for the archgate build: it "clones" the source into the
-# target directory instead of reaching the network.
-GIT_STUB = """#!/usr/bin/env bash
-target=""
-for arg in "$@"; do target="$arg"; done
-mkdir -p "$target/src"
-printf 'export const cli = 1;\\n' > "$target/src/cli.ts"
-exit 0
+# A `curl` stub for the pinned Node install: nodejs.org archives are
+# served from a fixture the test builds, and every other URL fails so a
+# wandering install cannot reach the network.
+CURL_NODE_STUB = """#!/usr/bin/env bash
+set -euo pipefail
+url=""
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+printf '%s\\n' "$url" >> "${STUB_NODE_CURL_LOG:-/dev/null}"
+case "$url" in
+  *nodejs.org/dist/*)
+    cat "$STUB_NODE_TAR" > "$out"
+    ;;
+  *)
+    printf 'unexpected url: %s\\n' "$url" >&2
+    exit 22
+    ;;
+esac
 """
 
-# A `bun` stub for the archgate build: `bun install` does nothing and
-# `bun build --outfile <path>` writes a binary that reports a version.
-BUN_STUB = """#!/usr/bin/env bash
-outfile=""
-prev=""
-for arg in "$@"; do
-  if [ "$prev" = "--outfile" ]; then outfile="$arg"; fi
-  prev="$arg"
-done
-if [ -n "$outfile" ]; then
-  mkdir -p "$(dirname "$outfile")"
-  printf '#!/bin/sh\\necho "archgate 0.60.0"\\n' > "$outfile"
-  chmod 0755 "$outfile"
-fi
-exit 0
-"""
+
+# A pinned Node 26.15.1 archive fixture: the layout of the official
+# node-v<version>-linux-x64.tar.xz release with a node that reports the
+# pinned version.
+def _make_node_fixture(tmp_path: Path, version: str = "26.15.1") -> tuple[Path, str]:
+    node_body = f"#!/bin/sh\nprintf 'v{version}\\n'\n".encode()
+    npm_body = b"#!/usr/bin/env node\nconsole.log('npm');\n"
+    tar_path = tmp_path / f"node-v{version}-linux-x64.tar.xz"
+    root = f"node-v{version}-linux-x64"
+    with tarfile.open(tar_path, "w:xz") as tf:
+        for name, data, mode in (
+            (f"{root}/bin/node", node_body, 0o755),
+            (f"{root}/bin/npm", npm_body, 0o755),
+            (f"{root}/lib/node_modules/npm/bin/npm-cli.js", npm_body, 0o755),
+            (f"{root}/include/node/node.h", b"/* headers */\n", 0o644),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(data))
+    return tar_path, hashlib.sha256(tar_path.read_bytes()).hexdigest()
 
 
 def _node_sandbox(tmp_path: Path, *, as_root: bool, with_sudo: bool) -> dict[str, str]:
@@ -1038,7 +1064,11 @@ def _node_sandbox(tmp_path: Path, *, as_root: bool, with_sudo: bool) -> dict[str
         path.write_text(body)
         path.chmod(0o755)
 
-    _stub("curl", CURL_PIPE_STUB)
+    node_tar, node_sha = _make_node_fixture(tmp_path)
+    node_root = tmp_path / "usr-local-node"
+    node_root.mkdir(exist_ok=True, mode=0o755)
+
+    _stub("curl", CURL_NODE_STUB)
     _stub("apt-get", NOOP_STUB)
     _stub("npm", NOOP_STUB)
     _stub("chown", CHOWN_STUB)
@@ -1061,6 +1091,13 @@ def _node_sandbox(tmp_path: Path, *, as_root: bool, with_sudo: bool) -> dict[str
             "PATH": f"{stub_dir}{os.pathsep}{sysbin}",
             "HOME": str(home),
             "NPM_PREFIX": str(tmp_path / "npm-prefix"),
+            "NODE_INSTALL_ROOT": str(node_root),
+            "DEFAULT_JOB_PATH": f"{node_root}/bin:{sysbin}",
+            "STUB_NODE_TAR": str(node_tar),
+            "STUB_NODE_TAR_SHA256": node_sha,
+            "STUB_NODE_CURL_LOG": str(tmp_path / "node-curl.log"),
+            "STUB_NODE_ROOT_DIR": str(node_root),
+            "STUB_NODE_ROOT_DIR_REAL": str(node_root.resolve()),
             "RUNNER_HOMES": str(tmp_path / "no-such-runner-home"),
             "RUNNER_HOME_PARENTS": "",
             "STUB_SUDO_LOG": str(tmp_path / "sudo-calls.log"),
@@ -1754,20 +1791,27 @@ class TestArchgateTrap:
     install used to.
     """
 
-    def _sandbox_with_bun_and_git(self, tmp_path: Path, env: dict[str, str]) -> None:
-        stub_dir = Path(env["STUB_DIR"])
-        for name, body in (("bun", BUN_STUB), ("git", GIT_STUB)):
-            path = stub_dir / name
-            path.write_text(body)
-            path.chmod(0o755)
-
     def test_the_archgate_install_keeps_the_callers_cleanup(self, tmp_path: Path) -> None:
         env = _sandbox(tmp_path)
-        self._sandbox_with_bun_and_git(tmp_path, env)
+        env["ARCHGATE_INSTALL_PATH"] = str(Path(env["STUB_GH_DIR"]) / "archgate")
+        archgate_body = b"#!/bin/sh\necho 'archgate 0.63.0 (superman-reviewed)'\n"
+        archgate_tar = tmp_path / "archgate-fixture.tar.gz"
+        with tarfile.open(archgate_tar, "w:gz") as tf:
+            info = tarfile.TarInfo("archgate")
+            info.size = len(archgate_body)
+            info.mode = 0o755
+            tf.addfile(info, io.BytesIO(archgate_body))
+        env["STUB_ARCHGATE_TAR"] = str(archgate_tar)
+        env["STUB_ARCHGATE_TAR_SHA256"] = hashlib.sha256(archgate_tar.read_bytes()).hexdigest()
+        env["STUB_ARCHGATE_BIN_SHA256"] = hashlib.sha256(archgate_body).hexdigest()
         script = (
             'trap "echo caller-cleanup" EXIT; '
             f'source "{SCRIPT}"; '
-            "uname_s=Linux; uname_m=aarch64; ensure_archgate"
+            'archgate_expected_sha256() { printf "%s" "$STUB_ARCHGATE_TAR_SHA256"; }; '
+            'archgate_binary_sha256() { printf "%s" "$STUB_ARCHGATE_BIN_SHA256"; }; '
+            "uname_s=Linux; uname_m=aarch64; "
+            f'DEFAULT_JOB_PATH="{_job_path(env)}"; '
+            "ensure_archgate"
         )
 
         result = _run(script, env)
@@ -2409,7 +2453,15 @@ class TestGhInstallDirProtection:
         gh_dir.mkdir(parents=True)
         env["GH_INSTALL_PATH"] = str(gh_dir / "gh")
 
-        result = _run(f'source "{SCRIPT}"; ensure_node_linux', env)
+        result = _run(
+            f'source "{SCRIPT}"; '
+            'uname_s="Linux"; uname_m="x86_64"; '
+            f'DEFAULT_JOB_PATH="{Path(env["NODE_INSTALL_ROOT"]) / "bin"}:'
+            f'{Path(env["NODE_INSTALL_ROOT"]).parent / "sysbin"}"; '
+            'node_expected_sha256() { printf "%s" "$STUB_NODE_TAR_SHA256"; }; '
+            "ensure_node_linux",
+            env,
+        )
 
         assert result.returncode != 0, (
             "a prefix that shares its bin dir with the gh must be refused"
@@ -3404,33 +3456,48 @@ class TestSudoExpansion:
     """The escalation command must not leak its flags into the command.
 
     `gh-runners provision` runs as root, where the escalation command is
-    empty. The remote install used to be spelled `$SUDO -E bash -`, which
-    became `-E bash -` and failed with "-E: command not found".
+    empty. The privileged steps used to be spelled `$SUDO -E bash -`,
+    which became `-E bash -` and failed with "-E: command not found".
     """
 
-    def test_remote_install_runs_as_root_without_escalating(self, tmp_path: Path) -> None:
+    def test_the_node_install_runs_as_root_without_escalating(self, tmp_path: Path) -> None:
+        """The pinned Node install is privileged; root must not escalate."""
         env = _node_sandbox(tmp_path, as_root=True, with_sudo=False)
-        script = f'source "{SCRIPT}"; ensure_node_linux'
+        script = (
+            f'source "{SCRIPT}"; '
+            'uname_s="Linux"; uname_m="x86_64"; '
+            f'DEFAULT_JOB_PATH="{Path(env["NODE_INSTALL_ROOT"]) / "bin"}:'
+            f'{Path(env["NODE_INSTALL_ROOT"]).parent / "sysbin"}"; '
+            'node_expected_sha256() { printf "%s" "$STUB_NODE_TAR_SHA256"; }; '
+            "ensure_node_linux"
+        )
 
         result = _run(script, env)
 
         assert result.returncode == 0, result.stderr
-        assert "remote-install-script-ran" in result.stdout
         assert "command not found" not in result.stderr
+        assert (Path(env["NODE_INSTALL_ROOT"]) / "bin" / "node").is_file()
         assert not Path(env["STUB_SUDO_LOG"]).exists(), "root must not escalate"
 
-    def test_remote_install_escalates_with_sudo_when_set(self, tmp_path: Path) -> None:
+    def test_the_node_install_escalates_with_sudo_when_set(self, tmp_path: Path) -> None:
+        """A non-root provisioner escalates the privileged extraction."""
         env = _node_sandbox(tmp_path, as_root=False, with_sudo=True)
         env["PROVISION_SUDO"] = "sudo"
-        script = f'source "{SCRIPT}"; ensure_node_linux'
+        script = (
+            f'source "{SCRIPT}"; '
+            'uname_s="Linux"; uname_m="x86_64"; '
+            f'DEFAULT_JOB_PATH="{Path(env["NODE_INSTALL_ROOT"]) / "bin"}:'
+            f'{Path(env["NODE_INSTALL_ROOT"]).parent / "sysbin"}"; '
+            'node_expected_sha256() { printf "%s" "$STUB_NODE_TAR_SHA256"; }; '
+            "ensure_node_linux"
+        )
 
         result = _run(script, env)
 
         assert result.returncode == 0, result.stderr
-        assert "remote-install-script-ran" in result.stdout
         sudo_calls = Path(env["STUB_SUDO_LOG"]).read_text().splitlines()
-        assert "-E bash -" in sudo_calls, (
-            f"the escalation must keep the environment, recorded: {sudo_calls}"
+        assert any("tar -xJf" in call for call in sudo_calls), (
+            f"the extraction must be privileged, recorded: {sudo_calls}"
         )
 
     def test_the_escalation_is_interactive_by_default(self, tmp_path: Path) -> None:
@@ -3464,20 +3531,6 @@ class TestSudoExpansion:
         assert result.returncode == 0, result.stderr
         sudo_calls = Path(env["STUB_SUDO_LOG"]).read_text().splitlines()
         assert "-n id -u" in sudo_calls, f"the escalation must not prompt, recorded: {sudo_calls}"
-
-    def test_the_remote_install_is_non_interactive_with_the_flag(self, tmp_path: Path) -> None:
-        """The remote install escalates too, and it must not prompt."""
-        env = _node_sandbox(tmp_path, as_root=False, with_sudo=True)
-        env["PROVISION_SUDO"] = "sudo"
-        script = f'source "{SCRIPT}"; NON_INTERACTIVE=1; echo true | run_remote_script'
-
-        result = _run(script, env)
-
-        assert result.returncode == 0, result.stderr
-        sudo_calls = Path(env["STUB_SUDO_LOG"]).read_text().splitlines()
-        assert "-n -E bash -" in sudo_calls, (
-            f"the escalation must not prompt, recorded: {sudo_calls}"
-        )
 
     def test_the_non_interactive_flag_is_parsed(self, tmp_path: Path) -> None:
         env = _sandbox(tmp_path)

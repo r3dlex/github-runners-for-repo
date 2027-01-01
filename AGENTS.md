@@ -362,19 +362,28 @@ and `r3dlex-runner-4` on the Colima VM) are `aarch64`, so the official
 install script (`https://cli.archgate.dev/install-unix`) and the npm
 shim both hard-reject that platform.
 
-`scripts/provision-host.sh` works around this by building archgate from
-source on linux/arm64:
+`scripts/provision-host.sh` works around this by installing the
+**org-published, checksum-verified linux/arm64 release** instead of
+building from source:
 
-1. Install [Bun](https://bun.sh) (the build toolchain archgate uses).
-2. `git clone --depth 1 --branch $ARCHGATE_VERSION https://github.com/archgate/cli.git`
-3. `bun install` (pulls archgate's npm deps into the cloned tree).
-4. `bun build src/cli.ts --compile --bytecode --outfile ~/.archgate/bin/archgate`
-   — Bun's `--compile` produces a self-contained native binary, so the
-   result runs without a Bun runtime at job time.
+1. Download `archgate-linux-arm64.tar.gz` for the pinned
+   `ARCHGATE_VERSION` (default `v0.63.0`) from
+   `https://github.com/r3dlex/superman/releases/download/archgate-v<version>-linux-arm64/`.
+2. Verify the archive SHA-256 AND the extracted binary SHA-256 (both
+   recorded in `archgate_expected_sha256` / `archgate_binary_sha256`,
+   matching `.superman/ci/tool-assets.json`).
+3. Install root-owned `0755` to `/usr/local/bin/archgate` (staged +
+   renamed, on the default job PATH) and record
+   `ARCHGATE_BIN=/usr/local/bin/archgate` in each runner home's `.env`.
 
-The resulting binary is installed to `~/.archgate/bin/archgate` and
-the runner's `.path` file is updated to include that directory (plus
-`~/.local/bin` for `uv` and `~/.bun/bin` for the build toolchain).
+The same pinned-release flow (archive SHA-256, upstream
+`archgate/cli` archives) covers linux/x64 and darwin/arm64, so every
+platform installs the reviewed `0.63.0` binary the same way (#116); the
+download uses `curl` with a Node `fetch` fallback and the tar.gz
+extraction uses `tar` with a Node `node:zlib` fallback, so the minimal
+Node-only `arm64-mini-*` containers work too. A legacy user-local
+`~/.archgate/bin/archgate` from the pre-pin build is never deleted, but
+`ARCHGATE_BIN` always names the reviewed host-wide binary.
 
 The `.github/workflows/archgate.yml` workflow skips the
 `archgate/setup-action@v1` step on linux/arm64 (it would fail) and runs

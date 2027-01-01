@@ -32,7 +32,9 @@
 # the host runs it. The check never passes without proving something.
 #
 # What it ensures:
-#   - Node.js + npm (Linux: NodeSource; macOS: Homebrew)
+#   - Node.js + npm (Linux: the pinned official nodejs.org archive,
+#     SHA-256-verified, replacing stale Node < 26 installations; macOS:
+#     Homebrew)
 #   - pnpm (via npm, into the same prefix; pinned by PNPM_VERSION)
 #   - An npm global prefix the runner user can write to (Linux only — the
 #     default /usr prefix is root-owned and breaks `npm install -g` with
@@ -63,12 +65,15 @@
 #     find the Homebrew gh.
 #   - uv (the Python package manager — installed by the official astral
 #     installer to ~/.local/bin/uv and added to the user's shell rc)
-#   - bun (the TypeScript runtime archgate is built with)
-#   - archgate (ADR compliance CLI). On Linux/ARM64 the upstream has no
-#     release binary, so the script builds it from source via bun and
-#     installs the native binary to ~/.archgate/bin/archgate. On Linux/x64
-#     and macOS the official install script downloads the platform binary
-#     to the same location.
+#   - bun (the TypeScript runtime)
+#   - archgate (ADR compliance CLI). The reviewed 0.63.0 release archive
+#     is downloaded from archgate/cli (linux/x64, darwin/arm64) or the
+#     org-published r3dlex/superman release (linux/arm64, where upstream
+#     ships no binary), verified against the recorded archive sha256 —
+#     and against the extracted binary sha256 on linux/arm64 — and
+#     installed root-owned and world-executable at /usr/local/bin/archgate,
+#     on the default job PATH, with ARCHGATE_BIN=/usr/local/bin/archgate
+#     written to each runner home's .env file.
 #   - Deno (pinned to the reviewed .superman/ci/tool-assets.json release,
 #     verified by both archive and extracted-binary sha256, installed to
 #     /usr/local/bin/deno and exposed via SUPERMAN_DENO_BIN in each
@@ -101,7 +106,17 @@
 #
 set -euo pipefail
 
-NODE_MAJOR="${NODE_MAJOR:-22}"
+# Node.js on Linux comes from the PINNED official nodejs.org archive —
+# the same reviewed 26.15.1 release the CI images pin — instead of
+# NodeSource: a moving apt repository cannot be verified, and a stale
+# Node < 26 installation already on the host has to be REPLACED, not
+# logged past (issue #116: `superman doctor` failed on linux-x64 runners
+# that had Node 22 installed while the provisioning said "already
+# present"). The install replaces whatever the default job PATH resolves
+# node to whenever its major is not the pinned major.
+NODE_VERSION="${NODE_VERSION:-26.15.1}"
+# The prefix the official archive is unpacked into (bin/node, lib/...).
+NODE_INSTALL_ROOT="${NODE_INSTALL_ROOT:-/usr/local}"
 PNPM_VERSION="${PNPM_VERSION:-12.29.0}"
 # The npm prefix: where `npm install -g` puts its packages.
 #
@@ -119,7 +134,16 @@ PNPM_VERSION="${PNPM_VERSION:-12.29.0}"
 # home, and its bin dir is put on the runner PATH. Set NPM_PREFIX to
 # move it; a prefix whose bin dir holds the GitHub CLI is refused.
 NPM_PREFIX="${NPM_PREFIX:-}"
-ARCHGATE_VERSION="${ARCHGATE_VERSION:-v0.60.0}"
+# The reviewed Archgate release, installed to /usr/local/bin/archgate
+# (root-owned, 0755, on the default job PATH) and exposed to jobs as
+# ARCHGATE_BIN in each runner home's .env file. The release is PINNED:
+# the archive sha256 (and, on linux/arm64, the extracted binary sha256)
+# is recorded in this file and the download is verified against it, so
+# the install is reproducible and a tampered archive never reaches
+# /usr/local/bin. ARCHGATE_VERSION=latest is refused — a release named
+# at install time has no recorded digest.
+ARCHGATE_VERSION="${ARCHGATE_VERSION:-v0.63.0}"
+ARCHGATE_INSTALL_PATH="${ARCHGATE_INSTALL_PATH:-/usr/local/bin/archgate}"
 # Where the GitHub CLI is installed and which release is installed. The
 # release is PINNED: the sha256 of the asset is recorded in this file and
 # the download is verified against it, so the install is reproducible and
@@ -205,7 +229,9 @@ usage() {
   log "                         a missing password fails the provisioning instead"
   log "                         of hanging on a prompt"
   log "  --doctor-prereqs-only  provision and verify only checksum-locked Deno"
-  log "                         (SUPERMAN_DENO_BIN) and pinned superman on PATH"
+  log "                         (SUPERMAN_DENO_BIN), the reviewed Archgate"
+  log "                         0.63.0 (ARCHGATE_BIN), and pinned superman on"
+  log "                         PATH"
 }
 
 parse_args() {
@@ -247,30 +273,6 @@ run_privileged() {
     fi
   else
     "$@"
-  fi
-}
-
-# Pipe a remote install script into bash.
-#
-# `sudo -E` keeps the environment (the NodeSource script needs it), and
-# the flag only exists when there is a sudo to hand it to. sudo only
-# accepts -E when the invoking user holds the SETENV tag; a host where
-# it does not refuses the escalation with "sorry, you are not allowed to
-# preserve the environment", and the NodeSource install then has to be
-# run by a user that does.
-run_remote_script() {
-  if [ -n "$PROVISION_SUDO" ]; then
-    if is_sudo "$PROVISION_SUDO"; then
-      if [ "$NON_INTERACTIVE" = "1" ]; then
-        "$PROVISION_SUDO" -n -E bash -
-      else
-        "$PROVISION_SUDO" -E bash -
-      fi
-    else
-      "$PROVISION_SUDO" bash -
-    fi
-  else
-    bash -
   fi
 }
 
@@ -552,13 +554,167 @@ ensure_user_path_in_runner() {
   done < <(runner_home_dirs)
 }
 
+# The pinned Node.js release for Linux hosts. The version is pinned to
+# the reviewed 26.15.1 release (major 26 — the major `superman doctor`
+# expects) and the archive digest is recorded below; a version without a
+# recorded digest is refused before anything is downloaded.
+node_version() {
+  if [ "$NODE_VERSION" = "latest" ] || [ -z "$NODE_VERSION" ]; then
+    log_stderr "ERROR: NODE_VERSION=latest is not supported: the Node install is pinned"
+    log_stderr "ERROR: set NODE_VERSION to a release recorded in node_expected_sha256"
+    return 1
+  fi
+  printf '%s' "${NODE_VERSION#v}"
+}
+
+node_platform() {
+  case "${uname_s}-${uname_m}" in
+    Linux-x86_64 | Linux-amd64) printf 'linux-x64' ;;
+    Linux-aarch64 | Linux-arm64) printf 'linux-arm64' ;;
+    *)
+      log_stderr "ERROR: unsupported platform '${uname_s}/${uname_m}' for the pinned Node install"
+      return 1
+      ;;
+  esac
+}
+
+# Exact archive sha256 pins for the official nodejs.org release
+# (node-v<version>-linux-<arch>.tar.xz), matching the CI images.
+node_expected_sha256() {
+  local version="$1" platform="$2"
+  case "${version}-${platform}" in
+    26.15.1-linux-x64)
+      printf '382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae'
+      ;;
+    26.15.1-linux-arm64)
+      printf '47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# The major of a node binary's --version output ("v26.15.1" -> "26").
+node_binary_major() {
+  local out
+  out="$("$1" --version 2>/dev/null)" || return 1
+  case "$out" in
+    v[0-9]*) printf '%s' "${out#v}" | cut -d. -f1 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Install the pinned official Node archive into NODE_INSTALL_ROOT.
+#
+# The extraction is privileged, so the tree lands root-owned on a real
+# host; a previous different-version tree under the same root is removed
+# first so no stale npm/corepack files linger under the new one, and
+# /usr/local/bin/node shadows any older NodeSource/apt install in
+# /usr/bin on the default job PATH (that is the "replace stale Node < 26"
+# contract: the pinned binary wins PATH resolution, cleanly).
+install_node_release() {
+  local tmpdir="$1" version="$2" platform="$3"
+  local asset url expected actual node_arch
+
+  node_arch="${platform#linux-}"
+  asset="node-v${version}-linux-${node_arch}.tar.xz"
+  url="https://nodejs.org/dist/v${version}/${asset}"
+  expected="$(node_expected_sha256 "$version" "$platform")"
+  if ! download_https_file "$url" "$tmpdir/$asset"; then
+    log "ERROR: the download of $asset failed"
+    return 1
+  fi
+  if ! actual="$(file_sha256 "$tmpdir/$asset")"; then
+    log "ERROR: could not compute the sha256 of $asset"
+    return 1
+  fi
+  if [ "$actual" != "$expected" ]; then
+    log "ERROR: sha256 mismatch for $asset"
+    log "ERROR: expected $expected"
+    log "ERROR: got      $actual"
+    return 1
+  fi
+  log "verified: $asset matches archive sha256 $actual"
+
+  if ! assert_dir_root_protected "$NODE_INSTALL_ROOT" "node"; then
+    log "ERROR: Node was not installed into a root-protected directory"
+    return 1
+  fi
+  if ! command -v xz >/dev/null 2>&1; then
+    # tar -xJf needs xz; a bare host may not ship it.
+    if ! run_privileged apt-get install -y xz-utils; then
+      log "ERROR: could not install xz-utils to unpack $asset"
+      return 1
+    fi
+  fi
+  run_privileged rm -rf "${NODE_INSTALL_ROOT}/lib/node_modules" "${NODE_INSTALL_ROOT}/include/node"
+  if ! run_privileged mkdir -p "$NODE_INSTALL_ROOT"; then
+    log "ERROR: could not create $NODE_INSTALL_ROOT"
+    return 1
+  fi
+  if ! run_privileged tar -xJf "$tmpdir/$asset" -C "$NODE_INSTALL_ROOT" \
+    --strip-components=1 --no-same-owner; then
+    log "ERROR: could not unpack $asset into $NODE_INSTALL_ROOT"
+    return 1
+  fi
+}
+
 ensure_node_linux() {
-  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
-    log "node $(node --version) / npm $(npm --version) already present"
-  else
-    log "installing Node.js ${NODE_MAJOR}.x via NodeSource"
-    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | run_remote_script
-    run_privileged apt-get install -y nodejs
+  local version platform expected_major resolved="" major=""
+  if ! version="$(node_version)"; then
+    exit 1
+  fi
+  if ! platform="$(node_platform)"; then
+    exit 1
+  fi
+  expected_major="${version%%.*}"
+  if ! node_expected_sha256 "$version" "$platform" >/dev/null; then
+    log "ERROR: no pinned sha256 for Node ${version} ${platform}"
+    log "ERROR: record the archive digest from the reviewed release"
+    exit 1
+  fi
+  if ! assert_host_install_path_on_job_path "${NODE_INSTALL_ROOT}/bin/node" "node"; then
+    exit 1
+  fi
+
+  resolved=""
+  if resolved="$(job_path_binary node)"; then
+    major="$(node_binary_major "$resolved")" || major=""
+    if [ "$major" = "$expected_major" ]; then
+      log "node $("$resolved" --version) already on the job PATH at $resolved (major ${expected_major})"
+    fi
+  fi
+  if [ -z "$major" ] || [ "$major" != "$expected_major" ]; then
+    if [ -n "$resolved" ]; then
+      log "replacing the node at $resolved (major ${major:-unknown}, expected major ${expected_major})"
+    else
+      log "installing Node.js ${version} (${platform}) into ${NODE_INSTALL_ROOT}"
+    fi
+    local tmpdir previous_exit_trap
+    tmpdir="$(mktemp -d)"
+    previous_exit_trap="$(trap -p EXIT)"
+    # shellcheck disable=SC2317
+    trap "rm -rf '$tmpdir'" EXIT
+    if ! install_node_release "$tmpdir" "$version" "$platform"; then
+      rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
+      restore_exit_trap "$previous_exit_trap"
+      exit 1
+    fi
+    rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
+    restore_exit_trap "$previous_exit_trap"
+    resolved="$(job_path_binary node)"
+    if [ -z "$resolved" ]; then
+      log "ERROR: node is still not on the default job PATH after the install"
+      exit 1
+    fi
+    major="$(node_binary_major "$resolved")" || major=""
+    if [ "$major" != "$expected_major" ]; then
+      log "ERROR: the default job PATH resolves node to $resolved (major ${major:-unknown})"
+      log "ERROR: an older Node earlier on the PATH is shadowing the pinned install"
+      exit 1
+    fi
+    log "node $("$resolved" --version) installed at $resolved"
   fi
 
   # The default npm prefix (/usr) is root-owned, so `npm install -g` fails
@@ -588,9 +744,12 @@ ensure_node_linux() {
     log "ERROR: set NPM_PREFIX to a directory that is not shared with the host binaries"
     exit 1
   fi
-  if dir_holds_host_binary "$npm_bin" "$DENO_INSTALL_PATH" || dir_holds_host_binary "$npm_bin" "$SUPERMAN_INSTALL_PATH"; then
+  if dir_holds_host_binary "$npm_bin" "$DENO_INSTALL_PATH" ||
+    dir_holds_host_binary "$npm_bin" "$SUPERMAN_INSTALL_PATH" ||
+    dir_holds_host_binary "$npm_bin" "$ARCHGATE_INSTALL_PATH" ||
+    dir_holds_host_binary "$npm_bin" "${NODE_INSTALL_ROOT}/bin/node"; then
     log "ERROR: the npm prefix $NPM_PREFIX puts its binaries in $npm_bin"
-    log "ERROR: that directory holds a protected host-wide binary ($DENO_INSTALL_PATH or $SUPERMAN_INSTALL_PATH)"
+    log "ERROR: that directory holds a protected host-wide binary (deno, superman, archgate or node)"
     log "ERROR: making it writable by $user would let a job replace a host-wide CLI"
     log "ERROR: set NPM_PREFIX to a directory that is not shared with the host binaries"
     exit 1
@@ -1192,66 +1351,237 @@ ensure_bun() {
     log "bun already present at $TOOL_HOME/.bun/bin/bun"
     return
   fi
-  log "installing bun (needed to build archgate from source on linux/arm64)"
+  log "installing bun"
   as_tool_user bash -c 'curl -fsSL https://bun.sh/install | bash'
 }
 
 # Build the native archgate binary on linux/arm64 (no upstream release
-# asset for that platform). On linux/x64 and macOS the official install
-# script downloads a prebuilt platform binary to the same location.
-ensure_archgate() {
-  resolve_tool_dirs
-  if [ -x "$TOOL_HOME/.archgate/bin/archgate" ]; then
-    log "archgate $("$TOOL_HOME/.archgate/bin/archgate" --version 2>/dev/null) already present"
+# The reviewed Archgate release for this host. A version without a
+# recorded archive digest is refused before anything is downloaded.
+archgate_version() {
+  if [ "$ARCHGATE_VERSION" = "latest" ] || [ -z "$ARCHGATE_VERSION" ]; then
+    log_stderr "ERROR: ARCHGATE_VERSION=latest is not supported: the Archgate install is pinned"
+    log_stderr "ERROR: set ARCHGATE_VERSION to a release recorded in archgate_expected_sha256"
+    return 1
+  fi
+  printf '%s' "${ARCHGATE_VERSION#v}"
+}
+
+archgate_platform() {
+  case "${uname_s}-${uname_m}" in
+    Linux-x86_64 | Linux-amd64) printf 'linux-x64' ;;
+    Linux-aarch64 | Linux-arm64) printf 'linux-arm64' ;;
+    Darwin-arm64 | Darwin-aarch64) printf 'darwin-arm64' ;;
+    *)
+      log_stderr "ERROR: unsupported platform '${uname_s}/${uname_m}' for the pinned Archgate install"
+      return 1
+      ;;
+  esac
+}
+
+# The download URL of the reviewed release archive. Upstream archgate
+# ships no linux/arm64 asset, so that platform uses the org-published
+# archive from the r3dlex/superman releases.
+archgate_archive_url() {
+  local version="$1" platform="$2"
+  case "$platform" in
+    linux-x64 | darwin-arm64)
+      printf 'https://github.com/archgate/cli/releases/download/v%s/archgate-%s.tar.gz' \
+        "$version" "$platform"
+      ;;
+    linux-arm64)
+      printf 'https://github.com/%s/releases/download/archgate-v%s-linux-arm64/archgate-linux-arm64.tar.gz' \
+        "$SUPERMAN_REPO" "$version"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Exact archive sha256 pins from .superman/ci/tool-assets.json (Archgate
+# 0.63.0), matching scripts/colima-ci/Dockerfile and the ci-images
+# profiles.
+archgate_expected_sha256() {
+  local version="$1" platform="$2"
+  case "${version}-${platform}" in
+    0.63.0-darwin-arm64)
+      printf '96df56739d237ef80952ea6702d926e2b5462cb98708d7c7689b7057046d1310'
+      ;;
+    0.63.0-linux-x64)
+      printf 'cafbb67308b06df13a03c6e5409026de9694d2092de439613d5946198fad1cd1'
+      ;;
+    0.63.0-linux-arm64)
+      printf 'df4947b90150fe5e19fc6eb636892e61ece6a0af279a485163c09577ae30d08a'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Exact extracted-binary sha256 pin for the org-published linux/arm64
+# archive (recorded in .superman/ci/tool-assets.json). The upstream
+# linux-x64 and darwin-arm64 archives carry no separate binary digest:
+# the single-member archive digest anchors the binary bytes.
+archgate_binary_sha256() {
+  local version="$1" platform="$2"
+  case "${version}-${platform}" in
+    0.63.0-linux-arm64)
+      printf 'a029e324126ae2e2635a50fb6d8715ab1e1d4b6c5f8ec070a77d6d4c080e285d'
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# True when the installed binary already is the pinned release. On
+# linux/arm64 that is proven by the recorded binary digest; on the
+# upstream platforms the installed binary is trusted to report the
+# pinned version (the install path itself is digest-verified).
+archgate_file_matches_pin() {
+  local version="$1" platform="$2" expected_bin actual out
+  [ -f "$ARCHGATE_INSTALL_PATH" ] || return 1
+  [ -L "$ARCHGATE_INSTALL_PATH" ] && return 1
+  expected_bin="$(archgate_binary_sha256 "$version" "$platform" || true)"
+  if [ -n "$expected_bin" ]; then
+    actual="$(file_sha256 "$ARCHGATE_INSTALL_PATH")" || return 1
+    [ "$actual" = "$expected_bin" ]
     return
   fi
+  out="$("$ARCHGATE_INSTALL_PATH" --version 2>/dev/null)" || return 1
+  case "$out" in
+    *"$version"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
-  if [ "$uname_s" = "Linux" ] && [ "$uname_m" = "aarch64" ]; then
-    log "building archgate $ARCHGATE_VERSION from source for linux/arm64"
-    if ! command -v bun >/dev/null 2>&1 && [ ! -x "$TOOL_HOME/.bun/bin/bun" ]; then
-      log "ERROR: bun is required to build archgate from source; rerun with bun available"
-      exit 1
-    fi
-    if ! command -v git >/dev/null 2>&1; then
-      log "ERROR: git is required to clone the archgate source"
-      exit 1
-    fi
-    local tmpdir
-    tmpdir="$(tool_tmpdir)" || {
-      log "ERROR: could not create a temp dir for the archgate build"
-      log "ERROR: the build runs as $TOOL_USER and needs a temp dir it can write to"
-      exit 1
-    }
-    # The trap that was in place before is put back below, so a caller
-    # that registered a cleanup of its own does not lose it: `trap - EXIT`
-    # clears EVERY EXIT trap, and this function runs after the gh install
-    # that already saves and restores it.
-    local previous_exit_trap
-    previous_exit_trap="$(trap -p EXIT)"
-    # shellcheck disable=SC2064
-    trap "rm -rf '$tmpdir'" EXIT
-    if ! as_tool_user bash -c '
-      set -e
-      git clone --depth 1 --branch "$1" https://github.com/archgate/cli.git "$2/archgate" 2>&1 | tail -2
-      cd "$2/archgate" && bun install >/dev/null
-      mkdir -p "$3/.archgate/bin"
-      bun build "$2/archgate/src/cli.ts" --compile --bytecode --outfile "$3/.archgate/bin/archgate"
-    ' _ "$ARCHGATE_VERSION" "$tmpdir" "$TOOL_HOME"; then
-      # The build failed. The caller's trap has to be back in place
-      # before the script leaves, or the cleanup it registered never
-      # runs — `trap - EXIT` clears EVERY EXIT trap.
-      log "ERROR: could not build archgate $ARCHGATE_VERSION from source"
-      restore_exit_trap "$previous_exit_trap"
-      rm -rf "$tmpdir"
-      exit 1
-    fi
-    log "archgate $("$TOOL_HOME/.archgate/bin/archgate" --version) installed to $TOOL_HOME/.archgate/bin/archgate"
-    restore_exit_trap "$previous_exit_trap"
-    rm -rf "$tmpdir"
-  else
-    log "installing archgate $ARCHGATE_VERSION via official install script (to $TOOL_HOME/.archgate/bin)"
-    as_tool_user bash -c 'curl -fsSL https://cli.archgate.dev/install-unix | sh'
+# Download, verify and install the reviewed Archgate release archive to
+# ARCHGATE_INSTALL_PATH: root-owned, mode 0755, staged and renamed so a
+# half-written binary is never visible on the job PATH.
+install_archgate_release() {
+  local tmpdir="$1" version="$2" platform="$3" url="$4"
+  local expected_archive expected_binary actual_archive actual_binary binary install_dir staged
+
+  expected_archive="$(archgate_expected_sha256 "$version" "$platform" || true)"
+  expected_binary="$(archgate_binary_sha256 "$version" "$platform" || true)"
+  if [ -z "$expected_archive" ]; then
+    log "ERROR: no pinned archive sha256 for Archgate ${version} ${platform}"
+    return 1
   fi
+  if ! download_https_file "$url" "$tmpdir/archgate.tar.gz"; then
+    log "ERROR: the download of the Archgate ${version} archive failed"
+    return 1
+  fi
+  if ! actual_archive="$(file_sha256 "$tmpdir/archgate.tar.gz")"; then
+    log "ERROR: could not compute the sha256 of the Archgate archive"
+    return 1
+  fi
+  if [ "$actual_archive" != "$expected_archive" ]; then
+    log "ERROR: sha256 mismatch for the Archgate ${version} archive"
+    log "ERROR: expected $expected_archive"
+    log "ERROR: got      $actual_archive"
+    return 1
+  fi
+  binary="$tmpdir/archgate"
+  if ! extract_tar_gz_entry "$tmpdir/archgate.tar.gz" "archgate" "$binary"; then
+    log "ERROR: could not unpack archgate from the release archive"
+    return 1
+  fi
+  if [ -n "$expected_binary" ]; then
+    if ! actual_binary="$(file_sha256 "$binary")"; then
+      log "ERROR: could not compute the sha256 of the unpacked archgate binary"
+      return 1
+    fi
+    if [ "$actual_binary" != "$expected_binary" ]; then
+      log "ERROR: binary sha256 mismatch for archgate (${version} ${platform})"
+      log "ERROR: expected $expected_binary"
+      log "ERROR: got      $actual_binary"
+      return 1
+    fi
+    log "verified: the Archgate archive matches sha256 $actual_archive and the binary matches sha256 $actual_binary"
+  else
+    log "verified: the Archgate archive matches sha256 $actual_archive"
+  fi
+
+  install_dir="$(dirname "$ARCHGATE_INSTALL_PATH")"
+  if ! run_privileged mkdir -p -m 0755 "$install_dir"; then
+    log "ERROR: could not create $install_dir"
+    return 1
+  fi
+  if ! assert_dir_root_protected "$install_dir" "$ARCHGATE_INSTALL_PATH"; then
+    log "ERROR: Archgate was not installed into a root-protected directory"
+    return 1
+  fi
+  staged="${ARCHGATE_INSTALL_PATH}.new.$$"
+  if ! run_privileged install -m 0755 "$binary" "$staged"; then
+    log "ERROR: could not stage archgate to $staged"
+    run_privileged rm -f "$staged" || true
+    return 1
+  fi
+  if ! run_privileged mv -f "$staged" "$ARCHGATE_INSTALL_PATH"; then
+    log "ERROR: could not install archgate to $ARCHGATE_INSTALL_PATH"
+    run_privileged rm -f "$staged" || true
+    return 1
+  fi
+}
+
+# Install the reviewed, SHA-256-verified Archgate release binary at
+# /usr/local/bin/archgate (root-owned, 0755, on the default job PATH) so
+# `superman doctor` and the ARCHGATE_BIN-asserting gate suites find it.
+# A legacy user-local ~/.archgate/bin/archgate from the pre-pin
+# provisioning is left in place (never deleted), but ARCHGATE_BIN always
+# names the reviewed host-wide binary.
+ensure_archgate() {
+  local version platform url tmpdir previous_exit_trap
+  if ! version="$(archgate_version)"; then
+    exit 1
+  fi
+  if ! platform="$(archgate_platform)"; then
+    exit 1
+  fi
+  if ! archgate_expected_sha256 "$version" "$platform" >/dev/null; then
+    log "ERROR: no pinned archive sha256 for Archgate ${version} ${platform}"
+    log "ERROR: record the digest from .superman/ci/tool-assets.json"
+    exit 1
+  fi
+  if ! assert_host_install_path_on_job_path "$ARCHGATE_INSTALL_PATH" "archgate"; then
+    exit 1
+  fi
+
+  if [ -e "$ARCHGATE_INSTALL_PATH" ] || [ -L "$ARCHGATE_INSTALL_PATH" ]; then
+    if ! assert_dir_root_protected "$(dirname "$ARCHGATE_INSTALL_PATH")" "$ARCHGATE_INSTALL_PATH"; then
+      exit 1
+    fi
+    if [ ! -L "$ARCHGATE_INSTALL_PATH" ] && archgate_file_matches_pin "$version" "$platform"; then
+      log "archgate ${version} already present at $ARCHGATE_INSTALL_PATH"
+      if ! repair_host_binary "$ARCHGATE_INSTALL_PATH"; then
+        exit 1
+      fi
+      return
+    fi
+    log "replacing archgate at $ARCHGATE_INSTALL_PATH (the on-disk file is not the pinned binary)"
+  else
+    log "installing archgate ${version} (${platform}) to $ARCHGATE_INSTALL_PATH"
+  fi
+
+  url="$(archgate_archive_url "$version" "$platform")"
+  tmpdir="$(mktemp -d)"
+  previous_exit_trap="$(trap -p EXIT)"
+  # shellcheck disable=SC2317
+  trap "rm -rf '$tmpdir'" EXIT
+  if ! install_archgate_release "$tmpdir" "$version" "$platform" "$url"; then
+    rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
+    restore_exit_trap "$previous_exit_trap"
+    exit 1
+  fi
+  rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
+  restore_exit_trap "$previous_exit_trap"
+  if ! repair_host_binary "$ARCHGATE_INSTALL_PATH"; then
+    exit 1
+  fi
+  log "archgate installed to $ARCHGATE_INSTALL_PATH"
 }
 
 # Quote an argument for a shell command string.
@@ -2256,6 +2586,79 @@ path.chmod(0o755)
   return 1
 }
 
+# Extract a single named member from a .tar.gz archive without relying on
+# host-specific tools: tries tar, then a Node fallback (zlib gunzip plus
+# a minimal tar reader) for minimal Node-only containers such as
+# r3dlex-linux-arm64-mini-* (node and git, no python3), then python3
+# tarfile. Only regular-file members are considered; GNU longname and
+# pax path records are honoured so long member names resolve too.
+extract_tar_gz_entry() {
+  local tar_file="$1" entry_name="$2" dest_file="$3"
+  if command -v tar >/dev/null 2>&1; then
+    if tar -xzf "$tar_file" -O "$entry_name" >"$dest_file" 2>/dev/null; then
+      [ -s "$dest_file" ] && return 0
+    fi
+    rm -f "$dest_file"
+    return 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("node:fs");
+      const zlib = require("node:zlib");
+      const [tarPath, wanted, outPath] = process.argv.slice(1);
+      const raw = zlib.gunzipSync(fs.readFileSync(tarPath));
+      const str = (buf) => buf.toString("utf8").split("\0")[0];
+      let at = 0;
+      let longName = null;
+      while (at + 512 <= raw.length) {
+        const header = raw.subarray(at, at + 512);
+        if (header.every((b) => b === 0)) break;
+        const name = str(header.subarray(0, 100));
+        const size = parseInt(str(header.subarray(124, 136)).trim(), 8) || 0;
+        const type = String.fromCharCode(header[156]);
+        const prefix = str(header.subarray(345, 500));
+        const dataStart = at + 512;
+        const data = raw.subarray(dataStart, dataStart + size);
+        at = dataStart + Math.ceil(size / 512) * 512;
+        if (type === "L") {
+          longName = data.toString("utf8").split("\0")[0];
+          continue;
+        }
+        if (type === "x") {
+          const m = data.toString("utf8").match(/[0-9]+ path=([^\n]+)\n/);
+          if (m) longName = m[1];
+          continue;
+        }
+        if (type !== "0" && type !== "\0") continue;
+        const fullName = longName || (prefix ? `${prefix}/${name}` : name);
+        longName = null;
+        if (fullName === wanted) {
+          fs.writeFileSync(outPath, data, { mode: 0o755 });
+          process.exit(0);
+        }
+      }
+      process.stderr.write(`entry ${wanted} not found in tar\n`);
+      process.exit(1);
+    ' -- "$tar_file" "$entry_name" "$dest_file"
+    return $?
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import sys, tarfile
+tar_path, wanted, out_path = sys.argv[1:4]
+with tarfile.open(tar_path, "r:gz") as tf:
+    data = tf.extractfile(tf.getmember(wanted)).read()
+with open(out_path, "wb") as fh:
+    fh.write(data)
+import os, stat
+os.chmod(out_path, 0o755)
+' "$tar_file" "$entry_name" "$dest_file"
+    return $?
+  fi
+  log "ERROR: none of tar, node, or python3 is available to unpack $tar_file"
+  return 1
+}
+
 deno_version() {
   if [ "$DENO_VERSION" = "latest" ] || [ -z "$DENO_VERSION" ]; then
     log_stderr "ERROR: DENO_VERSION=latest is not supported: the Deno install is pinned"
@@ -2764,13 +3167,48 @@ is_configured_runner_home() {
     [ -f "$runner_dir/.path" ] || [ -f "$runner_dir/.runner" ] ||
     [ -f "$runner_dir/run.sh" ] || [ -f "$runner_dir/config.sh" ]
 }
+# Fail closed when an explicit RUNNER_HOMES entry does not exist or is
+# not a configured runner home.
+#
+# runner_home_dirs silently drops a knob entry that is not a directory, and
+# the .env loop below skips any home that is not configured — so a typo
+# in RUNNER_HOMES used to leave ensure_superman_env_in_runner and
+# verify_runner_superman_env reporting success after updating ZERO .env files
+# (issue #116: the mini containers' runner home is /home/runner itself, and
+# a RUNNER_HOMES pointing at the non-existent
+# /home/runner/actions-runner did exactly nothing). The check runs in the
+# parent process, before any consumer enumerates the homes: runner_home_dirs
+# is called from subshells whose exit would only end the subshell.
+check_runner_homes_fail_closed() {
+  [ -n "${RUNNER_HOMES:-}" ] || return 0
+  local entry
+  read -r -a knob_entries <<<"$RUNNER_HOMES" || true
+  for entry in "${knob_entries[@]:-}"; do
+    [ -n "$entry" ] || continue
+    if [ ! -d "$entry" ]; then
+      log "ERROR: RUNNER_HOMES names $entry, which does not exist"
+      log "ERROR: an explicit runner home has to exist on this host"
+      log "ERROR: the provisioning refuses to report success after touching zero .env files"
+      exit 1
+    fi
+    if ! is_configured_runner_home "$entry"; then
+      log "ERROR: RUNNER_HOMES names $entry, which is not a configured runner home"
+      log "ERROR: a runner home carries .env, .path, .runner, run.sh or config.sh"
+      exit 1
+    fi
+  done
+  return 0
+}
 
-# Atomically maintain SUPERMAN_DENO_BIN in each runner home's .env file as
-# the runner home's owner, preserving existing .env permissions (default 0600),
-# repairing wrong-owner .env files to the runner home owner, and scrubbing any
+# Atomically maintain the doctor-prerequisite env keys — SUPERMAN_DENO_BIN
+# and ARCHGATE_BIN — in each runner home's .env file as the runner home's
+# owner, preserving existing .env permissions (default 0600), repairing
+# wrong-owner .env files to the runner home owner, and scrubbing any
 # SUPERMAN_APP_KEY_PATH entry without printing its value (CI jobs must carry
 # no secrets; Superman ticket 185 fails closed when SUPERMAN_APP_KEY_PATH is
-# present in GITHUB_ACTIONS=true).
+# present in GITHUB_ACTIONS=true). ARCHGATE_BIN rides along so the gate
+# suites that assert it (`ARCHGATE_BIN must name the reviewed native
+# Archgate binary`) see it in every job the runner starts.
 #
 # Inspection and rewriting run inside `as_user "$owner"` so a 0600 .env owned
 # by the runner user is readable even when provisioning is invoked by a
@@ -2814,9 +3252,10 @@ ensure_superman_env_in_runner() {
     outcome="$(as_user "$owner" sh -c '
         set -eu
         deno_val="$1"
-        env_path="$2"
-        runner_home="$3"
-        target_mode="$4"
+        archgate_val="$2"
+        env_path="$3"
+        runner_home="$4"
+        target_mode="$5"
 
         if [ -L "$env_path" ]; then
           exit 3
@@ -2851,6 +3290,8 @@ ensure_superman_env_in_runner() {
         saw_app_key=0
         deno_count=0
         exact_deno=0
+        archgate_count=0
+        exact_archgate=0
         if [ -f "$env_path" ]; then
           while IFS= read -r line || [ -n "$line" ]; do
             if key="$(parse_key "$line")"; then
@@ -2861,11 +3302,17 @@ ensure_superman_env_in_runner() {
                 if [ "$line" = "SUPERMAN_DENO_BIN=$deno_val" ]; then
                   exact_deno=1
                 fi
+              elif [ "$key" = "ARCHGATE_BIN" ]; then
+                archgate_count=$((archgate_count + 1))
+                if [ "$line" = "ARCHGATE_BIN=$archgate_val" ]; then
+                  exact_archgate=1
+                fi
               fi
             fi
           done < "$env_path"
 
-          if [ "$saw_app_key" -eq 0 ] && [ "$deno_count" -eq 1 ] && [ "$exact_deno" -eq 1 ]; then
+          if [ "$saw_app_key" -eq 0 ] && [ "$deno_count" -eq 1 ] && [ "$exact_deno" -eq 1 ] &&
+            [ "$archgate_count" -eq 1 ] && [ "$exact_archgate" -eq 1 ]; then
             printf "unchanged"
             exit 0
           fi
@@ -2877,6 +3324,7 @@ ensure_superman_env_in_runner() {
         trap cleanup_tmp EXIT
 
         wrote_deno=0
+        wrote_archgate=0
         if [ -f "$env_path" ]; then
           while IFS= read -r line || [ -n "$line" ]; do
             if key="$(parse_key "$line")"; then
@@ -2891,6 +3339,13 @@ ensure_superman_env_in_runner() {
                   fi
                   continue
                   ;;
+                ARCHGATE_BIN)
+                  if [ "$wrote_archgate" -eq 0 ]; then
+                    printf "ARCHGATE_BIN=%s\n" "$archgate_val" >> "$tmp_file"
+                    wrote_archgate=1
+                  fi
+                  continue
+                  ;;
               esac
             fi
             printf "%s\n" "$line" >> "$tmp_file"
@@ -2898,6 +3353,9 @@ ensure_superman_env_in_runner() {
         fi
         if [ "$wrote_deno" -eq 0 ]; then
           printf "SUPERMAN_DENO_BIN=%s\n" "$deno_val" >> "$tmp_file"
+        fi
+        if [ "$wrote_archgate" -eq 0 ]; then
+          printf "ARCHGATE_BIN=%s\n" "$archgate_val" >> "$tmp_file"
         fi
         chmod "0${target_mode#0}" "$tmp_file"
         mv -f -- "$tmp_file" "$env_path"
@@ -2907,7 +3365,7 @@ ensure_superman_env_in_runner() {
         else
           printf "updated"
         fi
-      ' sh "$DENO_INSTALL_PATH" "$env_file" "$runner_dir" "$mode")" || status=$?
+      ' sh "$DENO_INSTALL_PATH" "$ARCHGATE_INSTALL_PATH" "$env_file" "$runner_dir" "$mode")" || status=$?
     if [ "$status" -ne 0 ]; then
       log "ERROR: could not atomically update $env_file as $owner"
       exit 1
@@ -2916,10 +3374,10 @@ ensure_superman_env_in_runner() {
       unchanged) ;;
       updated_removed_app_key)
         log "WARN: removing SUPERMAN_APP_KEY_PATH from $env_file (CI jobs must carry no secrets)"
-        log "updated $env_file (set SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH)"
+        log "updated $env_file (set SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH, ARCHGATE_BIN=$ARCHGATE_INSTALL_PATH)"
         ;;
       updated)
-        log "updated $env_file (set SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH)"
+        log "updated $env_file (set SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH, ARCHGATE_BIN=$ARCHGATE_INSTALL_PATH)"
         ;;
     esac
   done < <(runner_home_dirs)
@@ -2966,7 +3424,8 @@ verify_runner_superman_env() {
     as_user "$owner" sh -c '
         set -eu
         deno_val="$1"
-        env_path="$2"
+        archgate_val="$2"
+        env_path="$3"
         [ ! -L "$env_path" ] && [ -f "$env_path" ] || exit 10
 
         parse_key() {
@@ -2997,6 +3456,8 @@ verify_runner_superman_env() {
 
         deno_count=0
         exact_deno=0
+        archgate_count=0
+        exact_archgate=0
         saw_app_key=0
         while IFS= read -r line || [ -n "$line" ]; do
           if key="$(parse_key "$line")"; then
@@ -3007,16 +3468,22 @@ verify_runner_superman_env() {
               if [ "$line" = "SUPERMAN_DENO_BIN=$deno_val" ]; then
                 exact_deno=1
               fi
+            elif [ "$key" = "ARCHGATE_BIN" ]; then
+              archgate_count=$((archgate_count + 1))
+              if [ "$line" = "ARCHGATE_BIN=$archgate_val" ]; then
+                exact_archgate=1
+              fi
             fi
           fi
         done < "$env_path"
         if [ "$saw_app_key" -ne 0 ]; then
           exit 11
         fi
-        if [ "$deno_count" -ne 1 ] || [ "$exact_deno" -ne 1 ]; then
+        if [ "$deno_count" -ne 1 ] || [ "$exact_deno" -ne 1 ] ||
+          [ "$archgate_count" -ne 1 ] || [ "$exact_archgate" -ne 1 ]; then
           exit 12
         fi
-      ' sh "$DENO_INSTALL_PATH" "$env_file" || status=$?
+      ' sh "$DENO_INSTALL_PATH" "$ARCHGATE_INSTALL_PATH" "$env_file" || status=$?
     case "$status" in
       0) ;;
       2)
@@ -3028,7 +3495,7 @@ verify_runner_superman_env() {
         exit 1
         ;;
       *)
-        log "ERROR: $env_file is unreadable by $owner or does not record a single canonical SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH"
+        log "ERROR: $env_file is unreadable by $owner or does not record a single canonical SUPERMAN_DENO_BIN=$DENO_INSTALL_PATH and ARCHGATE_BIN=$ARCHGATE_INSTALL_PATH"
         exit 1
         ;;
     esac
@@ -3141,8 +3608,65 @@ verify_superman_runnable() {
   verify_runner_superman_env
 }
 
+verify_archgate_runnable() {
+  local resolved owners user status checked=0 out expected_version
+  expected_version="$(archgate_version)" || exit 1
+  if ! assert_host_install_path_on_job_path "$ARCHGATE_INSTALL_PATH" "archgate"; then
+    exit 1
+  fi
+  if ! resolved="$(job_path_binary "archgate")"; then
+    log "ERROR: no archgate on the default job PATH"
+    exit 1
+  fi
+  if [ "$resolved" != "$ARCHGATE_INSTALL_PATH" ]; then
+    log "ERROR: the default job PATH resolves archgate to $resolved, not to $ARCHGATE_INSTALL_PATH"
+    exit 1
+  fi
+
+  owners="$(runner_home_owners)"
+  while IFS= read -r user; do
+    [ -n "$user" ] || continue
+    if [ "$(id -u "$user" 2>/dev/null || true)" = "0" ]; then
+      log "WARN: a runner home is owned by root ($user) — that home was skipped"
+      continue
+    fi
+    checked=1
+    status=0
+    out="$(as_user "$user" env PATH="$DEFAULT_JOB_PATH" archgate --version 2>&1)" || status=$?
+    if [ "$status" = "2" ]; then
+      log "ERROR: could not verify that $user can run archgate (user switch failed)"
+      exit 1
+    elif [ "$status" != "0" ]; then
+      log "ERROR: $user cannot run archgate on the default job PATH"
+      exit 1
+    fi
+    case "$out" in
+      *"$expected_version"*)
+        log "verified: $user can run archgate on the default job PATH"
+        ;;
+      *)
+        log "ERROR: archgate on the default job PATH reported unexpected output (want ${expected_version})"
+        exit 1
+        ;;
+    esac
+  done <<<"$owners"
+
+  if [ "$checked" = "0" ]; then
+    if [ ! -x "$ARCHGATE_INSTALL_PATH" ]; then
+      log "ERROR: $ARCHGATE_INSTALL_PATH is not executable"
+      exit 1
+    fi
+    verify_binary_for_every_user "$ARCHGATE_INSTALL_PATH" "archgate"
+  fi
+}
 main() {
   parse_args "$@"
+
+  # An explicit RUNNER_HOMES entry that does not exist or is not a
+  # configured runner home fails BEFORE anything is written: the .env
+  # loop below would otherwise report success after touching zero
+  # files. Applies to both modes.
+  check_runner_homes_fail_closed
 
   if [ "$DOCTOR_PREREQS_ONLY" = "1" ]; then
     case "$uname_s" in
@@ -3154,11 +3678,13 @@ main() {
     esac
     ensure_deno
     ensure_superman
+    ensure_archgate
     ensure_superman_env_in_runner
     ensure_user_path_in_runner
     verify_deno_runnable
     verify_superman_runnable
-    log "doctor prerequisites provisioning complete (deno, SUPERMAN_DENO_BIN, superman on PATH)"
+    verify_archgate_runnable
+    log "doctor prerequisites provisioning complete (deno, SUPERMAN_DENO_BIN, archgate, ARCHGATE_BIN, superman on PATH)"
     return
   fi
 
@@ -3204,8 +3730,9 @@ main() {
   verify_gh_runnable
   verify_deno_runnable
   verify_superman_runnable
+  verify_archgate_runnable
 
-  log "host provisioning complete (node, pnpm, deno, superman, uv, bun, archgate, gh on PATH)"
+  log "host provisioning complete (node 26, pnpm, deno, superman, archgate, ARCHGATE_BIN, uv, bun, gh on PATH)"
 }
 
 # Run the provisioning when the script is executed. When it is sourced — the

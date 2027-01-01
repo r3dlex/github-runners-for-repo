@@ -5,10 +5,12 @@ from __future__ import annotations
 import subprocess
 
 from tools.check_runner_tooling import (
+    NODE_MAJOR,
     PRESENCE_ENV_VARS,
     X64_TOOLS,
     _runner_env_keys,
     check_env_present,
+    check_node_major,
     check_pnpm_version,
     evaluate_tier,
     main,
@@ -20,9 +22,11 @@ def test_other_tiers_skip_the_x64_contract() -> None:
     assert evaluate_tier("mac-arm64-primary") == []
 
 
-def test_x64_contract_includes_superman_and_never_requires_app_key() -> None:
+def test_x64_contract_includes_superman_archgate_and_never_requires_app_key() -> None:
     assert "superman" in X64_TOOLS
-    assert PRESENCE_ENV_VARS == ("SUPERMAN_DENO_BIN",)
+    assert "archgate" in X64_TOOLS
+    assert PRESENCE_ENV_VARS == ("SUPERMAN_DENO_BIN", "ARCHGATE_BIN")
+    assert NODE_MAJOR == "26"
     assert "SUPERMAN_APP_KEY_PATH" not in PRESENCE_ENV_VARS
 
 
@@ -49,6 +53,23 @@ def test_pnpm_version_must_match_the_pin() -> None:
     assert error is not None and "12.29.0" in error
 
 
+def test_node_major_must_match_the_pin() -> None:
+    def run_v26(*_a, **_k):
+        return subprocess.CompletedProcess(["node", "--version"], 0, "v26.15.1\n", "")
+
+    def run_v22(*_a, **_k):
+        return subprocess.CompletedProcess(["node", "--version"], 0, "v22.24.0\n", "")
+
+    assert check_node_major(run=run_v26, which=lambda _name: "/usr/local/bin/node") is None
+
+    error = check_node_major(run=run_v22, which=lambda _name: "/usr/local/bin/node")
+    assert error is not None and "node major 22 does not match 26" in error
+    assert "v22.24.0" in error
+
+    absent = check_node_major(run=run_v26, which=lambda _name: None)
+    assert absent is not None and "node is not on PATH" in absent
+
+
 def test_linux_x64_reports_every_missing_requirement() -> None:
     errors = evaluate_tier(
         "linux-x64",
@@ -59,15 +80,18 @@ def test_linux_x64_reports_every_missing_requirement() -> None:
     joined = " ".join(errors)
     for needle in (
         "pnpm",
+        "node",
         "biome",
         "tsrs",
         "trivy",
         "deno",
         "superman",
+        "archgate",
         "jsonschema",
     ):
         assert needle in joined
     assert "SUPERMAN_DENO_BIN" in joined
+    assert "ARCHGATE_BIN" in joined
     assert "SUPERMAN_APP_KEY_PATH" not in joined
 
 
@@ -77,17 +101,20 @@ def test_linux_x64_passes_without_app_key_and_warns_value_free_if_legacy_key_pre
     def ok_run(cmd, **_k):
         if cmd[:2] == ["pnpm", "--version"]:
             return subprocess.CompletedProcess(cmd, 0, "12.29.0\n", "")
+        if cmd[:2] == ["node", "--version"]:
+            return subprocess.CompletedProcess(cmd, 0, "v26.15.1\n", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     errors = evaluate_tier(
         "linux-x64",
-        env={"SUPERMAN_DENO_BIN": "/usr/local/bin/deno"},
+        env={"SUPERMAN_DENO_BIN": "/usr/local/bin/deno", "ARCHGATE_BIN": "/usr/local/bin/archgate"},
         which=lambda name: f"/usr/local/bin/{name}",
         run=ok_run,
     )
     assert errors == []
     out_clean = capsys.readouterr().out
     assert "SUPERMAN_DENO_BIN: present" in out_clean
+    assert "ARCHGATE_BIN: present" in out_clean
     assert "SUPERMAN_APP_KEY_PATH" not in out_clean
 
     secret_val = "/do/not/print/private-key.pem"
@@ -95,6 +122,7 @@ def test_linux_x64_passes_without_app_key_and_warns_value_free_if_legacy_key_pre
         "linux-x64",
         env={
             "SUPERMAN_DENO_BIN": "/usr/local/bin/deno",
+            "ARCHGATE_BIN": "/usr/local/bin/archgate",
             "SUPERMAN_APP_KEY_PATH": secret_val,
         },
         which=lambda name: f"/usr/local/bin/{name}",
@@ -129,6 +157,8 @@ def test_evaluate_tier_with_default_os_environ_prints_present(monkeypatch, capsy
     def ok_run(cmd, **_k):
         if cmd[:2] == ["pnpm", "--version"]:
             return subprocess.CompletedProcess(cmd, 0, "12.29.0\n", "")
+        if cmd[:2] == ["node", "--version"]:
+            return subprocess.CompletedProcess(cmd, 0, "v26.15.1\n", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     errors = evaluate_tier(
@@ -139,7 +169,9 @@ def test_evaluate_tier_with_default_os_environ_prints_present(monkeypatch, capsy
         runner_keys=set(),
     )
     assert errors == []
-    assert "SUPERMAN_DENO_BIN: present" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "SUPERMAN_DENO_BIN: present" in out
+    assert "ARCHGATE_BIN: present" in out
 
 
 def test_main_ok_on_non_x64_tier(capsys) -> None:

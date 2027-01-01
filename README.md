@@ -38,8 +38,10 @@ actually does the work.
 `gh-runners provision` runs a bundled, idempotent script that closes that
 gap once per host:
 
-- **Node.js + npm** — Linux via NodeSource (`NODE_MAJOR`, default `22`),
-  macOS via Homebrew.
+- **Node.js + npm** — Linux via the pinned official nodejs.org archive
+  (`NODE_VERSION`, default `26.15.1`, SHA-256-verified; a stale Node whose
+  major is not 26 is replaced — `superman doctor` expects major 26), macOS
+  via Homebrew.
 - **pnpm** — installed via npm into the same prefix (`PNPM_VERSION`, default
   `12.29.0`), matching the `packageManager` pin of the consuming
   repositories. GitHub-hosted runners ship it pre-installed; a bare
