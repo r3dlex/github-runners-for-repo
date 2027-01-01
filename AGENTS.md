@@ -1038,7 +1038,7 @@ workflow or a hidden flag. The pattern is:
 
 1. **Author an ADR.** Create `.archgate/adrs/ARCH-NNN-<slug>.md` (decision
    record) and a sibling `.archgate/adrs/ARCH-NNN-<slug>.rules.ts` (the
-   archgate-enforced rule). Follow the format used by the existing 8 ADRs
+   archgate-enforced rule). Follow the format used by the existing 9 ADRs
    (see `ARCH-001-pr-only-and-issue-link.md` for the template: context,
    decision, consequences). Use the next available `ARCH-NNN` number.
 2. **Add the workflow.** If the change introduces a new required check,

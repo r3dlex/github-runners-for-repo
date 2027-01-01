@@ -43,7 +43,7 @@ Builds the wheel and verifies the entry point exists in the build output.
 
 ### archgate (`archgate.yml`)
 
-Runs `archgate check` against the 8 ADRs at `.archgate/adrs/`.
+Runs `archgate check` against the 9 ADRs at `.archgate/adrs/`.
 
 - **Runs:** `archgate check` (uses `archgate/setup-action@v1`; archgate v0.43+ ships a bundled TS runtime)
 - **Fails on:** any ADR rule violation

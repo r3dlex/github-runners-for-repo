@@ -695,7 +695,7 @@ tools/                     # check_pr_link.py, check_cov_threshold_drift.py, che
                            # ci_queue_probe.py, ci_overflow_watch.py, ci_overflow_verdict.py
 tests/                     # Pytest suite (mocked unit tests + sandbox tests for shell scripts and probes)
 specs/                     # Architecture and pipeline documentation
-.archgate/                 # 8 ADRs + companion .rules.ts + archgate rule type definitions
+.archgate/                 # 9 ADRs + companion .rules.ts + archgate rule type definitions
 .github/                   # CODEOWNERS + PR/issue templates + 12 workflows (10 CI + 1 heartbeat + 1 manual pilot)
 ```
 
