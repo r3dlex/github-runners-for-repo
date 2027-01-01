@@ -17,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 PROVISION = ROOT / "github_runners_for_repo" / "scripts" / "provision-host.sh"
 COLIMA_DOCKERFILE = ROOT / "scripts" / "colima-ci" / "Dockerfile"
 COLIMA_SUPERMAN_LAUNCHER = ROOT / "scripts" / "colima-ci" / "superman-launcher.sh"
+COLIMA_ENTRYPOINT = ROOT / "scripts" / "colima-ci" / "colima-entrypoint.sh"
+BASE_ENTRYPOINT = ROOT / "scripts" / "colima-ci" / "entrypoint.sh"
+SHARED_CI_ENTRYPOINT = ROOT / "scripts" / "ci-images" / "shared" / "entrypoint.sh"
 
 # Exact reviewed .superman/ci/tool-assets.json Deno 2.9.9 trust anchors.
 DENO_VERSION = "2.9.9"
@@ -133,6 +136,10 @@ done
 case "$format" in
   %U | %Su)
     case "$target" in
+      "${STUB_ROOT_LIB_PARENT_DIR:-}" | "${STUB_ROOT_LIB_PARENT_DIR_REAL:-}")
+        printf '%s\\n' "${STUB_ROOT_LIB_PARENT_OWNER:-${STUB_PROTECTED_DIR_OWNER:-root}}"
+        exit 0
+        ;;
       "${STUB_ROOT_BIN_DIR:-}" | "${STUB_ROOT_BIN_DIR_REAL:-}" | \\
       "${STUB_ROOT_LIB_DIR:-}" | "${STUB_ROOT_LIB_DIR_REAL:-}")
         printf '%s\\n' "${STUB_PROTECTED_DIR_OWNER:-root}"
@@ -206,6 +213,7 @@ def _make_superman_tar(tmp_path: Path, commit: str = PINNED_SUPERMAN_COMMIT) -> 
 def _sandbox_env(
     tmp_path: Path,
     *,
+    include_curl: bool = True,
     include_unzip: bool = True,
     include_node: bool = False,
     include_python3: bool = False,
@@ -233,11 +241,10 @@ def _sandbox_env(
     if include_python3 and shutil.which("python3", path=host_path):
         (sysbin / "python3").symlink_to(shutil.which("python3", path=host_path))
 
-    for name, content in (
-        ("curl", CURL_STUB),
-        ("chown", CHOWN_STUB),
-        ("id", ID_STUB),
-    ):
+    stubs: list[tuple[str, str]] = [("chown", CHOWN_STUB), ("id", ID_STUB)]
+    if include_curl:
+        stubs.append(("curl", CURL_STUB))
+    for name, content in stubs:
         p = stub_dir / name
         p.write_text(content)
         p.chmod(0o755)
@@ -249,7 +256,9 @@ def _sandbox_env(
     stat_p.chmod(0o755)
 
     root_bin = tmp_path / "usr-local-bin"
-    root_lib = tmp_path / "usr-local-lib-superman"
+    root_lib_parent = tmp_path / "usr-local-lib"
+    root_lib_parent.mkdir(exist_ok=True, mode=0o755)
+    root_lib = root_lib_parent / "superman"
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     runner_home = home / "actions-runner"
@@ -279,6 +288,8 @@ def _sandbox_env(
             "STUB_SUPERMAN_TAR_SHA256": sup_tar_sha,
             "STUB_ROOT_BIN_DIR": str(root_bin),
             "STUB_ROOT_BIN_DIR_REAL": str(root_bin.resolve()),
+            "STUB_ROOT_LIB_PARENT_DIR": str(root_lib_parent),
+            "STUB_ROOT_LIB_PARENT_DIR_REAL": str(root_lib_parent.resolve()),
             "STUB_ROOT_LIB_DIR": str(root_lib),
             "STUB_ROOT_LIB_DIR_REAL": str(root_lib.resolve()),
             "STUB_RUNNER_OWNER": "runneruser",
@@ -342,12 +353,17 @@ class TestPinnedToolAssetsParity:
         assert f"ARG SUPERMAN_COMMIT={PINNED_SUPERMAN_COMMIT}" in dockerfile
         assert f"ARG SUPERMAN_SOURCE_SHA256={PINNED_SUPERMAN_SOURCE_SHA256}" in dockerfile
         assert "SUPERMAN_DENO_BIN=/usr/local/bin/deno" in dockerfile
+        assert "ARG TSRS_SHA256=" in dockerfile
+        assert "ARG TSRS_LINUX_X64_SHA256=" in dockerfile
+        assert "npm install" not in dockerfile
         assert "RUNNER_ALLOW_RUNASROOT=" not in dockerfile
         assert not re.search(r"^[ \t]*ENV\b[^\n]*SUPERMAN_APP_KEY_PATH=", dockerfile, re.MULTILINE)
         assert not re.search(r"^[ \t]*ARG\b[^\n]*SUPERMAN_APP_KEY_PATH", dockerfile, re.MULTILINE)
         assert re.search(r"^USER runner$", dockerfile, re.MULTILINE)
         for cmd in (
             "COPY superman-launcher.sh /usr/local/bin/superman",
+            "COPY colima-entrypoint.sh /usr/local/bin/colima-entrypoint.sh",
+            'ENTRYPOINT ["/usr/local/bin/colima-entrypoint.sh"]',
             "command -v deno",
             "command -v superman",
             "command -v pnpm",
@@ -355,10 +371,12 @@ class TestPinnedToolAssetsParity:
             "command -v tsrs",
             "command -v trivy",
             "command -v archgate",
+            "tsrs --version",
             'python3 -c "import jsonschema"',
             "superman --version",
         ):
             assert cmd in dockerfile
+        assert BASE_ENTRYPOINT.read_bytes() == SHARED_CI_ENTRYPOINT.read_bytes()
 
         # Verify every logical instruction line starts with a valid Dockerfile keyword
         # (catches accidental uncontinued multi-line shell blocks).
@@ -635,10 +653,14 @@ class TestEnsureDenoAndSuperman:
         env["SUPERMAN_APP_KEY_PATH"] = secret_key_path
         runner_home = Path(env["RUNNER_HOMES"])
         env_file = runner_home / ".env"
+        # Include leading whitespace, `export` with tabs/multiple spaces, and spaces before `=`.
         env_file.write_text(
-            f"LANG=C.UTF-8\nSUPERMAN_APP_KEY_PATH={secret_key_path}\n"
-            "SUPERMAN_DENO_BIN=/old/deno\nCUSTOM_FLAG=1\n"
+            "LANG=C.UTF-8\n"
+            f"  export \t SUPERMAN_APP_KEY_PATH  = {secret_key_path}\n"
+            "  export   SUPERMAN_DENO_BIN = /old/deno\n"
+            "CUSTOM_FLAG=1\n"
         )
+        env_file.chmod(0o600)
 
         res = _run_bash(
             f'source "{PROVISION}"; ensure_superman_env_in_runner; verify_runner_superman_env',
@@ -648,6 +670,7 @@ class TestEnsureDenoAndSuperman:
         combined_output = res.stdout + res.stderr
         assert secret_key_path not in combined_output
         assert "removing SUPERMAN_APP_KEY_PATH" in combined_output
+        assert (env_file.stat().st_mode & 0o777) == 0o600
 
         written = env_file.read_text().splitlines()
         assert written == [
@@ -668,3 +691,180 @@ class TestEnsureDenoAndSuperman:
         assert res_sym.returncode != 0
         assert "refusing to follow symlinked runner env file" in res_sym.stdout
         assert outside.read_text() == "KEEP=1\n"
+
+    def test_node_fetch_and_zlib_fallback_without_curl_unzip_or_python(
+        self, tmp_path: Path
+    ) -> None:
+        """Exercises both download_https_file Node fetch and extract_zip_entry Node zlib."""
+        if shutil.which("node") is None:
+            pytest.skip("node not installed on test runner")
+        env = _sandbox_env(
+            tmp_path,
+            include_curl=False,
+            include_unzip=False,
+            include_node=True,
+            include_python3=False,
+        )
+        assert shutil.which("curl", path=env["PATH"]) is None
+        assert shutil.which("unzip", path=env["PATH"]) is None
+        assert shutil.which("python3", path=env["PATH"]) is None
+
+        preload = tmp_path / "mock-fetch.cjs"
+        preload.write_text(
+            'const fs = require("node:fs");\n'
+            "globalThis.fetch = async (url) => ({\n"
+            "  ok: true,\n"
+            "  status: 200,\n"
+            "  arrayBuffer: async () => {\n"
+            '    const src = String(url).endsWith(".zip") ? process.env.STUB_DENO_ZIP : process.env.STUB_SUPERMAN_TAR;\n'
+            "    const b = fs.readFileSync(src);\n"
+            "    return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);\n"
+            "  },\n"
+            "});\n"
+        )
+        env["NODE_OPTIONS"] = f"--require {preload}"
+        job_path = f"{Path(env['DENO_INSTALL_PATH']).parent}:/usr/bin:/bin"
+        res = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}'
+            f'uname_s="Linux"; uname_m="aarch64"; DEFAULT_JOB_PATH="{job_path}"; '
+            "ensure_deno; ensure_superman",
+            env,
+        )
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert Path(env["DENO_INSTALL_PATH"]).is_file()
+        assert Path(env["SUPERMAN_INSTALL_PATH"]).is_file()
+
+    def test_symlinked_install_dir_and_unprotected_superman_parent_fail_closed(
+        self, tmp_path: Path
+    ) -> None:
+        env = _sandbox_env(tmp_path)
+        job_path = f"{Path(env['DENO_INSTALL_PATH']).parent}:/usr/bin:/bin"
+
+        # Non-root parent of SUPERMAN_INSTALL_ROOT must be refused.
+        bad_parent_env = dict(env, STUB_ROOT_LIB_PARENT_OWNER="runneruser")
+        res_parent = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}'
+            f'uname_s="Linux"; uname_m="x86_64"; DEFAULT_JOB_PATH="{job_path}"; '
+            "ensure_superman",
+            bad_parent_env,
+        )
+        assert res_parent.returncode != 0
+        assert "not owned by root" in res_parent.stdout
+
+        # Symlinked install directory must be refused before staging.
+        real_target = tmp_path / "redirected-bin"
+        real_target.mkdir()
+        bin_dir = Path(env["DENO_INSTALL_PATH"]).parent
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir)
+        bin_dir.symlink_to(real_target)
+        res_sym = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}'
+            f'uname_s="Linux"; uname_m="x86_64"; DEFAULT_JOB_PATH="{job_path}"; '
+            "ensure_deno",
+            env,
+        )
+        assert res_sym.returncode != 0
+        assert "is a symlink" in res_sym.stdout
+        assert not (real_target / "deno").exists()
+
+    def test_root_owned_runner_home_fallback_and_multiple_runner_homes(
+        self, tmp_path: Path
+    ) -> None:
+        env = _sandbox_env(tmp_path)
+        home = Path(env["HOME"])
+        runner_a = home / "actions-runner-1"
+        runner_b = home / "actions-runner-2"
+        runner_a.mkdir()
+        runner_b.mkdir()
+        bin_parent = Path(env["DENO_INSTALL_PATH"]).parent
+        (runner_a / ".path").write_text(f"{bin_parent}:/usr/bin:/bin\n")
+        (runner_b / ".path").write_text(f"{bin_parent}:/usr/bin:/bin\n")
+        env["RUNNER_HOMES"] = f"{runner_a} {runner_b}"
+        # Make runner homes appear root-owned so verify_* takes the checked=0 world-executable branch.
+        env["STUB_RUNNER_OWNER"] = "root"
+        env["STUB_INVOKING_USER"] = "root"
+        env["STUB_INVOKING_UID"] = "0"
+        job_path = f"{bin_parent}:/usr/bin:/bin"
+
+        res = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}'
+            f'uname_s="Linux"; uname_m="x86_64"; DEFAULT_JOB_PATH="{job_path}"; '
+            "main --non-interactive --doctor-prereqs-only",
+            env,
+        )
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert "executable by every user on this host" in res.stdout
+        for rdir in (runner_a, runner_b):
+            env_file = rdir / ".env"
+            assert env_file.read_text() == f"SUPERMAN_DENO_BIN={env['DENO_INSTALL_PATH']}\n"
+            assert (env_file.stat().st_mode & 0o777) == 0o600
+
+    def test_colima_entrypoint_scrubs_reused_volume_env_and_unsets_app_key(
+        self, tmp_path: Path
+    ) -> None:
+        assert COLIMA_ENTRYPOINT.is_file()
+        bin_dir = tmp_path / "container-bin"
+        bin_dir.mkdir()
+        shutil.copy(COLIMA_ENTRYPOINT, bin_dir / "colima-entrypoint.sh")
+        (bin_dir / "colima-entrypoint.sh").chmod(0o755)
+        fake_base = bin_dir / "entrypoint.sh"
+        fake_base.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "APP_KEY=%s\\n" "${SUPERMAN_APP_KEY_PATH-UNSET}" > "$RUNNER_ROOT/observed"\n'
+            'printf "ARGS=%s\\n" "$*" >> "$RUNNER_ROOT/observed"\n'
+        )
+        fake_base.chmod(0o755)
+
+        runner_root = tmp_path / "vol"
+        runner_root.mkdir()
+        env_file = runner_root / ".env"
+        secret_val = "/do/not/leak/colima-key.pem"
+        env_file.write_text(
+            "FOO=bar\n"
+            f"  export\tSUPERMAN_APP_KEY_PATH = {secret_val}\n"
+            "SUPERMAN_DENO_BIN = /stale/deno\n"
+        )
+        env_file.chmod(0o600)
+
+        run_env = os.environ.copy()
+        run_env.update(
+            {
+                "RUNNER_ROOT": str(runner_root),
+                "SUPERMAN_DENO_BIN": "/usr/local/bin/deno",
+                "SUPERMAN_APP_KEY_PATH": secret_val,
+            }
+        )
+        res = subprocess.run(
+            ["bash", str(bin_dir / "colima-entrypoint.sh")],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert secret_val not in (res.stdout + res.stderr)
+        assert "removing SUPERMAN_APP_KEY_PATH" in res.stderr
+        assert (env_file.stat().st_mode & 0o777) == 0o600
+        assert env_file.read_text().splitlines() == [
+            "FOO=bar",
+            "SUPERMAN_DENO_BIN=/usr/local/bin/deno",
+        ]
+        assert (runner_root / "observed").read_text() == "APP_KEY=UNSET\nARGS=\n"
+
+        # Symlinked .env in persistent volume must fail closed before entrypoint.sh runs.
+        outside = tmp_path / "outside-env"
+        outside.write_text("KEEP=1\n")
+        env_file.unlink()
+        env_file.symlink_to(outside)
+        (runner_root / "observed").unlink()
+        res_sym = subprocess.run(
+            ["bash", str(bin_dir / "colima-entrypoint.sh")],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_sym.returncode != 0
+        assert "refusing to follow symlinked runner .env" in res_sym.stderr
+        assert not (runner_root / "observed").exists()

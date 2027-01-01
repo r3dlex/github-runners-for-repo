@@ -7,6 +7,7 @@ import subprocess
 from tools.check_runner_tooling import (
     PRESENCE_ENV_VARS,
     X64_TOOLS,
+    _runner_env_keys,
     check_env_present,
     check_pnpm_version,
     evaluate_tier,
@@ -103,6 +104,22 @@ def test_linux_x64_passes_without_app_key_and_warns_value_free_if_legacy_key_pre
     out_legacy = capsys.readouterr().out
     assert "::warning::SUPERMAN_APP_KEY_PATH is present" in out_legacy
     assert secret_val not in out_legacy
+
+
+def test_runner_env_keys_normalizes_export_and_whitespace_without_values(tmp_path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# comment\n"
+        "  export\t SUPERMAN_DENO_BIN  = /usr/local/bin/deno\n"
+        "  SUPERMAN_APP_KEY_PATH = /secret/key.pem\n"
+        "export_NOT_AN_EXPORT=1\n"
+    )
+    keys = _runner_env_keys(str(env_file))
+    assert keys == {
+        "SUPERMAN_DENO_BIN",
+        "SUPERMAN_APP_KEY_PATH",
+        "export_NOT_AN_EXPORT",
+    }
 
 
 def test_main_ok_on_non_x64_tier(capsys) -> None:

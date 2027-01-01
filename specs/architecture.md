@@ -81,6 +81,10 @@ pool capacity (`r3dlex-linux-x64-5..8` and beyond):
 - `scripts/colima-ci/superman-launcher.sh` — startup-neutralized `/bin/sh`
   launcher installed at `/usr/local/bin/superman`, byte-identical to
   `provision-host.sh`'s rendered launcher.
+- `scripts/colima-ci/colima-entrypoint.sh` — unsets `SUPERMAN_APP_KEY_PATH`
+  and sanitizes persistent `<name>-runner` volume `.env` files before
+  `exec`ing `entrypoint.sh` (keeping `entrypoint.sh` byte-identical to
+  `scripts/ci-images/shared/entrypoint.sh`).
 - `scripts/colima-ci/entrypoint.sh` — recovers dangling `bin` symlinks,
   supports `--register-only` one-shot token registration via stdin (keeping
   `RUNNER_TOKEN` out of long-lived container env/inspect), then `exec`s

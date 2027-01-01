@@ -134,7 +134,10 @@ def _runner_env_keys(runner_env_path: str | None = None) -> set[str]:
             stripped = line.strip()
             if not stripped or stripped.startswith("#") or "=" not in stripped:
                 continue
-            key = stripped.split("=", 1)[0].strip()
+            raw_lhs = stripped.split("=", 1)[0].strip()
+            if raw_lhs.startswith("export") and len(raw_lhs) > 6 and raw_lhs[6].isspace():
+                raw_lhs = raw_lhs[6:].strip()
+            key = raw_lhs
             if key:
                 keys.add(key)
     return keys

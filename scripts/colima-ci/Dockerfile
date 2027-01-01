@@ -36,6 +36,8 @@ ARG BIOME_SHA256=c94c3ec02725db5bbeef2904990238f0321e8ba7c6a9f98b94f294719b0d317
 ARG ARCHGATE_VERSION=0.63.0
 ARG ARCHGATE_SHA256=cafbb67308b06df13a03c6e5409026de9694d2092de439613d5946198fad1cd1
 ARG TSRS_VERSION=7.1.0-rc.4
+ARG TSRS_SHA256=406ad10d05857e8dcc10ec6db59d8f53d79aa7d6cbee3c97e1e04285954d9a55
+ARG TSRS_LINUX_X64_SHA256=0f1fd67ea30981c910091553e8b0861f16b8be08747128cd212907e89d9e01af
 ARG SUPERMAN_REPO=r3dlex/superman
 ARG SUPERMAN_COMMIT=6505e6b9400bc2c8fa5f8edb4c7deb2f7650a846
 ARG SUPERMAN_SOURCE_SHA256=57cb3bf97b03ce843630b30798d4eaa4860644a05f384ed71e08aa6d05259b3f
@@ -125,10 +127,20 @@ RUN curl -fsSL -o /tmp/lefthook.gz \
     && tar -xzf /tmp/archgate.tar.gz -C /tmp archgate \
     && install -o root -g root -m 0755 /tmp/archgate /usr/local/bin/archgate \
     && rm -rf /tmp/archgate /tmp/archgate.tar.gz \
-    && mkdir -p /opt/tsrs \
-    && npm install --prefix /opt/tsrs --ignore-scripts --no-audit --no-fund "tsrs@${TSRS_VERSION}" \
-    && ln -s /opt/tsrs/node_modules/.bin/tsrs /usr/local/bin/tsrs \
-    && tsrs --version
+    && curl -fsSL -o /tmp/tsrs.tgz \
+      "https://registry.npmjs.org/tsrs/-/tsrs-${TSRS_VERSION}.tgz" \
+    && echo "${TSRS_SHA256}  /tmp/tsrs.tgz" | sha256sum -c - \
+    && curl -fsSL -o /tmp/tsrs-linux-x64.tgz \
+      "https://registry.npmjs.org/@tsrs/linux-x64-gnu/-/linux-x64-gnu-${TSRS_VERSION}.tgz" \
+    && echo "${TSRS_LINUX_X64_SHA256}  /tmp/tsrs-linux-x64.tgz" | sha256sum -c - \
+    && mkdir -p /opt/tsrs/node_modules/tsrs /opt/tsrs/node_modules/@tsrs/linux-x64-gnu \
+    && tar -xzf /tmp/tsrs.tgz -C /opt/tsrs/node_modules/tsrs --strip-components=1 \
+    && tar -xzf /tmp/tsrs-linux-x64.tgz -C /opt/tsrs/node_modules/@tsrs/linux-x64-gnu --strip-components=1 \
+    && rm -f /tmp/tsrs.tgz /tmp/tsrs-linux-x64.tgz \
+    && chmod 0755 /opt/tsrs/node_modules/tsrs/bin/tsrs /opt/tsrs/node_modules/@tsrs/linux-x64-gnu/tsrs \
+    && chmod -R a+rX,go-w /opt/tsrs \
+    && chown -R root:root /opt/tsrs \
+    && ln -s /opt/tsrs/node_modules/tsrs/bin/tsrs /usr/local/bin/tsrs
 
 # Pinned, checksum-verified Superman source archive + startup-neutralized launcher on PATH
 RUN curl -fsSL -o /tmp/superman.tar.gz \
@@ -161,7 +173,8 @@ RUN mkdir -p /home/runner/actions-runner /home/runner/.local/bin /home/runner/.n
     && chown -R runner:runner /home/runner
 
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh
+COPY colima-entrypoint.sh /usr/local/bin/colima-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/colima-entrypoint.sh
 
 USER runner
 ENV HOME=/home/runner \
@@ -184,8 +197,10 @@ RUN test "$(id -u)" -eq 1001 \
     && command -v archgate \
     && command -v tsrs \
     && command -v superman \
+    && deno --version \
+    && tsrs --version \
     && python3 -c "import jsonschema" \
     && superman --version
 
 WORKDIR /home/runner/actions-runner
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/colima-entrypoint.sh"]
