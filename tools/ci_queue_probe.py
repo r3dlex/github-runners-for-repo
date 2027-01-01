@@ -9,8 +9,9 @@ verdict (see AGENTS.md, "Hybrid lanes"; ARCH-006 and ARCH-009):
 - the PRIMARY on `[self-hosted, Linux]` — the whole Linux fleet, preferred;
 - a fleet PROBE (this script) that starts in parallel with the primary and
   watches each primary leg through the run's own jobs API;
-- overflow work on GitHub-hosted, then Cloud Run, then the e2-micro, only
-  when this probe did not say the fleet served the leg.
+- overflow work on GitHub-hosted, then Cloud Run (`gcp-x64-run`), then the
+  e2-micro (`gcp-x64-vm`), only when this probe did not say the fleet served
+  the leg.
 
 The CANONICAL required check always runs on `[self-hosted, Linux]` after
 the primary and overflow jobs finish. It does not need this probe and
@@ -44,11 +45,14 @@ did the fleet serve it?
 
 Every unknown converges on `true`: the probe fails CLOSED by allowing
 overflow, never by inventing a fleet success. Only an observed `success`
-on the watched step produces `false`. Overflow jobs consume these outputs;
-a missing, stale or garbage output can only cost an overflow rerun, never
-a vacuous green check over work that did not run. The independent
-canonical verdict fails closed when neither the fleet nor an overflow
-lane serves the leg.
+on the watched step produces `false`. The GitHub-hosted, Cloud Run
+(`gcp-x64-run`), and e2-micro (`gcp-x64-vm`) overflow and watch jobs consume
+these outputs through `needs.<probe>.outputs.overflow_<KEY>`. The independent
+canonical verdict does not consume them; it reads the primary and overflow
+job results with `tools/ci_overflow_verdict.py`. A missing, stale or garbage
+output can only cost an overflow rerun, never a vacuous green check over work
+that did not run. The canonical verdict fails closed when neither the fleet
+nor an overflow lane serves the leg.
 
 A takeover is not a cancellation: GitHub offers no per-job cancel here, so
 the queued primary still runs when a runner frees and the fleet executes
