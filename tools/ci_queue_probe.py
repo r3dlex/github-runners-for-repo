@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Queue probe for the CI's hosted overflow lane.
+"""Queue probe for the CI's self-hosted-first overflow lanes.
 
 GitHub's scheduler picks at random among the runners that match a job's
 `runs-on` labels; there is no "prefer self-hosted" switch. The CI therefore
-runs three lanes (see AGENTS.md, "Hybrid lanes"; ARCH-006; issue #47):
+runs three execution lanes plus an independent canonical required-check
+verdict (see AGENTS.md, "Hybrid lanes"; ARCH-006 and ARCH-009):
 
 - the PRIMARY on `[self-hosted, Linux]` — the whole Linux fleet, preferred;
-- a tiny fleet PROBE (this script) that starts in parallel with the
-  primary and watches each primary leg through the run's own jobs API;
-- overflow work on GitHub-hosted, then Cloud Run, then the e2-micro, only
-  when this probe did not say the fleet served the leg;
-- the CANONICAL required check on `[self-hosted, Linux]`, which always
-  runs and reports the verdict.
+- a fleet PROBE (this script) that starts in parallel with the primary and
+  watches each primary leg through the run's own jobs API;
+- overflow work on GitHub-hosted, then Cloud Run (`gcp-x64-run`), then the
+  e2-micro (`gcp-x64-vm`), only when this probe did not say the fleet served
+  the leg.
+
+The CANONICAL required check always runs on `[self-hosted, Linux]` after
+the primary and overflow jobs finish. It does not need this probe and
+reports its verdict with `tools/ci_overflow_verdict.py`.
 
 A healthy fleet path boots no GitHub-hosted job. `ubuntu-24.04` remains
 hosted-only and is used only for overflow work.
@@ -22,30 +26,33 @@ did the fleet serve it?
 
 - still unstarted (`queued`, `waiting`,
   `requested`, `pending`, etc.) after
-  `--grace` seconds (default 900)          -> hosted takes over (overflow:
-  the fleet could not serve the leg in time, so instead of queueing
-  behind it the hosted canonical runs the work).
+  `--grace` seconds (default 900)          -> overflow takes over:
+  `overflow_<KEY>=true`; the fleet could not serve the leg in time.
 - watched work step concluded `success`   -> the fleet PROVED the leg:
-  the canonical skips its work and the fleet's result is the check.
+  `overflow_<KEY>=false`; overflow work is skipped and the independent
+  canonical verdict reports the fleet result.
 - watched step failed, was skipped or the
   leg finished without it                  -> failure fallback: an earlier
-  step died on the fleet (setup, infra, a real failure), so the work
-  reruns hosted. Sequential bash steps mean every earlier failure shows
+  step died on the fleet (setup, infra, a real failure), so overflow
+  reruns the work. Sequential bash steps mean every earlier failure shows
   up as the watched step being skipped or never running.
 - the leg was still unseen, or the API
-  unreachable, when `--grace` ran out      -> hosted takes over: nothing
+  unreachable, when `--grace` ran out      -> overflow takes over: nothing
   showed the fleet serving the leg in time.
 - a STARTED leg outlived the watcher
   budget (`--watch`), or the run identity
-  is missing                              -> hosted takes over.
+  is missing                              -> overflow takes over.
 
-Every unknown converges on a hosted takeover: the probe fails CLOSED. The
-decision polarity is the safety pin. The canonical's work steps run
-UNLESS the probe output is exactly `false` (`needs.*.outputs.overflow_* !=
-'false'`), so a missing, stale or garbage probe output can only ever cost
-a hosted rerun of the work — never a vacuous green check over a suite
-that did not run. Only an observed `success` on the watched step produces
-`false`, and only then may the canonical skip.
+Every unknown converges on `true`: the probe fails CLOSED by allowing
+overflow, never by inventing a fleet success. Only an observed `success`
+on the watched step produces `false`. The GitHub-hosted, Cloud Run
+(`gcp-x64-run`), and e2-micro (`gcp-x64-vm`) overflow and watch jobs consume
+these outputs through `needs.<probe>.outputs.overflow_<KEY>`. The independent
+canonical verdict does not consume them; it reads the primary and overflow
+job results with `tools/ci_overflow_verdict.py`. A missing, stale or garbage
+output can only cost an overflow rerun, never a vacuous green check over work
+that did not run. The canonical verdict fails closed when neither the fleet
+nor an overflow lane serves the leg.
 
 A takeover is not a cancellation: GitHub offers no per-job cancel here, so
 the queued primary still runs when a runner frees and the fleet executes
@@ -54,9 +61,8 @@ failure — the probe answers only "did the fleet serve the leg in time".
 
 The probe itself always exits 0 and writes one decision per leg to
 $GITHUB_OUTPUT as `overflow_<KEY>=true|false`. A probe job must not fail:
-its only dependent is the canonical, and a skipped required check counts
-as successful — skipping THE CHECK is exactly the vacuous green this
-lane exists to make impossible.
+overflow decisions must remain visible even during an API outage, and the
+independent required check must never be skipped.
 
 The script needs only the standard library, like tools/check_runner_tiers.py.
 

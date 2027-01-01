@@ -121,24 +121,29 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── ci_overflow_watch.py     # Hybrid lanes: queued-overflow watchdog (ARCH-009)
 │   └── ci_overflow_verdict.py   # Hybrid lanes: canonical required-check verdict (ARCH-009)
 ├── tests/                       # Test suite
-│   ├── test_cli.py
+│   ├── test_cli.py            # CLI subcommand dispatch tests
 │   ├── test_ci_images.py      # Image version and profile-contract tests
 │   ├── test_ci_base_job.py    # Hosted job-image, release-selector, and pilot contracts
 │   ├── test_ci_images_publish.py  # Immutable-tag, digest-base, and workflow publish-contract tests
-│   ├── test_config.py
+│   ├── test_config.py         # Configuration loading and validation tests
 │   ├── test_disk_cleanup.py     # Sandbox tests for the shell disk-cleanup routine
-│   ├── test_github_api.py
-│   ├── test_runner_manager.py
-│   ├── test_check_pr_link.py
-│   ├── test_check_cov_threshold_drift.py
-│   ├── test_check_runner_tiers.py
-│   ├── test_check_runner_isolation.py
+│   ├── test_dispatch_runner_health.py  # Sandbox tests for health dispatch, installer, and x64 labels
+│   ├── test_github_api.py     # GitHub API interaction tests
+│   ├── test_runner_manager.py # Native actions/runner binary lifecycle tests
+│   ├── test_check_pr_link.py  # AC-5 and AC-21 pr-issue-link behavior tests
+│   ├── test_check_cov_threshold_drift.py  # AC-22 coverage threshold drift guard tests
+│   ├── test_check_runner_tiers.py  # Fleet heartbeat tier-starvation check tests
+│   ├── test_check_runner_isolation.py  # Fleet heartbeat non-root and POSIX chmod probe tests
+│   ├── test_check_runner_tooling.py  # linux-x64 heartbeat tooling and env-presence tests (ARCH-009)
 │   ├── test_check_ci_base_job_registry.py  # ARCH-008 registry preflight decision table
 │   ├── test_colima_ci_entrypoint.py  # Sandbox tests for the container fleet entrypoint
 │   ├── test_provision_colima_ci.py   # Sandbox tests for host-side Colima fleet provisioning
 │   ├── test_provision_gh.py     # Sandbox tests for pinned gh install & runner-user check
 │   ├── test_provision_path.py   # Sandbox tests for atomic runner .path updates
+│   ├── test_provision_pnpm.py   # Sandbox tests for pinned pnpm provisioning
 │   ├── test_ci_queue_probe.py   # The overflow probe's decision table
+│   ├── test_ci_overflow_verdict.py  # Canonical required-check verdict decision table (ARCH-009)
+│   ├── test_ci_overflow_watch.py  # Overflow queue watchdog decision tests (ARCH-009)
 │   └── test_workflow_overflow.py  # Hybrid-lane workflow contracts + composite-action argv/fail-closed tests
 ├── specs/                       # Documentation
 │   ├── architecture.md
