@@ -70,7 +70,7 @@ docker exec -i -u 0 -e RUNNER_HOMES=/home/runner \
 docker restart r3dlex-linux-arm64-mini-2
 ```
 
-Repeat the same steps for `r3dlex-linux-arm64-mini-1`. The minis ship Node already (the container's own toolchain); if `node --version` on a mini ever reports a major other than 26, run the container's own update path or rebuild it — `--doctor-prereqs-only` deliberately does not touch Node.
+Repeat the same steps for `r3dlex-linux-arm64-mini-1`. Because minimal containers may lack `xz` and `apt-get` (and Node's built-in `node:zlib` has no LZMA decoder for the official `.tar.xz` Node archive), `--doctor-prereqs-only` deliberately does not install Node; instead, on Linux it checks `node --version` on `DEFAULT_JOB_PATH` and logs `verified:` when major 26 is present or `WARN:` if `node` is absent or reports another major (if that warning fires on a mini, run the container's own update path or rebuild its image).
 
 Note: `docker exec` writes `/usr/local/bin/{deno,archgate,superman}` and `/usr/local/lib/superman` into the mini's writable container layer (which persists across `docker restart`). If the container is later deleted and recreated (`docker rm` + `docker run`) rather than restarted, re-run step 2 or bake the same pinned artifacts into its image build.
 
@@ -107,7 +107,7 @@ sudo RUNNER_HOMES="/home/<runner-user>/actions-runner-1 /home/<runner-user>/acti
   ./github_runners_for_repo/scripts/provision-host.sh --non-interactive --doctor-prereqs-only
 ```
 
-Full-mode Linux provisioning now pins Node `26.15.1` from the official archive and replaces any Node the job PATH resolves to a major other than 26 (the pinned `/usr/local/bin/node` shadows a stale NodeSource/apt Node in `/usr/bin`; the shadowed package is left in place). A legacy user-local `~/.archgate/bin/archgate` (the pre-pin build) may still precede `/usr/local/bin/archgate` on PATHs assembled from `~/.archgate/bin` — remove it manually when convenient; `ARCHGATE_BIN` and the heartbeat's `archgate` PATH check use the reviewed binary either way.
+Full-mode Linux provisioning now pins Node `26.15.1` from the official archive and replaces any Node the job PATH resolves to a major other than 26 (the archive is pre-verified in a temporary directory before replacing only `lib/node_modules/{npm,corepack}` and `include/node`, preserving third-party global packages under `/usr/local/lib/node_modules`; the pinned `/usr/local/bin/node` shadows a stale NodeSource/apt Node in `/usr/bin`). `provision-host.sh` no longer injects `~/.archgate/bin` into runner `.path` or shell rc files; on hosts provisioned before #116 whose existing `.path` or shell rc still lists `~/.archgate/bin`, remove `~/.archgate/bin/archgate` (or the stale `~/.archgate/bin` PATH entry) so `PATH`-based `archgate` lookups (such as `archgate.yml` on `linux/arm64` and the heartbeat's presence-only `which` check) resolve the reviewed `/usr/local/bin/archgate` rather than the pre-pin binary (`ARCHGATE_BIN` always points directly at `/usr/local/bin/archgate`).
 
 Then restart idle runner services so `Runner.Listener` reloads `.env`.
 

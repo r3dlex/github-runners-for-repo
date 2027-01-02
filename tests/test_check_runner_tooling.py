@@ -152,6 +152,7 @@ def test_runner_env_keys_normalizes_export_and_whitespace_without_values(tmp_pat
 
 def test_evaluate_tier_with_default_os_environ_prints_present(monkeypatch, capsys) -> None:
     monkeypatch.setenv("SUPERMAN_DENO_BIN", "/usr/local/bin/deno")
+    monkeypatch.setenv("ARCHGATE_BIN", "/usr/local/bin/archgate")
     monkeypatch.delenv("SUPERMAN_APP_KEY_PATH", raising=False)
 
     def ok_run(cmd, **_k):
@@ -172,6 +173,16 @@ def test_evaluate_tier_with_default_os_environ_prints_present(monkeypatch, capsy
     out = capsys.readouterr().out
     assert "SUPERMAN_DENO_BIN: present" in out
     assert "ARCHGATE_BIN: present" in out
+
+    monkeypatch.delenv("ARCHGATE_BIN", raising=False)
+    errors_missing = evaluate_tier(
+        "linux-x64",
+        env=None,
+        which=lambda name: f"/usr/local/bin/{name}",
+        run=ok_run,
+        runner_keys=set(),
+    )
+    assert errors_missing == ["ARCHGATE_BIN is absent from the job environment and the runner .env"]
 
 
 def test_main_ok_on_non_x64_tier(capsys) -> None:

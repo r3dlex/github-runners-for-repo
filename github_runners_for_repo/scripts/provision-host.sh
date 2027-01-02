@@ -113,8 +113,11 @@ set -euo pipefail
 # logged past (issue #116: `superman doctor` failed on linux-x64 runners
 # that had Node 22 installed while the provisioning said "already
 # present"). The install replaces whatever the default job PATH resolves
-# node to whenever its major is not the pinned major.
-NODE_VERSION="${NODE_VERSION:-26.15.1}"
+# node to whenever its major is not the pinned major; the "already
+# present" check is deliberately MAJOR-based (any 26.x is kept, the
+# contract `superman doctor` checks), while a fresh install always lays
+# down exactly the pinned 26.15.1 release.
+NODE_VERSION="${NODE_VERSION-26.15.1}"
 # The prefix the official archive is unpacked into (bin/node, lib/...).
 NODE_INSTALL_ROOT="${NODE_INSTALL_ROOT:-/usr/local}"
 PNPM_VERSION="${PNPM_VERSION:-12.29.0}"
@@ -142,7 +145,7 @@ NPM_PREFIX="${NPM_PREFIX:-}"
 # the install is reproducible and a tampered archive never reaches
 # /usr/local/bin. ARCHGATE_VERSION=latest is refused — a release named
 # at install time has no recorded digest.
-ARCHGATE_VERSION="${ARCHGATE_VERSION:-v0.63.0}"
+ARCHGATE_VERSION="${ARCHGATE_VERSION-v0.63.0}"
 ARCHGATE_INSTALL_PATH="${ARCHGATE_INSTALL_PATH:-/usr/local/bin/archgate}"
 # Where the GitHub CLI is installed and which release is installed. The
 # release is PINNED: the sha256 of the asset is recorded in this file and
@@ -359,7 +362,6 @@ resolve_tool_dirs() {
   USER_BIN_DIRS=(
     "$TOOL_HOME/.local/bin"
     "$TOOL_HOME/.bun/bin"
-    "$TOOL_HOME/.archgate/bin"
     "$NPM_PREFIX/bin"
   )
   if prefix="$(homebrew_prefix)"; then
@@ -449,7 +451,8 @@ home_parents() {
 ensure_user_path_in_runner() {
   # The actions-runner service uses the .path file in the runner dir to
   # set PATH. Prepend our user-local bin dirs so the service can find
-  # uv, bun, archgate and the npm prefix.
+  # uv, bun and the npm prefix (archgate is installed host-wide at
+  # /usr/local/bin/archgate on the default job PATH).
   #
   # The runner home is NOT necessarily under $HOME. A root-run provision has
   # HOME=/root, while the fleet's Linux runners live in the guest user's
@@ -470,9 +473,11 @@ ensure_user_path_in_runner() {
   # Only the home parent of THIS platform is scanned: on macOS /home is an
   # autofs mount, and a glob under it blocks until the automounter gives up.
   #
-  # The bin dirs are derived from the OWNER's home — the directory above the
-  # runner dir — and not from $HOME, so the entries point at the tools the
-  # user the runner runs as actually has.
+  # The bin dirs are derived from the OWNER's passwd home (falling back
+  # to the directory above the runner dir) — and not from $HOME — so
+  # both /home/<user>/actions-runner* and a runner home that IS the
+  # user's home (/home/runner on arm64-mini-*) resolve to the owner's
+  # real tool dirs.
   local runner_dir owner_home current d path_file owner tmp_file
   local -a bin_dirs=() missing=()
 
@@ -483,22 +488,39 @@ ensure_user_path_in_runner() {
     # home, so a relative path would land there.
     path_file="$runner_dir/.path"
     [ -f "$path_file" ] || continue
-    # The owner home is resolved PHYSICALLY. On the Linux fleet
+    # The owner home is the owner's PASSWD home when it resolves (issue
+    # #116: the minis' runner home IS /home/runner itself, and the
+    # parent would be /home, pointing the entries at /home/.local/bin
+    # and nothing else). The parent of the runner dir is the fallback,
+    # and it is resolved PHYSICALLY: on the Linux fleet
     # /home/<user>.linux is a symlink to /home/<user>.guest, so the scan
     # above finds the SAME runner twice. With the symlinked name the bin
-    # dirs are spelled differently and all three fragments are prepended
-    # again.
-    owner_home="$(dirname "$runner_dir")"
+    # dirs are spelled differently and the fragments are prepended
+    # again. The legacy ~/.archgate/bin is deliberately NOT on the list
+    # any more: nothing installs there since the reviewed-release
+    # change, and a pre-pin archgate in it would shadow the reviewed
+    # /usr/local/bin/archgate on the job PATH.
+    owner="$(dir_owner "$runner_dir")"
+    if [ -z "$owner" ]; then
+      log "WARN: cannot determine the owner of $runner_dir; leaving $path_file untouched"
+      continue
+    fi
+    owner_home=""
+    if [ "$owner" != "root" ] && declare -F user_home >/dev/null 2>&1; then
+      owner_home="$(user_home "$owner" 2>/dev/null || true)"
+    fi
+    if [ -z "$owner_home" ] || [ ! -d "$owner_home" ]; then
+      owner_home="$(dirname "$runner_dir")"
+    fi
     owner_home="$(cd "$owner_home" 2>/dev/null && pwd -P)" || owner_home="$(dirname "$runner_dir")"
     bin_dirs=(
       "$owner_home/.local/bin"
       "$owner_home/.bun/bin"
-      "$owner_home/.archgate/bin"
     )
     # Optional extras. The path tests extract this function on its own, so
     # these are added only when the rest of the script has defined them.
-    # A hardcoded fourth directory would grow a .path file the tests have
-    # already filled with the three dirs above.
+    # A hardcoded extra directory would grow a .path file the tests have
+    # already filled with the dirs above.
     if [ -n "${NPM_PREFIX:-}" ]; then
       bin_dirs+=("$NPM_PREFIX/bin")
     fi
@@ -521,11 +543,6 @@ ensure_user_path_in_runner() {
       # place, as the owner of the runner home. A truncate-in-place hands
       # the next job an empty PATH. A rename(2) within the directory is
       # atomic. An empty .path file gets the entries and nothing else.
-      owner="$(dir_owner "$runner_dir")"
-      if [ -z "$owner" ]; then
-        log "WARN: cannot determine the owner of $runner_dir; leaving $path_file untouched"
-        continue
-      fi
       tmp_file="$path_file.provision.$$"
       # shellcheck disable=SC2016
       # runsvc.sh does PATH=$(cat .path). A newline is not a separator,
@@ -554,12 +571,18 @@ ensure_user_path_in_runner() {
   done < <(runner_home_dirs)
 }
 
-# The pinned Node.js release for Linux hosts. The version is pinned to
-# the reviewed 26.15.1 release (major 26 — the major `superman doctor`
-# expects) and the archive digest is recorded below; a version without a
-# recorded digest is refused before anything is downloaded.
+# The pinned Node.js release for Linux hosts. Fresh and replacement
+# installs lay down the reviewed 26.15.1 archive (digest-verified below),
+# while idempotence checks major 26 (the contract `superman doctor`
+# expects); a version without a recorded digest is refused before
+# anything is downloaded.
 node_version() {
-  if [ "$NODE_VERSION" = "latest" ] || [ -z "$NODE_VERSION" ]; then
+  if [ -z "$NODE_VERSION" ]; then
+    log_stderr "ERROR: NODE_VERSION is empty: the Node install is pinned"
+    log_stderr "ERROR: set NODE_VERSION to a release recorded in node_expected_sha256"
+    return 1
+  fi
+  if [ "$NODE_VERSION" = "latest" ]; then
     log_stderr "ERROR: NODE_VERSION=latest is not supported: the Node install is pinned"
     log_stderr "ERROR: set NODE_VERSION to a release recorded in node_expected_sha256"
     return 1
@@ -648,7 +671,40 @@ install_node_release() {
       return 1
     fi
   fi
-  run_privileged rm -rf "${NODE_INSTALL_ROOT}/lib/node_modules" "${NODE_INSTALL_ROOT}/include/node"
+  # Unpack into the tmpdir FIRST and run the unpacked node once: a
+  # corrupt archive, a missing xz or a disk-full failure has to leave
+  # the existing tree completely untouched. Only the trees the official
+  # archive owns (bin, lib/node_modules/{npm,corepack}, include, share)
+  # are replaced — an operator's own `npm install -g` packages under
+  # ${NODE_INSTALL_ROOT}/lib/node_modules are NOT the archive's to
+  # delete. The swap itself is a best-effort extract-after-remove: the
+  # single-binary installers stage and rename, but /usr/local is shared
+  # with every other host tool, so a whole-tree rename is not possible
+  # here; the pre-verified second extraction is the damage window.
+  local unpack_root staged_node staged_out candidate
+  unpack_root="$tmpdir/node-unpack"
+  mkdir -p "$unpack_root"
+  if ! tar -xJf "$tmpdir/$asset" -C "$unpack_root"; then
+    log "ERROR: could not unpack $asset (the existing tree is untouched)"
+    return 1
+  fi
+  staged_node=""
+  for candidate in "$unpack_root"/node-*/bin/node; do
+    if [ -x "$candidate" ]; then
+      staged_node="$candidate"
+      break
+    fi
+  done
+  if [ -z "$staged_node" ] ||
+    ! staged_out="$("$staged_node" --version 2>/dev/null)" ||
+    [ "$staged_out" != "v${version}" ]; then
+    log "ERROR: the unpacked node binary does not run or reports the wrong version (the existing tree is untouched)"
+    return 1
+  fi
+  run_privileged rm -rf \
+    "${NODE_INSTALL_ROOT}/lib/node_modules/npm" \
+    "${NODE_INSTALL_ROOT}/lib/node_modules/corepack" \
+    "${NODE_INSTALL_ROOT}/include/node"
   if ! run_privileged mkdir -p "$NODE_INSTALL_ROOT"; then
     log "ERROR: could not create $NODE_INSTALL_ROOT"
     return 1
@@ -694,7 +750,7 @@ ensure_node_linux() {
     local tmpdir previous_exit_trap
     tmpdir="$(mktemp -d)"
     previous_exit_trap="$(trap -p EXIT)"
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2064
     trap "rm -rf '$tmpdir'" EXIT
     if ! install_node_release "$tmpdir" "$version" "$platform"; then
       rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
@@ -1355,11 +1411,15 @@ ensure_bun() {
   as_tool_user bash -c 'curl -fsSL https://bun.sh/install | bash'
 }
 
-# Build the native archgate binary on linux/arm64 (no upstream release
 # The reviewed Archgate release for this host. A version without a
 # recorded archive digest is refused before anything is downloaded.
 archgate_version() {
-  if [ "$ARCHGATE_VERSION" = "latest" ] || [ -z "$ARCHGATE_VERSION" ]; then
+  if [ -z "$ARCHGATE_VERSION" ]; then
+    log_stderr "ERROR: ARCHGATE_VERSION is empty: the Archgate install is pinned"
+    log_stderr "ERROR: set ARCHGATE_VERSION to a release recorded in archgate_expected_sha256"
+    return 1
+  fi
+  if [ "$ARCHGATE_VERSION" = "latest" ]; then
     log_stderr "ERROR: ARCHGATE_VERSION=latest is not supported: the Archgate install is pinned"
     log_stderr "ERROR: set ARCHGATE_VERSION to a release recorded in archgate_expected_sha256"
     return 1
@@ -1569,7 +1629,7 @@ ensure_archgate() {
   url="$(archgate_archive_url "$version" "$platform")"
   tmpdir="$(mktemp -d)"
   previous_exit_trap="$(trap -p EXIT)"
-  # shellcheck disable=SC2317
+  # shellcheck disable=SC2064
   trap "rm -rf '$tmpdir'" EXIT
   if ! install_archgate_release "$tmpdir" "$version" "$platform" "$url"; then
     rm -rf "$tmpdir" || log "WARN: could not remove $tmpdir"
@@ -2495,6 +2555,7 @@ download_https_file() {
     return $?
   fi
   if command -v node >/dev/null 2>&1; then
+    # shellcheck disable=SC2016
     node -e '
       const fs = require("node:fs");
       const [url, dest] = process.argv.slice(1);
@@ -2528,6 +2589,7 @@ extract_zip_entry() {
     return 1
   fi
   if command -v node >/dev/null 2>&1; then
+    # shellcheck disable=SC2016
     node -e '
       const fs = require("node:fs");
       const zlib = require("node:zlib");
@@ -2590,22 +2652,35 @@ path.chmod(0o755)
 # host-specific tools: tries tar, then a Node fallback (zlib gunzip plus
 # a minimal tar reader) for minimal Node-only containers such as
 # r3dlex-linux-arm64-mini-* (node and git, no python3), then python3
-# tarfile. Only regular-file members are considered; GNU longname and
-# pax path records are honoured so long member names resolve too.
+# tarfile. A `tar` that EXISTS but cannot decompress — GNU tar execs an
+# external `gzip` for -z, and a minimal container can have tar without
+# gzip — falls through to the Node and Python fallbacks instead of
+# failing, because that is exactly the state they exist for. Member
+# names are compared after normalizing a leading `./` (plain `tar`
+# matches `./member` and `member` alike). GNU longname and pax path
+# records are honoured so long member names resolve too.
 extract_tar_gz_entry() {
-  local tar_file="$1" entry_name="$2" dest_file="$3"
+  local tar_file="$1" entry_name="${2#./}" dest_file="$3"
+  local tar_err_file="" tar_err=""
   if command -v tar >/dev/null 2>&1; then
-    if tar -xzf "$tar_file" -O "$entry_name" >"$dest_file" 2>/dev/null; then
-      [ -s "$dest_file" ] && return 0
+    tar_err_file="$(mktemp)"
+    if { tar -xzf "$tar_file" -O "$entry_name" >"$dest_file" 2>"$tar_err_file" ||
+      tar -xzf "$tar_file" -O "./$entry_name" >"$dest_file" 2>>"$tar_err_file"; } &&
+      [ -s "$dest_file" ]; then
+      rm -f "$tar_err_file"
+      return 0
     fi
-    rm -f "$dest_file"
-    return 1
+    tar_err="$(head -1 "$tar_err_file" 2>/dev/null || true)"
+    rm -f "$tar_err_file" "$dest_file"
   fi
   if command -v node >/dev/null 2>&1; then
+    # shellcheck disable=SC2016
     node -e '
       const fs = require("node:fs");
       const zlib = require("node:zlib");
-      const [tarPath, wanted, outPath] = process.argv.slice(1);
+      const [tarPath, wantedRaw, outPath] = process.argv.slice(1);
+      const norm = (s) => s.replace(/^(\.\/)+/, "");
+      const wanted = norm(wantedRaw);
       const raw = zlib.gunzipSync(fs.readFileSync(tarPath));
       const str = (buf) => buf.toString("utf8").split("\0")[0];
       let at = 0;
@@ -2629,33 +2704,43 @@ extract_tar_gz_entry() {
           if (m) longName = m[1];
           continue;
         }
-        if (type !== "0" && type !== "\0") continue;
         const fullName = longName || (prefix ? `${prefix}/${name}` : name);
         longName = null;
-        if (fullName === wanted) {
+        if (type !== "0" && type !== "\0") continue;
+        if (norm(fullName) === wanted) {
           fs.writeFileSync(outPath, data, { mode: 0o755 });
           process.exit(0);
         }
       }
       process.stderr.write(`entry ${wanted} not found in tar\n`);
       process.exit(1);
-    ' -- "$tar_file" "$entry_name" "$dest_file"
-    return $?
+    ' -- "$tar_file" "$entry_name" "$dest_file" && [ -s "$dest_file" ] && return 0
+    rm -f "$dest_file"
   fi
   if command -v python3 >/dev/null 2>&1; then
     python3 -c '
-import sys, tarfile
-tar_path, wanted, out_path = sys.argv[1:4]
+import os, sys, tarfile
+tar_path, wanted_raw, out_path = sys.argv[1:4]
+def norm(s: str) -> str:
+    while s.startswith("./"):
+        s = s[2:]
+    return s
+wanted = norm(wanted_raw)
 with tarfile.open(tar_path, "r:gz") as tf:
-    data = tf.extractfile(tf.getmember(wanted)).read()
+    member = next((m for m in tf.getmembers() if m.isfile() and norm(m.name) == wanted), None)
+    if member is None:
+        sys.stderr.write(f"entry {wanted} not found in tar\n")
+        sys.exit(1)
+    extracted = tf.extractfile(member)
+    assert extracted is not None
+    data = extracted.read()
 with open(out_path, "wb") as fh:
     fh.write(data)
-import os, stat
 os.chmod(out_path, 0o755)
-' "$tar_file" "$entry_name" "$dest_file"
-    return $?
+' "$tar_file" "$entry_name" "$dest_file" && [ -s "$dest_file" ] && return 0
+    rm -f "$dest_file"
   fi
-  log "ERROR: none of tar, node, or python3 is available to unpack $tar_file"
+  log "ERROR: none of tar, node, or python3 could extract $entry_name from $tar_file${tar_err:+ (tar: $tar_err)}"
   return 1
 }
 
@@ -3659,6 +3744,30 @@ verify_archgate_runnable() {
     verify_binary_for_every_user "$ARCHGATE_INSTALL_PATH" "archgate"
   fi
 }
+
+# Read-only Node major check for Linux --doctor-prereqs-only targets
+# (such as r3dlex-linux-arm64-mini-*). Minimal containers may lack xz
+# and apt-get (and Node's built-in node:zlib has no LZMA decoder for
+# the official .tar.xz archive), so doctor mode does not unpack Node,
+# but it surfaces a missing or non-26 Node on the default job PATH
+# during rollout instead of staying silent.
+check_doctor_node_major_linux() {
+  [ "$uname_s" = "Linux" ] || return 0
+  local version expected_major resolved="" major=""
+  version="$(node_version 2>/dev/null)" || return 0
+  expected_major="${version%%.*}"
+  if ! resolved="$(job_path_binary node)"; then
+    log "WARN: no node on the default job PATH (--doctor-prereqs-only does not install Node; superman doctor expects major ${expected_major})"
+    return 0
+  fi
+  major="$(node_binary_major "$resolved")" || major=""
+  if [ "$major" = "$expected_major" ]; then
+    log "verified: node $("$resolved" --version) on the default job PATH matches major ${expected_major}"
+  else
+    log "WARN: node at $resolved reports major ${major:-unknown} (superman doctor expects major ${expected_major}; run full provisioning or rebuild the container image)"
+  fi
+}
+
 main() {
   parse_args "$@"
 
@@ -3684,6 +3793,7 @@ main() {
     verify_deno_runnable
     verify_superman_runnable
     verify_archgate_runnable
+    check_doctor_node_major_linux
     log "doctor prerequisites provisioning complete (deno, SUPERMAN_DENO_BIN, archgate, ARCHGATE_BIN, superman on PATH)"
     return
   fi

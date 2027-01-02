@@ -60,6 +60,9 @@ REQUIRED_BINARIES = (
     "dirname",
     "env",
     "grep",
+    # GNU tar shells out to a standalone gzip for `-z`; bsdtar on macOS has
+    # gzip built in, so omitting gzip passes on macOS and fails on Linux.
+    "gzip",
     "head",
     "install",
     "mkdir",
@@ -173,11 +176,16 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _make_archgate_tar(tmp_path: Path, version: str = ARCHGATE_VERSION) -> tuple[Path, str, str]:
+def _make_archgate_tar(
+    tmp_path: Path,
+    version: str = ARCHGATE_VERSION,
+    *,
+    member_name: str = "archgate",
+) -> tuple[Path, str, str]:
     script = (f'#!/bin/sh\nprintf "archgate {version} (superman-reviewed)\\n"\nexit 0\n').encode()
     tar_path = tmp_path / "archgate-fixture.tar.gz"
     with tarfile.open(tar_path, "w:gz") as tf:
-        info = tarfile.TarInfo("archgate")
+        info = tarfile.TarInfo(member_name)
         info.size = len(script)
         info.mode = 0o755
         tf.addfile(info, io.BytesIO(script))
@@ -209,6 +217,7 @@ def _sandbox_env(
     *,
     include_curl: bool = True,
     include_tar: bool = True,
+    include_gzip: bool = True,
     include_node: bool = False,
     include_python3: bool = False,
 ) -> dict[str, str]:
@@ -220,6 +229,8 @@ def _sandbox_env(
     host_path = os.environ.get("PATH", "")
     for name in REQUIRED_BINARIES:
         if name == "tar" and not include_tar:
+            continue
+        if name == "gzip" and not include_gzip:
             continue
         target = shutil.which(name, path=host_path)
         assert target is not None, f"missing required host binary {name}"
@@ -487,6 +498,7 @@ class TestEnsureArchgate:
     @pytest.mark.parametrize(
         ("extra_env", "needle"),
         [
+            ({"ARCHGATE_VERSION": ""}, "ARCHGATE_VERSION is empty"),
             ({"ARCHGATE_VERSION": "latest"}, "ARCHGATE_VERSION=latest is not supported"),
             ({"ARCHGATE_VERSION": "v9.9.9"}, "no pinned archive sha256 for Archgate 9.9.9"),
         ],
@@ -584,6 +596,110 @@ class TestEnsureArchgate:
             == env["STUB_ARCHGATE_BIN_SHA256"]
         )
 
+    def test_tar_present_but_failing_falls_back_to_node(self, tmp_path: Path) -> None:
+        """GNU tar without gzip (or a broken tar) must fall through to Node."""
+        if shutil.which("node") is None:
+            pytest.skip("node not installed on test runner")
+        env = _sandbox_env(
+            tmp_path,
+            include_tar=True,
+            include_gzip=False,
+            include_node=True,
+            include_python3=False,
+        )
+        broken_tar = Path(env["PATH"].split(os.pathsep)[0]) / "tar"
+        broken_tar.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf 'tar (child): gzip: Cannot exec: No such file or directory\\n' >&2\n"
+            "exit 2\n"
+        )
+        broken_tar.chmod(0o755)
+
+        res = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}'
+            'uname_s="Linux"; uname_m="aarch64"; '
+            f'DEFAULT_JOB_PATH="{_job_path(env)}"; ensure_archgate',
+            env,
+        )
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert (
+            _sha256_bytes(Path(env["ARCHGATE_INSTALL_PATH"]).read_bytes())
+            == env["STUB_ARCHGATE_BIN_SHA256"]
+        )
+
+    def test_python3_fallback_extracts_tar_gz_when_tar_fails_and_node_absent(
+        self, tmp_path: Path
+    ) -> None:
+        if shutil.which("python3") is None:
+            pytest.skip("python3 not installed on test runner")
+        env = _sandbox_env(
+            tmp_path,
+            include_tar=True,
+            include_gzip=False,
+            include_node=False,
+            include_python3=True,
+        )
+        broken_tar = Path(env["PATH"].split(os.pathsep)[0]) / "tar"
+        broken_tar.write_text("#!/usr/bin/env bash\nprintf 'tar failed\\n' >&2\nexit 2\n")
+        broken_tar.chmod(0o755)
+        assert shutil.which("node", path=env["PATH"]) is None
+
+        res = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}'
+            'uname_s="Linux"; uname_m="aarch64"; '
+            f'DEFAULT_JOB_PATH="{_job_path(env)}"; ensure_archgate',
+            env,
+        )
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert (
+            _sha256_bytes(Path(env["ARCHGATE_INSTALL_PATH"]).read_bytes())
+            == env["STUB_ARCHGATE_BIN_SHA256"]
+        )
+
+    @pytest.mark.parametrize("extractor", ["tar", "node", "python3"])
+    def test_dot_slash_prefixed_member_extracts_across_extractors(
+        self, tmp_path: Path, extractor: str
+    ) -> None:
+        if extractor != "tar" and shutil.which(extractor) is None:
+            pytest.skip(f"{extractor} not installed on test runner")
+        env = _sandbox_env(
+            tmp_path,
+            include_tar=(extractor == "tar"),
+            include_node=(extractor == "node"),
+            include_python3=(extractor == "python3"),
+        )
+        dot_tar, _, expected_sha = _make_archgate_tar(tmp_path, member_name="./archgate")
+        out_bin = tmp_path / f"extracted-{extractor}"
+        res = _run_bash(
+            f'source "{PROVISION}"; extract_tar_gz_entry "{dot_tar}" "archgate" "{out_bin}"',
+            env,
+        )
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert _sha256_bytes(out_bin.read_bytes()) == expected_sha
+
+    def test_all_extractors_failing_logs_tar_stderr_and_cleans_dest(self, tmp_path: Path) -> None:
+        env = _sandbox_env(
+            tmp_path,
+            include_tar=True,
+            include_node=False,
+            include_python3=False,
+        )
+        broken_tar = Path(env["PATH"].split(os.pathsep)[0]) / "tar"
+        broken_tar.write_text(
+            "#!/usr/bin/env bash\nprintf 'simulated-tar-gzip-failure\\n' >&2\nexit 2\n"
+        )
+        broken_tar.chmod(0o755)
+        dest = tmp_path / "partial-out"
+        dest.write_text("partial")
+        res = _run_bash(
+            f'source "{PROVISION}"; '
+            f'extract_tar_gz_entry "{env["STUB_ARCHGATE_TAR"]}" "archgate" "{dest}"',
+            env,
+        )
+        assert res.returncode != 0
+        assert "simulated-tar-gzip-failure" in res.stdout
+        assert not dest.exists()
+
     def test_the_archgate_install_keeps_the_callers_cleanup(self, tmp_path: Path) -> None:
         env = _sandbox_env(tmp_path)
         script = (
@@ -645,18 +761,73 @@ class TestEnsureNodeLinux:
         )
 
     def test_a_stale_older_tree_under_the_install_root_is_removed(self, tmp_path: Path) -> None:
+        """Archive-owned trees are replaced while third-party global packages survive."""
         env = _sandbox_env(tmp_path)
         node_root = Path(env["NODE_INSTALL_ROOT"])
-        (node_root / "lib" / "node_modules" / "npm-stale").mkdir(parents=True)
-        stale = node_root / "lib" / "node_modules" / "npm-stale" / "marker"
-        stale.write_text("stale\n")
+        (node_root / "lib" / "node_modules" / "npm").mkdir(parents=True)
+        stale_npm = node_root / "lib" / "node_modules" / "npm" / "stale-marker"
+        stale_npm.write_text("stale\n")
+        (node_root / "lib" / "node_modules" / "corepack").mkdir(parents=True)
+        stale_corepack = node_root / "lib" / "node_modules" / "corepack" / "stale-marker"
+        stale_corepack.write_text("stale\n")
+        (node_root / "include" / "node").mkdir(parents=True)
+        stale_header = node_root / "include" / "node" / "stale.h"
+        stale_header.write_text("stale\n")
+        (node_root / "lib" / "node_modules" / "operator-cli").mkdir(parents=True)
+        third_party = node_root / "lib" / "node_modules" / "operator-cli" / "marker"
+        third_party.write_text("keep\n")
         node_bin = node_root / "bin" / "node"
         node_bin.parent.mkdir(parents=True, exist_ok=True)
         node_bin.write_text("#!/bin/sh\nprintf 'v22.24.0\\n'\n")
         node_bin.chmod(0o755)
         res = _run_bash(self._script(env, "ensure_node_linux"), env)
         assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
-        assert not stale.exists()
+        assert not stale_npm.exists()
+        assert not stale_corepack.exists()
+        assert not stale_header.exists()
+        assert third_party.read_text() == "keep\n"
+
+    def test_corrupt_node_archive_leaves_existing_tree_untouched(self, tmp_path: Path) -> None:
+        env = _sandbox_env(tmp_path)
+        node_root = Path(env["NODE_INSTALL_ROOT"])
+        existing_npm = node_root / "lib" / "node_modules" / "npm" / "existing.js"
+        existing_npm.parent.mkdir(parents=True, exist_ok=True)
+        existing_npm.write_text("existing-npm\n")
+        node_bin = node_root / "bin" / "node"
+        node_bin.parent.mkdir(parents=True, exist_ok=True)
+        node_bin.write_text("#!/bin/sh\nprintf 'v22.24.0\\n'\n")
+        node_bin.chmod(0o755)
+
+        corrupt = tmp_path / "corrupt-node.tar.xz"
+        corrupt.write_bytes(b"not-a-valid-xz-archive")
+        env["STUB_NODE_TAR"] = str(corrupt)
+        env["STUB_NODE_TAR_SHA256"] = _sha256_bytes(corrupt.read_bytes())
+
+        res = _run_bash(self._script(env, "ensure_node_linux"), env)
+        assert res.returncode != 0
+        assert "the existing tree is untouched" in res.stdout
+        assert existing_npm.read_text() == "existing-npm\n"
+        assert (
+            subprocess.run([str(node_bin)], capture_output=True, text=True).stdout.strip()
+            == "v22.24.0"
+        )
+
+    def test_older_node_earlier_on_job_path_fails_closed(self, tmp_path: Path) -> None:
+        env = _sandbox_env(tmp_path)
+        shadow_dir = tmp_path / "shadow-bin"
+        shadow_dir.mkdir()
+        shadow_node = shadow_dir / "node"
+        shadow_node.write_text("#!/bin/sh\nprintf 'v22.24.0\\n'\n")
+        shadow_node.chmod(0o755)
+        job_path = f"{shadow_dir}:{_job_path(env)}"
+        res = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}'
+            'uname_s="Linux"; uname_m="x86_64"; '
+            f'DEFAULT_JOB_PATH="{job_path}"; ensure_node_linux',
+            env,
+        )
+        assert res.returncode != 0
+        assert "an older Node earlier on the PATH is shadowing the pinned install" in res.stdout
 
     def test_tampered_node_archive_fails_closed(self, tmp_path: Path) -> None:
         env = _sandbox_env(tmp_path)
@@ -666,12 +837,21 @@ class TestEnsureNodeLinux:
         assert "sha256 mismatch" in res.stdout
         assert not (Path(env["NODE_INSTALL_ROOT"]) / "bin" / "node").exists()
 
-    def test_unpinned_node_version_fails_closed_before_download(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("node_ver", "needle"),
+        [
+            ("", "NODE_VERSION is empty"),
+            ("latest", "NODE_VERSION=latest is not supported"),
+        ],
+    )
+    def test_unpinned_node_version_fails_closed_before_download(
+        self, tmp_path: Path, node_ver: str, needle: str
+    ) -> None:
         env = _sandbox_env(tmp_path)
-        env["NODE_VERSION"] = "latest"
+        env["NODE_VERSION"] = node_ver
         res = _run_bash(self._script(env, "ensure_node_linux"), env)
         assert res.returncode != 0
-        assert "NODE_VERSION=latest is not supported" in (res.stdout + res.stderr)
+        assert needle in (res.stdout + res.stderr)
         assert not Path(env["STUB_CURL_LOG"]).exists()
 
     def test_unknown_node_pin_fails_closed(self, tmp_path: Path) -> None:
@@ -836,3 +1016,70 @@ class TestColimaEntrypointArchgateBin:
             "ARCHGATE_BIN=/usr/local/bin/archgate",
         ]
         assert (env_file.stat().st_mode & 0o777) == 0o600
+
+
+class TestVerifyArchgateAndDoctorNodeCheck:
+    """Direct tests for verify_archgate_runnable and check_doctor_node_major_linux."""
+
+    def test_verify_archgate_runnable_passes_and_detects_shadowing_or_wrong_version(
+        self, tmp_path: Path
+    ) -> None:
+        env = _sandbox_env(tmp_path)
+        install_path = Path(env["ARCHGATE_INSTALL_PATH"])
+        install_path.write_text(f"#!/bin/sh\nprintf 'archgate {ARCHGATE_VERSION}\\n'\n")
+        install_path.chmod(0o755)
+        ok = _run_bash(
+            f'source "{PROVISION}"; DEFAULT_JOB_PATH="{_job_path(env)}"; verify_archgate_runnable',
+            env,
+        )
+        assert ok.returncode == 0, f"stdout={ok.stdout}\nstderr={ok.stderr}"
+        assert "verified: runneruser can run archgate on the default job PATH" in ok.stdout
+
+        # A legacy binary earlier on DEFAULT_JOB_PATH fails closed.
+        shadow_dir = tmp_path / "legacy-archgate-bin"
+        shadow_dir.mkdir()
+        (shadow_dir / "archgate").write_text("#!/bin/sh\nprintf 'archgate 0.60.0\\n'\n")
+        (shadow_dir / "archgate").chmod(0o755)
+        shadowed = _run_bash(
+            f'source "{PROVISION}"; '
+            f'DEFAULT_JOB_PATH="{shadow_dir}:{_job_path(env)}"; verify_archgate_runnable',
+            env,
+        )
+        assert shadowed.returncode != 0
+        assert "resolves archgate to" in shadowed.stdout
+
+        # Wrong reported version at ARCHGATE_INSTALL_PATH fails closed.
+        install_path.write_text("#!/bin/sh\nprintf 'archgate 0.60.0\\n'\n")
+        wrong_ver = _run_bash(
+            f'source "{PROVISION}"; DEFAULT_JOB_PATH="{_job_path(env)}"; verify_archgate_runnable',
+            env,
+        )
+        assert wrong_ver.returncode != 0
+        assert "unexpected output" in wrong_ver.stdout
+
+    def test_check_doctor_node_major_linux_verifies_v26_and_warns_on_mismatch(
+        self, tmp_path: Path
+    ) -> None:
+        env = _sandbox_env(tmp_path)
+        node_bin = Path(env["NODE_INSTALL_ROOT"]) / "bin" / "node"
+        node_bin.parent.mkdir(parents=True, exist_ok=True)
+        node_bin.write_text(f"#!/bin/sh\nprintf 'v{NODE_VERSION}\\n'\n")
+        node_bin.chmod(0o755)
+
+        ok = _run_bash(
+            f'source "{PROVISION}"; uname_s="Linux"; '
+            f'DEFAULT_JOB_PATH="{_job_path(env)}"; check_doctor_node_major_linux',
+            env,
+        )
+        assert ok.returncode == 0
+        assert "verified: node v26.15.1 on the default job PATH matches major 26" in ok.stdout
+
+        node_bin.write_text("#!/bin/sh\nprintf 'v22.24.0\\n'\n")
+        mismatch = _run_bash(
+            f'source "{PROVISION}"; uname_s="Linux"; '
+            f'DEFAULT_JOB_PATH="{_job_path(env)}"; check_doctor_node_major_linux',
+            env,
+        )
+        assert mismatch.returncode == 0
+        assert "WARN: node at" in mismatch.stdout
+        assert "reports major 22 (superman doctor expects major 26" in mismatch.stdout

@@ -97,7 +97,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── github_api.py            # GitHub API interactions
 │   ├── runner_manager.py        # Native actions/runner binary lifecycle
 │   └── scripts/
-│       ├── provision-host.sh    # Idempotent host toolchain + pinned Deno/Superman provisioning
+│       ├── provision-host.sh    # Idempotent host toolchain + pinned Node 26/Deno/Archgate/Superman provisioning
 │       ├── cleanup-host-disk.sh # Pressure-adaptive disk reclaim routine (timer-driven)
 │       └── install-disk-cleanup.sh  # Installs the routine + its two systemd units
 ├── scripts/                     # Container-fleet node provisioning (host-side, not shipped)
@@ -144,6 +144,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── test_provision_path.py   # Sandbox tests for atomic runner .path updates
 │   ├── test_provision_pnpm.py   # Sandbox tests for pinned pnpm provisioning
 │   ├── test_provision_superman_deno.py  # Sandbox & parity tests for pinned Deno (SUPERMAN_DENO_BIN) and superman
+│   ├── test_provision_archgate_node.py  # Sandbox & parity tests for reviewed Archgate (ARCHGATE_BIN) and pinned Node 26
 │   ├── test_ci_queue_probe.py   # The overflow probe's decision table
 │   ├── test_ci_overflow_verdict.py  # Canonical required-check verdict decision table (ARCH-009)
 │   ├── test_ci_overflow_watch.py  # Overflow queue watchdog decision tests (ARCH-009)
@@ -308,15 +309,17 @@ the user that runs the provisioning.
 The flow for one runner:
 
 0. `gh-runners provision` — one-time per host; installs the toolchain
-   (Node/npm via NodeSource on Linux or Homebrew on macOS, npm global
-   prefix repointed to a user-writable dir on Linux, pnpm, pip + pipx,
-   the GitHub CLI — the pinned release on Linux, Homebrew on macOS — plus
-   checksum-locked Deno `2.9.9` exposed via `SUPERMAN_DENO_BIN` in each
-   runner's `.env`, and the pinned startup-neutralized `superman`
-   launcher on `/usr/local/bin/superman`; `--doctor-prereqs-only` on
-   `provision-host.sh` runs only the Deno + `superman` slice for minimal
-   container runners, and strips any `SUPERMAN_APP_KEY_PATH` because CI
-   jobs carry no secrets).
+   (pinned official Node `26.15.1`/npm archive on Linux or Homebrew on
+   macOS, npm global prefix repointed to a user-writable dir on Linux,
+   pnpm, pip + pipx, the GitHub CLI — the pinned release on Linux,
+   Homebrew on macOS — plus checksum-locked Deno `2.9.9` exposed via
+   `SUPERMAN_DENO_BIN` in each runner's `.env`, the reviewed Archgate
+   `0.63.0` release binary at `/usr/local/bin/archgate` exposed via
+   `ARCHGATE_BIN` in each runner's `.env`, and the pinned
+   startup-neutralized `superman` launcher on `/usr/local/bin/superman`;
+   `--doctor-prereqs-only` on `provision-host.sh` runs the Deno +
+   Archgate + `superman` slice for minimal container runners, and strips
+   any `SUPERMAN_APP_KEY_PATH` because CI jobs carry no secrets).
 1. `gh-runners install` — downloads and extracts the official
    `actions-runner-<os>-<arch>-<ver>.tar.gz` from the GitHub release into
    a target directory.
@@ -381,22 +384,23 @@ The same pinned-release flow (archive SHA-256, upstream
 platform installs the reviewed `0.63.0` binary the same way (#116); the
 download uses `curl` with a Node `fetch` fallback and the tar.gz
 extraction uses `tar` with a Node `node:zlib` fallback, so the minimal
-Node-only `arm64-mini-*` containers work too. A legacy user-local
-`~/.archgate/bin/archgate` from the pre-pin build is never deleted, but
-`ARCHGATE_BIN` always names the reviewed host-wide binary.
+Node-only `arm64-mini-*` containers work too. `~/.archgate/bin` is no
+longer added to runner `.path` or shell rc files; a legacy user-local
+`~/.archgate/bin/archgate` from the pre-pin build is never deleted by the
+script, and `ARCHGATE_BIN` always names the reviewed host-wide binary.
 
 The `.github/workflows/archgate.yml` workflow skips the
 `archgate/setup-action@v1` step on linux/arm64 (it would fail) and runs
-`archgate check` directly using the pre-installed binary, which is on
-the runner's PATH via the `.path` file. On every other platform
-(macOS, linux/x64) the setup-action still downloads the upstream
-release binary, so behavior there is unchanged.
+`archgate check` directly using `/usr/local/bin/archgate` on the default
+job `PATH`. On every other platform (macOS, linux/x64) the setup-action
+still downloads the upstream release binary, so behavior there is
+unchanged.
 
 **The `.path` file is written atomically, and as the runner's owner.**
 `provision-host.sh` used to write the file with a plain
 `printf ... > "$path_file"`, which truncates the live file in place: the
 runner reads that file when it starts a job, so a job that starts in that
-window gets a truncated or empty PATH and loses uv, bun and archgate. The
+window gets a truncated or empty PATH and loses uv and bun. The
 file is now written to a temporary file in the same directory and renamed
 into place (`rename(2)` within a directory is atomic), and the write runs
 **as the owner of the runner home** so the runner is never left with a

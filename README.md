@@ -98,10 +98,7 @@ instead and every
 privileged step escalates with `sudo` — **interactively**, so a watched
 invocation can answer the password prompt. `gh-runners provision
 --non-interactive` turns the escalation into `sudo -n`, where a missing
-password fails the provisioning instead of hanging on a prompt. (sudo only
-accepts `sudo -E` when the invoking user holds the `SETENV` tag; on a host
-where it does not, the NodeSource install has to be run by a user that
-does.)
+password fails the provisioning instead of hanging on a prompt.
 
 The runner-user check has to *switch* users — a check that runs as root
 proves nothing, because root bypasses the mode bits. When the

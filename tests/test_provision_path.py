@@ -1,12 +1,13 @@
 """Sandbox tests for the runner .path update in provision-host.sh.
 
-The runner's `.path` file is what puts uv, bun and archgate on the PATH of
-every job the runner service starts. The function that maintains it used to
-enumerate the runner homes with a `"$HOME"/actions-runner*` glob, which
-matches NOTHING when the provision runs as root: HOME is /root, while the
-fleet's Linux runners live in the guest user's home
-(/home/<user>/actions-runner*). The `.path` file was therefore never
-updated on the fleet.
+The runner's `.path` file is what puts uv and bun on the PATH of every job
+the runner service starts (archgate lives host-wide at
+`/usr/local/bin/archgate` on the default job PATH). The function that
+maintains it used to enumerate the runner homes with a
+`"$HOME"/actions-runner*` glob, which matches NOTHING when the provision
+runs as root: HOME is /root, while the fleet's Linux runners live in the
+guest user's home (/home/<user>/actions-runner*). The `.path` file was
+therefore never updated on the fleet.
 
 provision-host.sh installs packages when it runs, so it cannot be sourced
 the way the disk cleanup tests source their script. The function under
@@ -184,7 +185,9 @@ class TestRunnerHomeEnumeration:
             f"the runner's .path file was not updated: {content!r}"
         )
         assert str(fleet / ".bun/bin") in content
-        assert str(fleet / ".archgate/bin") in content
+        assert ".archgate/bin" not in content, (
+            f"legacy ~/.archgate/bin must not be prepended ahead of /usr/local/bin/archgate: {content!r}"
+        )
 
     def test_entries_point_at_the_runner_owner_not_the_caller(self, tmp_path: Path) -> None:
         """The bin dirs belong to the user the runner runs as.
@@ -272,9 +275,7 @@ class TestRunnerHomeEnumeration:
         runner.mkdir(parents=True)
         path_file = runner / ".path"
         path_file.write_text(
-            "/usr/local/bin:/usr/bin\n"
-            f"{fleet / '.local/bin'}:{fleet / '.bun/bin'}\n"
-            f"{fleet / '.archgate/bin'}\n"
+            f"/usr/local/bin:/usr/bin\n{fleet / '.local/bin'}\n{fleet / '.bun/bin'}\n"
         )
 
         _update_path_file(tmp_path, parents=tmp_path / "homes")
@@ -282,7 +283,6 @@ class TestRunnerHomeEnumeration:
         content = path_file.read_text()
         assert content.count(str(fleet / ".local/bin")) == 1, content
         assert content.count(str(fleet / ".bun/bin")) == 1, content
-        assert content.count(str(fleet / ".archgate/bin")) == 1, content
         assert len(content.splitlines()) == 3, (
             f"the .path file must not grow when every dir is already there: {content!r}"
         )
@@ -307,10 +307,62 @@ class TestRunnerHomeEnumeration:
         _update_path_file(tmp_path, parents=homes)
 
         content = path_file.read_text()
-        for fragment in (".local/bin", ".bun/bin", ".archgate/bin"):
+        for fragment in (".local/bin", ".bun/bin"):
             assert content.count(fragment) == 1, (
                 f"{fragment} must be written exactly once: {content!r}"
             )
+        assert ".archgate/bin" not in content
+
+    def test_runner_dir_equal_to_passwd_home_uses_passwd_home_not_parent(
+        self, tmp_path: Path
+    ) -> None:
+        """On arm64-mini-*, RUNNER_HOMES=/home/runner IS the owner's passwd home.
+
+        Deriving owner_home solely from dirname(runner_dir) would prepend
+        /home/.local/bin instead of /home/runner/.local/bin.
+        """
+        mini_home = tmp_path / "home" / "runner"
+        mini_home.mkdir(parents=True)
+        path_file = mini_home / ".path"
+        path_file.write_text("/usr/local/bin:/usr/bin\n")
+
+        script = "\n".join(
+            [
+                "log() { printf '[provision] %s\\n' \"$*\"; }",
+                f'user_home() {{ printf "%s" "{mini_home}"; }}',
+                _function_source(
+                    "path_file_has",
+                    "dir_owner",
+                    "as_user",
+                    "home_parents",
+                    "runner_home_dirs",
+                    "ensure_user_path_in_runner",
+                ),
+                "ensure_user_path_in_runner",
+            ]
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(tmp_path / "root"),
+                "RUNNER_HOMES": str(mini_home),
+                "RUNNER_HOME_PARENTS": "",
+            }
+        )
+        res = subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        content = path_file.read_text()
+        expected_base = os.path.realpath(mini_home)
+        parent_base = os.path.realpath(mini_home.parent)
+        assert f"{expected_base}/.local/bin" in content, content
+        assert f"{expected_base}/.bun/bin" in content, content
+        assert f"{parent_base}/.local/bin" not in content, content
 
 
 class TestRunnerHomePaths:
