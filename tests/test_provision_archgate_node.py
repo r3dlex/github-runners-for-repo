@@ -279,7 +279,7 @@ def _sandbox_env(
     home.mkdir(exist_ok=True)
     runner_home = home / "runner-home"
     runner_home.mkdir(exist_ok=True)
-    (runner_home / ".path").write_text(f"{root_bin}:/usr/bin:/bin\n")
+    (runner_home / ".path").write_text(f"{root_bin}:{sysbin}\n")
 
     ag_tar, ag_tar_sha, ag_bin_sha = _make_archgate_tar(tmp_path)
     node_tar, node_tar_sha = _make_node_tar(tmp_path)
@@ -309,6 +309,7 @@ def _sandbox_env(
             "STUB_ROOT_BIN_DIR_REAL": str(root_bin.resolve()),
             "STUB_NODE_ROOT_DIR": str(node_root),
             "STUB_NODE_ROOT_DIR_REAL": str(node_root.resolve()),
+            "STUB_SYSBIN": str(sysbin),
             "STUB_RUNNER_OWNER": "runneruser",
         }
     )
@@ -339,7 +340,8 @@ def _override_pins() -> str:
 def _job_path(env: dict[str, str]) -> str:
     return (
         f"{Path(env['ARCHGATE_INSTALL_PATH']).parent}:"
-        f"{Path(env['NODE_INSTALL_ROOT']) / 'bin'}:/usr/bin:/bin"
+        f"{Path(env['NODE_INSTALL_ROOT']) / 'bin'}:"
+        f"{env['STUB_SYSBIN']}"
     )
 
 
@@ -737,6 +739,7 @@ class TestEnsureNodeLinux:
 
     def test_installs_pinned_node_when_absent_and_is_idempotent(self, tmp_path: Path) -> None:
         env = _sandbox_env(tmp_path)
+        assert shutil.which("node", path=_job_path(env)) is None
         cmd = self._script(env, "ensure_node_linux")
         first = _run_bash(cmd, env)
         assert first.returncode == 0, f"stdout={first.stdout}\nstderr={first.stderr}"
@@ -844,6 +847,7 @@ class TestEnsureNodeLinux:
     def test_tampered_node_archive_fails_closed(self, tmp_path: Path) -> None:
         env = _sandbox_env(tmp_path)
         bad = dict(env, STUB_NODE_TAR_SHA256="0" * 64)
+        assert shutil.which("node", path=_job_path(bad)) is None
         res = _run_bash(self._script(bad, "ensure_node_linux"), bad)
         assert res.returncode != 0
         assert "sha256 mismatch" in res.stdout

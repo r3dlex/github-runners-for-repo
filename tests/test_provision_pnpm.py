@@ -16,6 +16,7 @@ npm/pnpm commands, so no real install happens on the host.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -27,6 +28,10 @@ PROVISION = (
 )
 
 PNPM_VERSION = "12.29.0"
+
+# Link only the utilities needed by the extracted functions. Host node and
+# pnpm must never decide which branch ensure_pnpm takes.
+REQUIRED_BINARIES = ("bash", "env", "id")
 
 
 def _function_source(*names: str) -> str:
@@ -58,6 +63,13 @@ def _run_ensure_pnpm(
     """Run ensure_pnpm() in a sandbox with stubbed npm/pnpm commands."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    sysbin = tmp_path / "sysbin"
+    sysbin.mkdir()
+    host_path = os.environ.get("PATH", "")
+    for name in REQUIRED_BINARIES:
+        target = shutil.which(name, path=host_path)
+        assert target is not None, f"missing required host binary {name}"
+        (sysbin / name).symlink_to(target)
     home = tmp_path / "home"
     home.mkdir()
 
@@ -89,7 +101,13 @@ def _run_ensure_pnpm(
 
     env = os.environ.copy()
     env["HOME"] = str(home)
-    env["PATH"] = f"{bin_dir}:/usr/bin:/bin"
+    env["PATH"] = f"{bin_dir}{os.pathsep}{sysbin}"
+    assert shutil.which("node", path=env["PATH"]) is None
+    resolved_pnpm = shutil.which("pnpm", path=env["PATH"])
+    if pnpm_present:
+        assert resolved_pnpm == str(bin_dir / "pnpm")
+    else:
+        assert resolved_pnpm is None
 
     return subprocess.run(
         ["bash", "-c", script],
