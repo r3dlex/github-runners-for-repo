@@ -191,9 +191,11 @@ RUN set -eux; \
     archgate --version
 
 USER root
+ENV ARCHGATE_BIN=/usr/local/bin/archgate
 
 # Fail the image build unless the hosted job-container contract holds.
 RUN test "$(id -u)" -eq 0 \
+    && test -x "$ARCHGATE_BIN" \
     && command -v tail \
     && command -v git \
     && command -v gh \
