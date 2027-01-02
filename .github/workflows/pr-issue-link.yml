@@ -13,9 +13,11 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v4
+      - name: Install Python 3.12
+        run: uv python install 3.12
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
       - name: Determine referenced issue state
         id: state
         env:
@@ -23,7 +25,7 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          python - <<'PY' > /tmp/issue_state.txt
+          uv run python - <<'PY' > /tmp/issue_state.txt
           import os, re, sys, json, urllib.request
           body = os.environ.get("PR_BODY", "")
           m = re.search(r"(?im)^\s*(?:closes|fixes|resolves)\s+#(\d+)\b", body)
@@ -47,12 +49,12 @@ jobs:
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           GITHUB_ISSUE_STATE: ${{ steps.state.outputs.issue_state }}
-        run: python tools/check_pr_link.py
+        run: uv run python tools/check_pr_link.py
 
   # Fleet overflow probe — see tools/ci_queue_probe.py for the full
   # contract. Watches the primary leg below: `Run check_pr_link.py` is the
   # primary's LAST work step, so any earlier failure (issue-state lookup,
-  # setup-python) shows up as the watched step being skipped or
+  # Python setup) shows up as the watched step being skipped or
   # never running, and only a `success` on it proves the fleet served the
   # leg. The probe runs on the fleet. `ubuntu-24.04` is reserved for hosted
   # overflow work. `timeout-minutes` covers the primary's own 30m
@@ -141,9 +143,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v4
+      - name: Install Python 3.12
+        run: uv python install 3.12
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
 
       - name: Determine referenced issue state
         id: state
@@ -152,7 +156,7 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          python - <<'PY' > /tmp/issue_state.txt
+          uv run python - <<'PY' > /tmp/issue_state.txt
           import os, re, sys, json, urllib.request
           body = os.environ.get("PR_BODY", "")
           m = re.search(r"(?im)^\s*(?:closes|fixes|resolves)\s+#(\d+)\b", body)
@@ -177,7 +181,7 @@ jobs:
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           GITHUB_ISSUE_STATE: ${{ steps.state.outputs.issue_state }}
-        run: python tools/check_pr_link.py
+        run: uv run python tools/check_pr_link.py
       - name: Overflow lane executed
         id: executed
         if: always()
@@ -228,9 +232,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v4
+      - name: Install Python 3.12
+        run: uv python install 3.12
+      - name: Install dependencies
+        run: uv sync --frozen --python 3.12
 
       - name: Determine referenced issue state
         id: state
@@ -239,7 +245,7 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          python - <<'PY' > /tmp/issue_state.txt
+          uv run python - <<'PY' > /tmp/issue_state.txt
           import os, re, sys, json, urllib.request
           body = os.environ.get("PR_BODY", "")
           m = re.search(r"(?im)^\s*(?:closes|fixes|resolves)\s+#(\d+)\b", body)
@@ -264,7 +270,7 @@ jobs:
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           GITHUB_ISSUE_STATE: ${{ steps.state.outputs.issue_state }}
-        run: python tools/check_pr_link.py
+        run: uv run python tools/check_pr_link.py
       - name: Overflow lane executed
         id: executed
         if: always()
