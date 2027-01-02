@@ -4,6 +4,8 @@ Operational runbook for closing `superman doctor` prerequisites across self-host
 
 **Live rollout is a separate operator action.** Merging changes to these scripts and images changes nothing on any host or container by itself: every step below that touches a live runner (Sections 2–4) is a deliberate, reviewed operator action that must be scheduled while the target runner is idle (`busy == false`).
 
+> **Current x64 host layout:** [Current native x64 fleet](../README.md#current-native-x64-fleet) records the current host assignments. The x64 host inventory in invariant 9 and Section 4 is incomplete against that layout; Section 3's Colima x64-5..8 placement is historical. Pin and rollout material is unchanged and requires its own reviewed operator decision. This note authorizes no live-runner action.
+
 ## Invariants & Rollout Sequencing
 
 1. **No GitHub App private key on runners or in CI.** Never copy an App `.pem` key onto a runner host, container image, or runner `.env`, and never export `SUPERMAN_APP_KEY_PATH` in CI. PR and CI jobs carry zero secrets; Superman behavior ticket 185 (brought by `r3dlex/superman#335`) marks agent-only identity checks `n/a` when `GITHUB_ACTIONS=true` and fails closed if `SUPERMAN_APP_KEY_PATH` is present.
@@ -14,7 +16,7 @@ Operational runbook for closing `superman doctor` prerequisites across self-host
 6. **Runner overflow precedence is unchanged.** Lanes stay ordered: self-hosted fleet first, then GitHub-hosted (`ubuntu-24.04`), then Cloud Run (`gcp-x64-run`), then `e2-micro` (`gcp-x64-vm`) as capped last resort (ARCH-006, ARCH-009).
 7. **Drain before reload or recreate.** Never restart a runner service or recreate a Colima container while `busy: true`.
 8. **Explicit `RUNNER_HOMES` entries fail closed.** `provision-host.sh` refuses to run (both full mode and `--doctor-prereqs-only`) when an explicit `RUNNER_HOMES` entry does not exist or is not a configured runner home (`.env`, `.path`, `.runner`, `run.sh` or `config.sh` inside) — a typo used to make the `.env` sync report success after touching zero files (#116).
-9. **Heartbeat rollout sequencing.** `tools/check_runner_tooling.py` enforces `superman` and `archgate` on `PATH`, `SUPERMAN_DENO_BIN` and `ARCHGATE_BIN` presence, and `node` major 26 on the `linux-x64` heartbeat tier (while emitting a value-free warning if a legacy `SUPERMAN_APP_KEY_PATH` remains prior to ticket 185 cleanup). Roll out Sections 3–4 across all `linux-x64` containers (`r3dlex-linux-x64-5..8`) and native `linux-x64` hosts (`r3dlex-linux-x64-1..4`) before or immediately upon merging this change so `heartbeat (linux-x64)` stays green on every x64 slot; until the rollout lands, the tier reports the missing tooling honestly.
+9. **Heartbeat rollout sequencing.** `tools/check_runner_tooling.py` enforces `superman` and `archgate` on `PATH`, `SUPERMAN_DENO_BIN` and `ARCHGATE_BIN` presence, and `node` major 26 on the `linux-x64` heartbeat tier (while emitting a value-free warning if a legacy `SUPERMAN_APP_KEY_PATH` remains prior to ticket 185 cleanup). Roll out Sections 3–4 across all `linux-x64` containers (`r3dlex-linux-x64-5..8`) and native `linux-x64` hosts (`r3dlex-linux-x64-1..4`) before or immediately upon merging this change so `heartbeat (linux-x64)` stays green on every x64 slot; until the rollout lands, the tier reports the missing tooling honestly. The x64 host inventory in this item is incomplete; use the current-layout table above for current hosts. This item's x64 rollout instruction is not actionable for the current fleet and requires a new reviewed operator decision.
 
 ## Pinned Artifacts
 
@@ -76,7 +78,9 @@ Note on stdin piping and container persistence:
 - Piping `provision-host.sh` into `bash -s -- ... < github_runners_for_repo/scripts/provision-host.sh` leaves `BASH_SOURCE` unset under `set -u` (and sets `$0` to `bash`). Older checkouts guarded `main "$@"` with `[ "${BASH_SOURCE[0]}" = "$0" ]`, which failed with `BASH_SOURCE[0]: unbound variable` when piped over stdin. `provision-host.sh` now uses `[ -z "${BASH_SOURCE[0]:-}" ] || [ "${BASH_SOURCE[0]}" = "$0" ]` so stdin-piped execution runs `main "$@"` cleanly while sourcing the script in tests remains a no-op — always pipe from a checkout that includes this fix.
 - `docker exec` writes `/usr/local/bin/{deno,archgate,superman}` and `/usr/local/lib/superman` into the mini's writable container layer (which persists across `docker restart`). If the container is later deleted and recreated (`docker rm` + `docker run`) rather than restarted, re-run step 2 or bake the same pinned artifacts into its image build.
 
-## 3. Provisioning `r3dlex-linux-x64-5..8` (Colima x64 Containers)
+## 3. Provisioning `r3dlex-linux-x64-5..8` (historical Colima x64 Containers)
+
+> **Historical material only:** current x64-5..8 assignments are in [Current native x64 fleet](../README.md#current-native-x64-fleet). Do not execute the following Colima recreate procedure for the current fleet; a different layout requires a new reviewed operator decision.
 
 `scripts/colima-ci/Dockerfile` installs checksum-locked Deno `2.9.9`, sets `ENV SUPERMAN_DENO_BIN=/usr/local/bin/deno` **and `ENV ARCHGATE_BIN=/usr/local/bin/archgate`** (with no `SUPERMAN_APP_KEY_PATH`), installs the SHA-256-verified x64 gate toolchain (`node` 26.15.1, `pnpm` 12.29.0, `biome` 2.6.11, `tsrs` 7.1.0-rc.4, `trivy` 0.77.0, `lefthook` 2.3.3, `archgate` 0.63.0, `python3-jsonschema`), installs pinned `superman` at `/usr/local/bin/superman`, and wraps startup with `scripts/colima-ci/colima-entrypoint.sh` so persistent `<name>-runner` volumes have any legacy `SUPERMAN_APP_KEY_PATH` scrubbed and both `SUPERMAN_DENO_BIN=/usr/local/bin/deno` and `ARCHGATE_BIN=/usr/local/bin/archgate` synced in `/home/runner/actions-runner/.env` before `run.sh` starts. The GHCR `ci-base` and `ci-base-job` profiles (`scripts/ci-images/profiles/base/Dockerfile` and `scripts/ci-images/job-profiles/base/Dockerfile`) export the same `ARCHGATE_BIN` runtime `ENV`.
 
@@ -96,6 +100,8 @@ RUNNER_START_INDEX=8 RUNNER_COUNT=1 ./scripts/provision-colima-ci.sh --recreate
 Until that idle `--recreate` rollout runs, the four containers keep serving jobs from the pre-#115 image (Node `v22.24.0`, no `archgate`, no `ARCHGATE_BIN`) — `heartbeat (linux-x64)` and `superman doctor` report those gaps, which is the signal to schedule the rollout, not a reason to bypass it.
 
 ## 4. Native Linux and macOS Runner Hosts
+
+> **Current hosts:** use [Current native x64 fleet](../README.md#current-native-x64-fleet) for x64 assignments. The Precision-only x64 host list below is incomplete and omits `inspiron7577`; it is not a current fleet inventory. The ARM64 and macOS procedures remain subject to the live-action rule above.
 
 On native Linux (the Precision x64 host serving `r3dlex-linux-x64-1..4`, and the Colima ARM64 VM) and macOS (`mac-arm64-primary`) hosts, invoke `uv run gh-runners provision` as `<runner-user>` (letting `provision-host.sh` escalate privileged steps via `sudo` so `uv` and Homebrew `brew` remain on `PATH` and `.venv` stays user-owned), or invoke the self-contained `provision-host.sh --doctor-prereqs-only` under `sudo` (required when `/home/<runner-user>` is mode `0750` and the operator is signed in as a separate account):
 

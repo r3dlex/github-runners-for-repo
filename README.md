@@ -89,6 +89,23 @@ Run this once on each host before `configure` / `start`. It is the
 permanent home of the "self-hosted host needs the toolchain too" lesson —
 re-running after a host rebuild restores the toolchain.
 
+### Current native x64 fleet
+
+As of 2027-01-02, the operator-supplied native x64 layout is:
+
+| Host | Native runners |
+| --- | --- |
+| `andre-precision5570` | `r3dlex-linux-x64-1..4` |
+| `inspiron7577` | `r3dlex-linux-x64-5..8` |
+
+These assignments record layout only; they do not establish either host's provisioning history or
+authorize provisioning, pin changes, service restarts, or other live-runner actions.
+Any provisioning remains a deliberate, reviewed operator action scheduled while the target runner
+is idle (`busy == false`). The earlier Colima placement of `r3dlex-linux-x64-5..8` is
+historical; `specs/architecture.md` §4 records that separate container provisioning path. The runbook's x64
+host inventory is incomplete against this table, and its Colima x64-5..8 placement is historical; its pin and
+rollout material is unchanged and requires separate review.
+
 ### How to run it
 
 `gh-runners provision` is normally run **as root**: the toolchain goes to
@@ -182,12 +199,12 @@ install path, root-owned and world executable.
 
 ## Host disk management
 
-A self-hosted runner host fills up. The Linux runners live in a Colima VM
+A self-hosted runner host fills up. The Linux ARM64 runners live in a Colima VM
 with two filesystems: a 19G root (`/dev/root`) and a 98G data disk
 (`/dev/vdb1`, mounted at `/mnt/lima-colima`). The 19G root is the
 bottleneck — it carries the OS, the toolchain, the runner binaries and
 every package cache, and it is the one that fills first. When it filled,
-both Linux runners went offline, jobs wedged in post-cleanup, and the whole
+both Linux ARM64 runners went offline, jobs wedged in post-cleanup, and the whole
 org stalled.
 
 Two things keep that from happening again:
@@ -495,8 +512,8 @@ and compares it as a **fixed string**, so a directory whose name contains
 
 GitHub's default job timeout is 360 minutes — a single hung job can occupy a
 self-hosted runner slot for six hours across the Linux fleet (2 Colima ARM64
-runners, 2 Mac mini ARM64 container runners, and 8 Linux x64 runners including
-the `r3dlex-linux-x64-5..8` Colima container nodes). Every job in
+runners, 2 Mac mini ARM64 container runners, and 8 native Linux x64 runners; see
+[Current native x64 fleet](#current-native-x64-fleet)). Every job in
 `.github/workflows/` therefore sets `timeout-minutes` explicitly: 30 minutes
 for test/build/lint work, 60 minutes for the `*-overflow-probe` watchers, and
 5 minutes for the fleet health heartbeat.

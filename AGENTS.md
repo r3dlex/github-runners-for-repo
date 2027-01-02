@@ -1038,7 +1038,9 @@ recurred on 2026-12-24 07:04 (`linux-x64` queue wait 614 s) during the site
 outage. Capacity was expanded by growing the x64 pool from 4 to 8 runners
 (`r3dlex-linux-x64-5..8` Colima containers provisioned via
 `scripts/provision-colima-ci.sh`, registered under `r3dlex/superman` PR #250),
-with upstream `g6-slow` sharding tracked separately.
+with upstream `g6-slow` sharding tracked separately. The current native host
+assignment lives in [`README.md`](README.md#current-native-x64-fleet); the Colima placement above
+records the earlier expansion.
 
 **Heartbeat & DORA/flake doctrine:**
 

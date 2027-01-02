@@ -72,7 +72,9 @@ list.
 
 Top-level `scripts/` (not shipped in the Python wheel) provisions
 reproducible Linux x64 runner containers inside a Colima VM for horizontal
-pool capacity (`r3dlex-linux-x64-5..8` and beyond):
+pool capacity. The current native x64 host assignment is recorded in
+[`README.md`](../README.md#current-native-x64-fleet); the earlier
+`r3dlex-linux-x64-5..8` Colima placement used this container path:
 
 - `scripts/colima-ci/Dockerfile` — digest-pinned non-root (`uid 1001`) x64
   runner image with SHA-256-verified `actions/runner`, Node 26, `pnpm`,
