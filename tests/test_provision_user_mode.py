@@ -290,7 +290,8 @@ def _sandbox_env(
 
     root_bin = tmp_path / "usr-local-bin"
     root_lib_parent = tmp_path / "usr-local-lib"
-    root_lib_parent.mkdir(exist_ok=True, mode=0o755)
+    root_lib_parent.mkdir(exist_ok=True)
+    root_lib_parent.chmod(0o755)
     root_lib = root_lib_parent / "superman"
 
     home = tmp_path / "home"
@@ -736,9 +737,11 @@ class TestDefaultModeKeepsRootOwnedUsrLocalContract:
             "/usr/local/bin/superman|/usr/local/lib/superman"
         )
 
-        # Point default mode at a user-owned (non-root) directory: must be REFUSED.
+        # Point default mode at a user-owned (non-root) 0755 directory: must be REFUSED
+        # on ownership even under hosts whose ambient umask is 0002.
         root_bin = Path(env["STUB_ROOT_BIN_DIR"])
         root_bin.mkdir(parents=True, exist_ok=True)
+        root_bin.chmod(0o755)
         default_env = dict(
             env,
             PROVISION_SUDO="env",
