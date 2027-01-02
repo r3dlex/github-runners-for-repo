@@ -16,6 +16,22 @@ CHECK_PR_LINK_SCRIPT = REPO_ROOT / "tools" / "check_pr_link.py"
 PR_ISSUE_LINK_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-issue-link.yml"
 
 
+def _step_index(
+    steps: list[dict],
+    *,
+    uses: str | None = None,
+    run: str | None = None,
+    step_id: str | None = None,
+) -> int:
+    return next(
+        index
+        for index, step in enumerate(steps)
+        if (uses is None or step.get("uses") == uses)
+        and (run is None or step.get("run") == run)
+        and (step_id is None or step.get("id") == step_id)
+    )
+
+
 class TestFindIssueNumber:
     def test_closes_keyword(self):
         assert find_issue_number("Closes #42") == 42
@@ -101,12 +117,17 @@ def test_check_pr_link_runs_stdlib_only_without_site_packages() -> None:
 
 
 def test_pr_issue_link_workflow_uses_stdlib_without_pip_install() -> None:
-    workflow = PR_ISSUE_LINK_WORKFLOW.read_text()
-    assert "pip install" not in workflow
-    assert "-m pip" not in workflow
-    assert workflow.count("run: python tools/check_pr_link.py") == 1
-    assert workflow.count("run: uv run python tools/check_pr_link.py") == 3
-    assert workflow.count("name: Determine referenced issue state") == 4
+    workflow_text = PR_ISSUE_LINK_WORKFLOW.read_text()
+    assert "pip install" not in workflow_text
+    assert "-m pip" not in workflow_text
+    workflow = yaml.safe_load(workflow_text)
+    state_steps = [
+        step
+        for job in workflow["jobs"].values()
+        for step in job.get("steps") or []
+        if step.get("id") == "state"
+    ]
+    assert len(state_steps) == 4
 
 
 def test_pr_issue_link_self_hosted_jobs_use_uv_python() -> None:
@@ -119,20 +140,39 @@ def test_pr_issue_link_self_hosted_jobs_use_uv_python() -> None:
         steps = workflow["jobs"][job_id]["steps"]
         uses = [step.get("uses") for step in steps]
         runs = [step.get("run", "") for step in steps]
-        assert "actions/setup-python@v5" not in uses
+        assert not any((use or "").startswith("actions/setup-python@") for use in uses)
         assert "astral-sh/setup-uv@v4" in uses
         assert "uv python install 3.12" in runs
         assert "uv sync --frozen --python 3.12" in runs
         assert "uv run python tools/check_pr_link.py" in runs
-        state = next(step for step in steps if step.get("id") == "state")
-        assert "uv run python - <<'PY' > /tmp/issue_state.txt" in state["run"]
+        setup_index = _step_index(steps, uses="astral-sh/setup-uv@v4")
+        install_index = _step_index(steps, run="uv python install 3.12")
+        sync_index = _step_index(steps, run="uv sync --frozen --python 3.12")
+        state_index = _step_index(steps, step_id="state")
+        check_index = _step_index(steps, run="uv run python tools/check_pr_link.py")
+        assert setup_index < install_index < sync_index < state_index < check_index
+        assert "uv run python - <<'PY' > /tmp/issue_state.txt" in steps[state_index]["run"]
+
+
+def test_pr_issue_link_hosted_job_preserves_direct_python() -> None:
+    workflow = yaml.safe_load(PR_ISSUE_LINK_WORKFLOW.read_text())
+    steps = workflow["jobs"]["_pr-issue-link-hosted"]["steps"]
+    setup_index = _step_index(steps, uses="actions/setup-python@v5")
+    state_index = _step_index(steps, step_id="state")
+    check_index = _step_index(steps, run="python tools/check_pr_link.py")
+    assert setup_index < state_index < check_index
+    state = steps[state_index]
+    assert "python - <<'PY' > /tmp/issue_state.txt" in state["run"]
+    assert "uv run python" not in state["run"]
 
 
 def test_self_hosted_setup_python_requires_interpreter_guard() -> None:
     """Self-hosted setup-python is allowed only behind interpreter detection."""
     guard = "steps.interpreter.outputs.present == 'false'"
     offenders = []
-    for path in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+    workflow_dir = REPO_ROOT / ".github" / "workflows"
+    paths = sorted([*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")])
+    for path in paths:
         workflow = yaml.safe_load(path.read_text())
         for job_id, job in (workflow.get("jobs") or {}).items():
             runs_on = job.get("runs-on") or []
@@ -141,7 +181,8 @@ def test_self_hosted_setup_python_requires_interpreter_guard() -> None:
             if "self-hosted" not in runs_on:
                 continue
             for step in job.get("steps") or []:
-                if step.get("uses") != "actions/setup-python@v5":
+                uses = step.get("uses") or ""
+                if not uses.startswith("actions/setup-python@"):
                     continue
                 if step.get("if") != guard:
                     offenders.append(f"{path.name}:{job_id}")
