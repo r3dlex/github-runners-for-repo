@@ -185,7 +185,7 @@ SUPERMAN_INSTALL_ROOT="${SUPERMAN_INSTALL_ROOT:-/usr/local/lib/superman}"
 DEFAULT_SUPERMAN_INSTALL_PATH="$SUPERMAN_INSTALL_PATH"
 DEFAULT_SUPERMAN_INSTALL_ROOT="$SUPERMAN_INSTALL_ROOT"
 SUPERMAN_REPO="${SUPERMAN_REPO:-r3dlex/superman}"
-SUPERMAN_COMMIT="${SUPERMAN_COMMIT:-6505e6b9400bc2c8fa5f8edb4c7deb2f7650a846}"
+SUPERMAN_COMMIT="${SUPERMAN_COMMIT:-190605f296d63b7042e2d35393643e226c45730c}"
 SUPERMAN_SOURCE_SHA256="${SUPERMAN_SOURCE_SHA256:-}"
 
 # Candidate Homebrew prefix inspected by --user-mode on macOS. Defaults to
@@ -3463,8 +3463,8 @@ superman_repo_slug() {
 superman_recorded_source_sha256() {
   local commit="$1"
   case "$commit" in
-    6505e6b9400bc2c8fa5f8edb4c7deb2f7650a846)
-      printf '57cb3bf97b03ce843630b30798d4eaa4860644a05f384ed71e08aa6d05259b3f'
+    190605f296d63b7042e2d35393643e226c45730c)
+      printf '1bdad423fb38ae300b2c7e9fe3f0825fc71efe4c58837e283322cd913a909c7c'
       ;;
     *)
       return 1

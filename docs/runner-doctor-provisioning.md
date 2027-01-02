@@ -28,7 +28,7 @@ Operational runbook for closing `superman doctor` prerequisites across self-host
 | Archgate (`archgate-linux-arm64.tar.gz`, org-published) | `linux-arm64` | `0.63.0` | `df4947b90150fe5e19fc6eb636892e61ece6a0af279a485163c09577ae30d08a` | `a029e324126ae2e2635a50fb6d8715ab1e1d4b6c5f8ec070a77d6d4c080e285d` |
 | Node (`node-v26.15.1-linux-x64.tar.xz`) | `linux-x64` | `26.15.1` | `382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae` | n/a (full tree, `NODE_VERSION` pin in `provision-host.sh`) |
 | Node (`node-v26.15.1-linux-arm64.tar.xz`) | `linux-arm64` | `26.15.1` | `47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420` | n/a (full tree, `NODE_VERSION` pin in `provision-host.sh`) |
-| Superman (`r3dlex/superman` source archive) | all (`darwin-arm64`, `linux-x64`, `linux-arm64`) | `6505e6b9400bc2c8fa5f8edb4c7deb2f7650a846` | `57cb3bf97b03ce843630b30798d4eaa4860644a05f384ed71e08aa6d05259b3f` | n/a (source launch via `SUPERMAN_DENO_BIN`) |
+| Superman (`r3dlex/superman` source archive) | all (`darwin-arm64`, `linux-x64`, `linux-arm64`) | `190605f296d63b7042e2d35393643e226c45730c` | `1bdad423fb38ae300b2c7e9fe3f0825fc71efe4c58837e283322cd913a909c7c` | n/a (source launch via `SUPERMAN_DENO_BIN`) |
 
 When Superman ticket 185 merges to `r3dlex/superman` `main`, update `SUPERMAN_COMMIT` and `superman_recorded_source_sha256` in `github_runners_for_repo/scripts/provision-host.sh` and `scripts/colima-ci/Dockerfile` in one reviewed commit before rolling out to live runners.
 
