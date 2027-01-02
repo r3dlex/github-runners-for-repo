@@ -145,6 +145,7 @@ uv run gh-runners labels --name <NAME> [--add L1,L2] [--remove L1] [--set L1,L2]
 │   ├── test_provision_pnpm.py   # Sandbox tests for pinned pnpm provisioning
 │   ├── test_provision_superman_deno.py  # Sandbox & parity tests for pinned Deno (SUPERMAN_DENO_BIN) and superman
 │   ├── test_provision_archgate_node.py  # Sandbox & parity tests for reviewed Archgate (ARCHGATE_BIN) and pinned Node 26
+│   ├── test_provision_user_mode.py  # Sandbox tests for macOS --user-mode provisioning and stdin piping
 │   ├── test_ci_queue_probe.py   # The overflow probe's decision table
 │   ├── test_ci_overflow_verdict.py  # Canonical required-check verdict decision table (ARCH-009)
 │   ├── test_ci_overflow_watch.py  # Overflow queue watchdog decision tests (ARCH-009)
