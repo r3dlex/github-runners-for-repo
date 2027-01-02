@@ -14,9 +14,11 @@ routing vocabulary; it does not change live runners or queue priority.
 Runner images keep the ARCH-007 uid-1001, no-sudo, registration-entrypoint
 contract. The ci-base-job image is different: root, no runner payload or
 registration entrypoint, no Dockerfile ENTRYPOINT/CMD, Ubuntu/glibc, and a
-build-time tail assertion. Use it only on ephemeral GitHub-hosted Linux VMs in
-v1. Do not use it on persistent self-hosted runners or the containerized Colima
-fleet. Future derived job profiles must pin ci-base-job by digest.
+build-time tail assertion, while still exporting
+`ARCHGATE_BIN=/usr/local/bin/archgate` at runtime for suites that assert the
+reviewed native Archgate binary. Use it only on ephemeral GitHub-hosted Linux
+VMs in v1. Do not use it on persistent self-hosted runners or the containerized
+Colima fleet. Future derived job profiles must pin ci-base-job by digest.
 
 ## Hosted job-container example
 

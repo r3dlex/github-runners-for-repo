@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -26,6 +27,35 @@ def run_command(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(args, cwd=ROOT, text=True, capture_output=True, check=False)
 
 
+def dockerfile_logical_lines(text: str) -> list[str]:
+    logical: list[str] = []
+    current = ""
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped[-1:] == chr(92):
+            current += stripped[:-1] + " "
+        else:
+            logical.append((current + stripped).strip())
+            current = ""
+    if current:
+        logical.append(current.strip())
+    return logical
+
+
+def dockerfile_env_assignments(text: str) -> list[tuple[str, str]]:
+    assignments: list[tuple[str, str]] = []
+    for line in dockerfile_logical_lines(text):
+        if not line.startswith("ENV "):
+            continue
+        for token in shlex.split(line[4:]):
+            key, sep, value = token.partition("=")
+            assert sep == "=", f"expected ENV KEY=VALUE form, got {line!r}"
+            assignments.append((key, value))
+    return assignments
+
+
 def toolchain_block(text: str, end_marker: str) -> list[str]:
     block = text.split("ARG TARGETARCH\n", 1)[1].split(end_marker, 1)[0]
     return [
@@ -44,16 +74,54 @@ def test_job_image_contract_and_exact_toolchain_parity() -> None:
     assert re.search(r"^USER root$", job, re.MULTILINE)
     assert not re.search(r"^(ENTRYPOINT|CMD)", job, re.MULTILINE)
     assert 'test "$(id -u)" -eq 0' in job
+    assert 'test -x "$ARCHGATE_BIN"' in job
     assert "command -v tail" in job
     for forbidden in (
         "ARG RUNNER_",
         "CI_IMAGE_PROFILE",
         "RUNNER_ALLOW_RUNASROOT",
+        "SUPERMAN_APP_KEY_PATH",
         "config.sh",
         "entrypoint.sh",
         "actions/runner",
     ):
         assert forbidden not in job
+
+
+def test_job_image_exports_archgate_bin_runtime_env_contract() -> None:
+    job = JOB_DOCKERFILE.read_text()
+    runner = RUNNER_DOCKERFILE.read_text()
+    lines = job.splitlines()
+
+    assert "ENV ARCHGATE_BIN=/usr/local/bin/archgate" in lines
+
+    job_envs = dockerfile_env_assignments(job)
+    runner_envs = dockerfile_env_assignments(runner)
+    assert [value for key, value in job_envs if key == "ARCHGATE_BIN"] == [
+        "/usr/local/bin/archgate"
+    ]
+    assert dict(job_envs)["ARCHGATE_BIN"] == dict(runner_envs)["ARCHGATE_BIN"]
+    assert "SUPERMAN_APP_KEY_PATH" not in dict(job_envs)
+
+    install_line = next(
+        index
+        for index, line in enumerate(lines)
+        if "install -o root -g root -m 0755 /tmp/archgate /usr/local/bin/archgate" in line
+    )
+    user_line = lines.index("USER root")
+    env_line = lines.index("ENV ARCHGATE_BIN=/usr/local/bin/archgate")
+    final_run_line = max(index for index, line in enumerate(lines) if line.startswith("RUN "))
+    assert install_line < user_line < env_line < final_run_line
+
+    final_run = next(
+        line for line in reversed(dockerfile_logical_lines(job)) if line.startswith("RUN ")
+    )
+    assert ";" not in final_run
+    clauses = [clause.strip() for clause in final_run.removeprefix("RUN ").split("&&")]
+    assert 'test "$(id -u)" -eq 0' in clauses
+    assert 'test -x "$ARCHGATE_BIN"' in clauses
+    assert "command -v tail" in clauses
+    assert "command -v archgate" in clauses
 
 
 def test_job_version_script_uses_the_independent_job_tree() -> None:
