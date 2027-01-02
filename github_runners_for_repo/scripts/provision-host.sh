@@ -573,10 +573,22 @@ ensure_user_path_in_runner() {
       fi
     fi
     if [ "${USER_MODE:-0}" = "1" ] && [ -n "${USER_MODE_BIN_DIR:-}" ]; then
-      local existing_bin
+      local existing_bin user_bin_phys="" existing_phys=""
+      if [ -d "$USER_MODE_BIN_DIR" ]; then
+        user_bin_phys="$( (cd "$USER_MODE_BIN_DIR" 2>/dev/null && pwd -P) || true )"
+      fi
       local -a reordered=("$USER_MODE_BIN_DIR")
       for existing_bin in "${bin_dirs[@]}"; do
-        [ "$existing_bin" = "$USER_MODE_BIN_DIR" ] || reordered+=("$existing_bin")
+        if [ "$existing_bin" = "$USER_MODE_BIN_DIR" ]; then
+          continue
+        fi
+        if [ -n "$user_bin_phys" ] && [ -d "$existing_bin" ]; then
+          existing_phys="$( (cd "$existing_bin" 2>/dev/null && pwd -P) || true )"
+          if [ -n "$existing_phys" ] && [ "$existing_phys" = "$user_bin_phys" ]; then
+            continue
+          fi
+        fi
+        reordered+=("$existing_bin")
       done
       bin_dirs=("${reordered[@]}")
     fi
@@ -591,7 +603,7 @@ ensure_user_path_in_runner() {
       folded_curr="$(printf '%s' "$current" | tr '\n' ':')"
       folded_curr="${folded_curr#:}"
       folded_curr="${folded_curr%:}"
-      if [ "${folded_curr%%:*}" != "$USER_MODE_BIN_DIR" ]; then
+      if [ "${folded_curr%%:*}" != "$USER_MODE_BIN_DIR" ] || [ "${#missing[@]}" -gt 0 ]; then
         promote_user_bin="$USER_MODE_BIN_DIR"
       fi
     fi
@@ -599,9 +611,11 @@ ensure_user_path_in_runner() {
       local prepend
       if [ -n "$promote_user_bin" ]; then
         local -a prepend_dirs=("$promote_user_bin")
-        for d in "${missing[@]}"; do
-          [ "$d" = "$promote_user_bin" ] || prepend_dirs+=("$d")
-        done
+        if [ "${#missing[@]}" -gt 0 ]; then
+          for d in "${missing[@]}"; do
+            [ "$d" = "$promote_user_bin" ] || prepend_dirs+=("$d")
+          done
+        fi
         prepend="$(IFS=:; echo "${prepend_dirs[*]}")"
       else
         prepend="$(IFS=:; echo "${missing[*]}")"
@@ -616,6 +630,7 @@ ensure_user_path_in_runner() {
       # runsvc.sh does PATH=$(cat .path). A newline is not a separator,
       # so the last new dir and the first old entry would leave PATH.
       if ! as_user "$owner" sh -c '
+          set -f
           folded=$(printf "%s" "$2" | tr "\n" ":")
           folded=${folded%:}
           folded=${folded#:}
@@ -2013,6 +2028,11 @@ runner_home_dirs() {
     emit_runner_dir "$dir"
   done
   for dir in "$HOME"/actions-runner*; do
+    if [ "${USER_MODE:-0}" = "1" ] && [ -d "$dir" ]; then
+      local home_scanned_owner
+      home_scanned_owner="$(dir_owner "$dir")"
+      [ "$home_scanned_owner" = "$(id -un)" ] || continue
+    fi
     emit_runner_dir "$dir"
   done
   while IFS= read -r parent; do
@@ -2648,6 +2668,9 @@ select_user_mode_prefix() {
   fi
   case "$base_home" in
     /*)
+      if [ -d "$base_home" ]; then
+        base_home="$( (cd "$base_home" 2>/dev/null && pwd -P) || printf '%s' "$base_home" )"
+      fi
       printf '%s/.local' "${base_home%/}"
       return 0
       ;;
@@ -2848,16 +2871,30 @@ verify_user_mode_binary() {
 }
 
 verify_user_mode_superman_tree() {
-  local tree_dir="$1" entry="$1/src/main.ts" owner invoking matched=0 r_owner
+  local tree_dir="$1" entry="$1/src/main.ts" owner invoking mode other_bit matched=0 r_owner
   if ! assert_dir_user_protected "$(dirname "$SUPERMAN_INSTALL_ROOT")" "$SUPERMAN_INSTALL_ROOT" ||
     ! assert_dir_user_protected "$SUPERMAN_INSTALL_ROOT" "$tree_dir" ||
-    ! assert_dir_user_protected "$tree_dir" "$entry"; then
+    ! assert_dir_user_protected "$tree_dir" "$entry" ||
+    ! assert_dir_user_protected "$tree_dir/src" "$entry"; then
     return 1
   fi
   if [ -L "$entry" ] || [ ! -f "$entry" ] || [ ! -r "$entry" ]; then
     log "ERROR: $entry is missing, symlinked, or unreadable"
     return 1
   fi
+  mode="$(path_mode "$entry")"
+  if [ -z "$mode" ]; then
+    log "ERROR: could not read the mode of $entry"
+    return 1
+  fi
+  mode="${mode: -3}"
+  other_bit="${mode:2:1}"
+  case "$other_bit" in
+    2 | 3 | 6 | 7)
+      log "ERROR: $entry is world-writable (mode $mode)"
+      return 1
+      ;;
+  esac
   owner="$(path_owner "$entry")"
   invoking="$(id -un)"
   if [ -n "$owner" ] && [ "$owner" = "$invoking" ]; then
@@ -2881,7 +2918,8 @@ verify_user_mode_superman_tree() {
 
 verify_user_mode_runner_path() {
   local install_dir="$1" tool_name="$2" expected_path="$3"
-  local runner_dir path_file folded entry candidate resolved old_ifs
+  local runner_dir path_file folded entry candidate resolved
+  local -a path_entries=()
   while IFS= read -r runner_dir; do
     [ -n "$runner_dir" ] || continue
     path_file="$runner_dir/.path"
@@ -2893,18 +2931,23 @@ verify_user_mode_runner_path() {
     fi
     folded="$(tr '\n' ':' <"$path_file" 2>/dev/null || true)"
     resolved=""
-    old_ifs="$IFS"
-    IFS=:
-    for entry in $folded; do
-      [ -n "$entry" ] || continue
-      candidate="${entry%/}/$tool_name"
-      if [ -x "$candidate" ]; then
-        resolved="$candidate"
-        break
-      fi
-    done
-    IFS="$old_ifs"
-    if [ -n "$resolved" ] && [ "$resolved" != "$expected_path" ]; then
+    path_entries=()
+    IFS=: read -r -a path_entries <<<"$folded" || true
+    if [ "${#path_entries[@]}" -gt 0 ]; then
+      for entry in "${path_entries[@]}"; do
+        [ -n "$entry" ] || continue
+        candidate="${entry%/}/$tool_name"
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+          resolved="$candidate"
+          break
+        fi
+      done
+    fi
+    if [ -z "$resolved" ]; then
+      log "ERROR: $path_file does not resolve $tool_name to an executable file (expected $expected_path)"
+      return 1
+    fi
+    if [ "$resolved" != "$expected_path" ]; then
       log "ERROR: $path_file resolves $tool_name to $resolved, not to $expected_path"
       return 1
     fi

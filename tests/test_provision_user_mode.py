@@ -234,11 +234,32 @@ def _make_archgate_tar(tmp_path: Path, version: str = ARCHGATE_VERSION) -> tuple
     return tar_path, _sha256_bytes(tar_path.read_bytes()), _sha256_bytes(archgate_script)
 
 
+def _bash_interpreters() -> list[str]:
+    """Distinct bash binaries on this host (includes /bin/bash 3.2 on macOS)."""
+    seen: set[Path] = set()
+    interpreters: list[str] = []
+    candidates: list[str] = []
+    if Path("/bin/bash").is_file() and os.access("/bin/bash", os.X_OK):
+        candidates.append("/bin/bash")
+    if path_bash := shutil.which("bash"):
+        candidates.append(path_bash)
+    for cand in candidates:
+        resolved = Path(cand).resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            interpreters.append(cand)
+    return interpreters or ["bash"]
+
+
+BASH_INTERPRETERS = _bash_interpreters()
+
+
 def _sandbox_env(
     tmp_path: Path,
     *,
     create_homebrew: bool = True,
     homebrew_mode: int = 0o775,
+    bash_bin: str | None = None,
 ) -> dict[str, str]:
     stub_dir = tmp_path / "stubs"
     sysbin = tmp_path / "sysbin"
@@ -247,11 +268,17 @@ def _sandbox_env(
 
     host_path = os.environ.get("PATH", "")
     for name in REQUIRED_BINARIES:
-        target = shutil.which(name, path=host_path)
+        if name == "bash" and bash_bin is not None:
+            target: str | None = (
+                bash_bin if os.path.isabs(bash_bin) else shutil.which(bash_bin, path=host_path)
+            )
+        else:
+            target = shutil.which(name, path=host_path)
         assert target is not None, f"missing required host binary {name}"
         link = sysbin / name
-        if not link.exists():
-            link.symlink_to(target)
+        if link.exists() or link.is_symlink():
+            link.unlink()
+        link.symlink_to(target)
     for name in SHA256_BINARIES:
         target = shutil.which(name, path=host_path)
         if target and not (sysbin / name).exists():
@@ -356,10 +383,17 @@ def _sandbox_env(
     return env
 
 
-def _run_bash(script: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_bash(
+    script: str,
+    env: dict[str, str],
+    *,
+    bash_bin: str = "bash",
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["bash", "-c", script],
+        [bash_bin, "-c", script],
         env=env,
+        cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,
         check=False,
@@ -869,3 +903,305 @@ class TestPipedToBashStdinExecution:
         assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
         assert res.stdout == "SOURCED_OK"
         assert not Path(env["STUB_CURL_LOG"]).exists()
+
+
+class TestReviewRegressionEdgeCases:
+    """Regression coverage for PR #123 review findings (including macOS /bin/bash 3.2)."""
+
+    @pytest.mark.parametrize("bash_bin", BASH_INTERPRETERS)
+    def test_path_promotion_when_all_bin_dirs_already_present(
+        self, tmp_path: Path, bash_bin: str
+    ) -> None:
+        """Finding #1: empty `missing=()` during USER_MODE_BIN_DIR promotion on Bash 3.2 `set -u`."""
+        env = _sandbox_env(tmp_path, create_homebrew=True, bash_bin=bash_bin)
+        hb_bin = Path(env["USER_MODE_HOMEBREW_PREFIX"]) / "bin"
+        home = Path(env["HOME"]).resolve()
+        runner_1 = Path(env["RUNNER_HOMES"].split()[0])
+        env["RUNNER_HOMES"] = str(runner_1)
+
+        # Every bin_dirs entry (including real /opt/homebrew/bin if present on host) is already
+        # in .path, so missing=() is empty while hb_bin is NOT at position 0.
+        all_entries = [
+            "/usr/local/bin",
+            str(home / ".local" / "bin"),
+            str(home / ".bun" / "bin"),
+        ]
+        if Path("/opt/homebrew/bin").is_dir():
+            all_entries.append("/opt/homebrew/bin")
+        all_entries.extend(["/usr/bin", "/bin", str(hb_bin)])
+        (runner_1 / ".path").write_text(":".join(all_entries) + "\n")
+
+        cmd = f'source "{PROVISION}"; {_override_pins()}main --user-mode --doctor-prereqs-only'
+        first = _run_bash(cmd, env, bash_bin=bash_bin)
+        assert first.returncode == 0, f"stdout={first.stdout}\nstderr={first.stderr}"
+        assert f"(promoted {hb_bin})" in first.stdout
+
+        updated_entries = (runner_1 / ".path").read_text().strip().split(":")
+        assert updated_entries[0] == str(hb_bin), updated_entries
+        assert updated_entries.count(str(hb_bin)) == 1, updated_entries
+
+        second = _run_bash(cmd, env, bash_bin=bash_bin)
+        assert second.returncode == 0, f"stdout={second.stdout}\nstderr={second.stderr}"
+        assert f"updated {runner_1 / '.path'}" not in second.stdout
+        assert (runner_1 / ".path").read_text().strip().split(":") == updated_entries
+
+    @pytest.mark.parametrize("bash_bin", BASH_INTERPRETERS)
+    @pytest.mark.parametrize("use_homebrew", [True, False])
+    def test_user_mode_bin_already_first_is_not_demoted_when_other_bin_dirs_missing(
+        self, tmp_path: Path, bash_bin: str, use_homebrew: bool
+    ) -> None:
+        """Finding #2: USER_MODE_BIN_DIR at index 0 must stay at index 0 when missing != ()."""
+        env = _sandbox_env(tmp_path, create_homebrew=use_homebrew, bash_bin=bash_bin)
+        hb_prefix = Path(env["USER_MODE_HOMEBREW_PREFIX"])
+        home = Path(env["HOME"]).resolve()
+        expected_bin = (hb_prefix / "bin") if use_homebrew else (home / ".local" / "bin")
+        runner_1 = Path(env["RUNNER_HOMES"].split()[0])
+        env["RUNNER_HOMES"] = str(runner_1)
+
+        # Put stale shadowing binaries in the other bin dir that `missing` will add:
+        # - when use_homebrew=True: stale binaries in ~/.local/bin (which is missing from .path);
+        # - when use_homebrew=False: stale binaries in a read-only Homebrew prefix returned by
+        #   homebrew_prefix() (which is missing from .path).
+        extra_override = ""
+        if use_homebrew:
+            shadow_dir = home / ".local" / "bin"
+            shadow_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            ro_hb = tmp_path / "ro-system-homebrew"
+            shadow_dir = ro_hb / "bin"
+            shadow_dir.mkdir(parents=True, exist_ok=True)
+            extra_override = f'homebrew_prefix() {{ printf "%s" "{ro_hb}"; }}; '
+        for tool in ("deno", "archgate", "superman"):
+            stale = shadow_dir / tool
+            stale.write_text("#!/bin/sh\nexit 1\n")
+            stale.chmod(0o755)
+
+        # .path ALREADY starts with expected_bin, while other bin_dirs are missing!
+        (runner_1 / ".path").write_text(f"{expected_bin}:/usr/bin:/bin\n")
+
+        cmd = (
+            f'source "{PROVISION}"; {_override_pins()}{extra_override}'
+            "main --user-mode --doctor-prereqs-only"
+        )
+        first = _run_bash(cmd, env, bash_bin=bash_bin)
+        assert first.returncode == 0, f"stdout={first.stdout}\nstderr={first.stderr}"
+
+        entries = (runner_1 / ".path").read_text().strip().split(":")
+        assert entries[0] == str(expected_bin), entries
+        assert entries.count(str(expected_bin)) == 1, entries
+        assert str(shadow_dir) in entries
+        assert entries.index(str(expected_bin)) < entries.index(str(shadow_dir))
+
+        second = _run_bash(cmd, env, bash_bin=bash_bin)
+        assert second.returncode == 0, f"stdout={second.stdout}\nstderr={second.stderr}"
+        assert f"updated {runner_1 / '.path'}" not in second.stdout
+        assert (runner_1 / ".path").read_text().strip().split(":") == entries
+
+    @pytest.mark.parametrize("bash_bin", BASH_INTERPRETERS)
+    def test_glob_metacharacters_in_runner_path_do_not_pathname_expand(
+        self, tmp_path: Path, bash_bin: str
+    ) -> None:
+        """Finding #3: `*`, `?`, and `[...]` in `.path` entries must not expand against cwd."""
+        env = _sandbox_env(tmp_path, create_homebrew=True, bash_bin=bash_bin)
+        runner_1 = Path(env["RUNNER_HOMES"].split()[0])
+        env["RUNNER_HOMES"] = str(runner_1)
+
+        decoy_cwd = tmp_path / "decoy-cwd"
+        decoy_cwd.mkdir()
+        (decoy_cwd / "glob_expanded_a").write_text("")
+        (decoy_cwd / "glob_expanded_b").write_text("")
+        (tmp_path / "bracket1").mkdir()
+        (tmp_path / "bracket2").mkdir()
+
+        wild_star = "glob*"
+        wild_bracket = f"{tmp_path}/bracket[12]"
+        (runner_1 / ".path").write_text(f"{wild_star}:{wild_bracket}:/usr/bin:/bin\n")
+
+        res = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}main --user-mode --doctor-prereqs-only',
+            env,
+            bash_bin=bash_bin,
+            cwd=decoy_cwd,
+        )
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        entries = (runner_1 / ".path").read_text().strip().split(":")
+        assert wild_star in entries, entries
+        assert wild_bracket in entries, entries
+        assert "glob_expanded_a" not in entries
+        assert f"{tmp_path}/bracket1" not in entries
+
+    @pytest.mark.parametrize("bash_bin", BASH_INTERPRETERS)
+    def test_verify_user_mode_runner_path_ignores_directories_and_fails_closed(
+        self, tmp_path: Path, bash_bin: str
+    ) -> None:
+        """Finding #4: directories named after tools are skipped; missing/shadowed files fail closed."""
+        env = _sandbox_env(tmp_path, create_homebrew=True, bash_bin=bash_bin)
+        hb_bin = Path(env["USER_MODE_HOMEBREW_PREFIX"]) / "bin"
+        runner_1 = Path(env["RUNNER_HOMES"].split()[0])
+        env["RUNNER_HOMES"] = str(runner_1)
+
+        setup = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}main --user-mode --doctor-prereqs-only',
+            env,
+            bash_bin=bash_bin,
+        )
+        assert setup.returncode == 0, setup.stderr
+
+        # 1. A directory named `deno` earlier on .path must NOT be treated as an executable binary.
+        dir_with_subdir = tmp_path / "dir-with-deno-subdir"
+        (dir_with_subdir / "deno").mkdir(parents=True)
+        (runner_1 / ".path").write_text(f"{dir_with_subdir}:{hb_bin}:/usr/bin:/bin\n")
+        ok_subdir = _run_bash(
+            f'source "{PROVISION}"; parse_args --user-mode; configure_user_mode; '
+            "verify_deno_runnable",
+            env,
+            bash_bin=bash_bin,
+        )
+        assert ok_subdir.returncode == 0, f"stdout={ok_subdir.stdout}\nstderr={ok_subdir.stderr}"
+
+        # 2. An executable FILE named `deno` earlier on .path must fail closed.
+        shadow_bin = tmp_path / "shadow-file-bin"
+        shadow_bin.mkdir()
+        (shadow_bin / "deno").write_text("#!/bin/sh\necho 'deno 2.9.9'\n")
+        (shadow_bin / "deno").chmod(0o755)
+        (runner_1 / ".path").write_text(f"{shadow_bin}:{hb_bin}:/usr/bin:/bin\n")
+        bad_shadow = _run_bash(
+            f'source "{PROVISION}"; parse_args --user-mode; configure_user_mode; '
+            f'verify_user_mode_runner_path "{hb_bin}" "deno" "{hb_bin / "deno"}"',
+            env,
+            bash_bin=bash_bin,
+        )
+        assert bad_shadow.returncode != 0
+        assert "resolves deno to" in bad_shadow.stdout
+
+        # 3. No executable file matching `deno` anywhere in .path (`resolved=""`) must fail closed.
+        (hb_bin / "deno").unlink()
+        (runner_1 / ".path").write_text(f"{dir_with_subdir}:{hb_bin}:/usr/bin:/bin\n")
+        bad_empty = _run_bash(
+            f'source "{PROVISION}"; parse_args --user-mode; configure_user_mode; '
+            f'verify_user_mode_runner_path "{hb_bin}" "deno" "{hb_bin / "deno"}"',
+            env,
+            bash_bin=bash_bin,
+        )
+        assert bad_empty.returncode != 0
+        assert "does not resolve deno to an executable file" in bad_empty.stdout
+
+    def test_verify_user_mode_superman_tree_checks_src_dir_and_entrypoint_mode_and_owner(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding #5: $tree_dir/src and $tree_dir/src/main.ts mode/owner are verified."""
+        env = _sandbox_env(tmp_path, create_homebrew=True)
+        hb_prefix = Path(env["USER_MODE_HOMEBREW_PREFIX"])
+        setup = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}main --user-mode --doctor-prereqs-only',
+            env,
+        )
+        assert setup.returncode == 0, setup.stderr
+
+        tree_dir = hb_prefix / "lib" / "superman" / f"superman-{PINNED_SUPERMAN_COMMIT}"
+        src_dir = tree_dir / "src"
+        main_ts = src_dir / "main.ts"
+
+        # 1. World-writable $tree_dir/src (0o777) must fail closed.
+        src_dir.chmod(0o777)
+        bad_src_dir = _run_bash(
+            f'source "{PROVISION}"; parse_args --user-mode; configure_user_mode; '
+            "verify_superman_runnable",
+            env,
+        )
+        assert bad_src_dir.returncode != 0
+        assert "writable by every user" in bad_src_dir.stdout
+        src_dir.chmod(0o755)
+
+        # 2. World-writable $tree_dir/src/main.ts (0o666) must fail closed.
+        main_ts.chmod(0o666)
+        bad_main_mode = _run_bash(
+            f'source "{PROVISION}"; parse_args --user-mode; configure_user_mode; '
+            "verify_superman_runnable",
+            env,
+        )
+        assert bad_main_mode.returncode != 0
+        assert "world-writable" in bad_main_mode.stdout
+        main_ts.chmod(0o644)
+
+        # 3. Foreign-owned $tree_dir/src/main.ts must fail closed.
+        foreign_main_env = dict(
+            env,
+            STUB_BINARY_OWNER_TARGET=str(main_ts),
+            STUB_BINARY_OWNER="otheruser",
+        )
+        bad_main_owner = _run_bash(
+            f'source "{PROVISION}"; parse_args --user-mode; configure_user_mode; '
+            "verify_superman_runnable",
+            foreign_main_env,
+        )
+        assert bad_main_owner.returncode != 0
+        assert "owned by 'otheruser', expected runner user or current user" in bad_main_owner.stdout
+
+    def test_homebrew_bin_usable_but_lib_unusable_falls_back_to_dot_local(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding #6: usable /opt/homebrew/bin with root-owned/unwritable /opt/homebrew/lib falls back."""
+        env = _sandbox_env(tmp_path, create_homebrew=True)
+        hb_lib = Path(env["USER_MODE_HOMEBREW_PREFIX"]) / "lib"
+        home_resolved = Path(env["HOME"]).resolve()
+
+        root_lib_env = dict(
+            env,
+            STUB_DIR_OWNER_TARGET=str(hb_lib),
+            STUB_DIR_OWNER_TARGET_REAL=str(hb_lib.resolve()),
+            STUB_DIR_OWNER="root",
+        )
+        res_owner = _run_bash(f'source "{PROVISION}"; select_user_mode_prefix', root_lib_env)
+        assert res_owner.returncode == 0, res_owner.stderr
+        assert res_owner.stdout == str(home_resolved / ".local")
+
+        if os.geteuid() != 0:
+            hb_lib.chmod(0o555)
+            try:
+                res_ro = _run_bash(f'source "{PROVISION}"; select_user_mode_prefix', env)
+                assert res_ro.returncode == 0, res_ro.stderr
+                assert res_ro.stdout == str(home_resolved / ".local")
+            finally:
+                hb_lib.chmod(0o755)
+
+    def test_auto_discovery_under_home_skips_foreign_owned_runner_dir(self, tmp_path: Path) -> None:
+        """Finding #7: auto-discovered $HOME/actions-runner* skips foreign-owned dirs in --user-mode."""
+        env = _sandbox_env(tmp_path, create_homebrew=True)
+        runner_1, runner_2 = (Path(p) for p in env["RUNNER_HOMES"].split())
+        env["RUNNER_HOMES"] = ""
+        env["STUB_DIR_OWNER_TARGET"] = str(runner_2)
+        env["STUB_DIR_OWNER_TARGET_REAL"] = str(runner_2.resolve())
+        env["STUB_DIR_OWNER"] = "otheruser"
+
+        res = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}main --user-mode --doctor-prereqs-only',
+            env,
+        )
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        assert (runner_1 / ".env").is_file()
+        assert not (runner_2 / ".env").exists()
+        assert not Path(env["STUB_SUDO_LOG"]).exists()
+
+    @pytest.mark.parametrize("bash_bin", BASH_INTERPRETERS)
+    def test_symlinked_home_does_not_duplicate_dot_local_bin_in_runner_path(
+        self, tmp_path: Path, bash_bin: str
+    ) -> None:
+        """Finding #8: symlinked $HOME canonicalizes cleanly without duplicating .local/bin."""
+        env = _sandbox_env(tmp_path, create_homebrew=False, bash_bin=bash_bin)
+        real_home = Path(env["HOME"]).resolve()
+        sym_home = tmp_path / "symlinked-home"
+        sym_home.symlink_to(real_home)
+        env["HOME"] = str(sym_home)
+        runner_1 = sym_home / "actions-runner-1"
+        env["RUNNER_HOMES"] = str(runner_1)
+
+        res = _run_bash(
+            f'source "{PROVISION}"; {_override_pins()}main --user-mode --doctor-prereqs-only',
+            env,
+            bash_bin=bash_bin,
+        )
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+        entries = (runner_1 / ".path").read_text().strip().split(":")
+        local_bin_entries = [e for e in entries if e.endswith("/.local/bin")]
+        assert local_bin_entries == [str(real_home / ".local" / "bin")], entries
