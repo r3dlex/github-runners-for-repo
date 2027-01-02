@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import yaml
+
 from tools.check_pr_link import check, find_issue_number
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -102,5 +104,45 @@ def test_pr_issue_link_workflow_uses_stdlib_without_pip_install() -> None:
     workflow = PR_ISSUE_LINK_WORKFLOW.read_text()
     assert "pip install" not in workflow
     assert "-m pip" not in workflow
-    assert workflow.count("run: python tools/check_pr_link.py") == 4
+    assert workflow.count("run: python tools/check_pr_link.py") == 1
+    assert workflow.count("run: uv run python tools/check_pr_link.py") == 3
     assert workflow.count("name: Determine referenced issue state") == 4
+
+
+def test_pr_issue_link_self_hosted_jobs_use_uv_python() -> None:
+    workflow = yaml.safe_load(PR_ISSUE_LINK_WORKFLOW.read_text())
+    for job_id in (
+        "_pr-issue-link-self-hosted",
+        "_pr-issue-link-overflow-gcp-run",
+        "_pr-issue-link-overflow-gcp-vm",
+    ):
+        steps = workflow["jobs"][job_id]["steps"]
+        uses = [step.get("uses") for step in steps]
+        runs = [step.get("run", "") for step in steps]
+        assert "actions/setup-python@v5" not in uses
+        assert "astral-sh/setup-uv@v4" in uses
+        assert "uv python install 3.12" in runs
+        assert "uv sync --frozen --python 3.12" in runs
+        assert "uv run python tools/check_pr_link.py" in runs
+        state = next(step for step in steps if step.get("id") == "state")
+        assert "uv run python - <<'PY' > /tmp/issue_state.txt" in state["run"]
+
+
+def test_self_hosted_setup_python_requires_interpreter_guard() -> None:
+    """Self-hosted setup-python is allowed only behind interpreter detection."""
+    guard = "steps.interpreter.outputs.present == 'false'"
+    offenders = []
+    for path in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        workflow = yaml.safe_load(path.read_text())
+        for job_id, job in (workflow.get("jobs") or {}).items():
+            runs_on = job.get("runs-on") or []
+            if isinstance(runs_on, str):
+                runs_on = [runs_on]
+            if "self-hosted" not in runs_on:
+                continue
+            for step in job.get("steps") or []:
+                if step.get("uses") != "actions/setup-python@v5":
+                    continue
+                if step.get("if") != guard:
+                    offenders.append(f"{path.name}:{job_id}")
+    assert offenders == []
