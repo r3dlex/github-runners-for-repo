@@ -35,7 +35,7 @@ jobs:
       - name: Verify the registry contract
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 tools/check_ci_base_job_registry.py --image ghcr.io/${{ github.repository_owner }}/ci-base-job:v0.1.0
+        run: python3 tools/check_ci_base_job_registry.py --image ghcr.io/${{ github.repository_owner }}/ci-base-job:v0.1.1
 
   smoke:
     needs: preflight
@@ -46,7 +46,7 @@ jobs:
       run:
         shell: sh
     container:
-      image: ghcr.io/${{ github.repository_owner }}/ci-base-job:v0.1.0
+      image: ghcr.io/${{ github.repository_owner }}/ci-base-job:v0.1.1
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -60,6 +60,7 @@ jobs:
           test "$(id -u)" -eq 0
           command -v tail
           test -z "${CI_IMAGE_PROFILE:-}"
+          test "${ARCHGATE_BIN:-}" = /usr/local/bin/archgate && test -x "$ARCHGATE_BIN"
           for tool in git gh node pnpm uv deno lefthook trivy biome archgate; do
             command -v "$tool"
           done

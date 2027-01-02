@@ -33,7 +33,9 @@ PROVISION = ROOT / "github_runners_for_repo" / "scripts" / "provision-host.sh"
 COLIMA_DOCKERFILE = ROOT / "scripts" / "colima-ci" / "Dockerfile"
 COLIMA_ENTRYPOINT = ROOT / "scripts" / "colima-ci" / "colima-entrypoint.sh"
 CI_BASE_DOCKERFILE = ROOT / "scripts" / "ci-images" / "profiles" / "base" / "Dockerfile"
+CI_BASE_JOB_DOCKERFILE = ROOT / "scripts" / "ci-images" / "job-profiles" / "base" / "Dockerfile"
 PROFILES_ROOT = ROOT / "scripts" / "ci-images" / "profiles"
+JOB_PROFILES_ROOT = ROOT / "scripts" / "ci-images" / "job-profiles"
 
 ARCHGATE_VERSION = "0.63.0"
 NODE_VERSION = "26.15.1"
@@ -393,30 +395,40 @@ class TestPinnedArchgateAndNodeAnchors:
         assert res.stdout == NODE_ARCHIVE_SHA256[platform]
 
     def test_pins_match_the_ci_images(self) -> None:
-        """provision-host.sh, colima-ci and the ci-base profile agree."""
+        """provision-host.sh, colima-ci, ci-base, and ci-base-job agree."""
         colima = COLIMA_DOCKERFILE.read_text()
-        ci_base = CI_BASE_DOCKERFILE.read_text()
         assert f"ARG ARCHGATE_VERSION={ARCHGATE_VERSION}" in colima
         assert f"ARCHGATE_SHA256={ARCHGATE_ARCHIVE_SHA256['linux-x64']}" in colima
         assert f"ARG NODE_VERSION={NODE_VERSION}" in colima
         assert f"NODE_SHA256={NODE_ARCHIVE_SHA256['linux-x64']}" in colima
-        assert f"ARG ARCHGATE_VERSION={ARCHGATE_VERSION}" in ci_base
-        assert f"ARCHGATE_SHA256_AMD64={ARCHGATE_ARCHIVE_SHA256['linux-x64']}" in ci_base
-        assert f"ARCHGATE_SHA256_ARM64={ARCHGATE_ARCHIVE_SHA256['linux-arm64']}" in ci_base
-        assert f"NODE_SHA256_AMD64={NODE_ARCHIVE_SHA256['linux-x64']}" in ci_base
-        assert f"NODE_SHA256_ARM64={NODE_ARCHIVE_SHA256['linux-arm64']}" in ci_base
+        for base_dockerfile in (CI_BASE_DOCKERFILE, CI_BASE_JOB_DOCKERFILE):
+            base_text = base_dockerfile.read_text()
+            assert f"ARG ARCHGATE_VERSION={ARCHGATE_VERSION}" in base_text
+            assert f"ARCHGATE_SHA256_AMD64={ARCHGATE_ARCHIVE_SHA256['linux-x64']}" in base_text
+            assert f"ARCHGATE_SHA256_ARM64={ARCHGATE_ARCHIVE_SHA256['linux-arm64']}" in base_text
+            assert f"NODE_SHA256_AMD64={NODE_ARCHIVE_SHA256['linux-x64']}" in base_text
+            assert f"NODE_SHA256_ARM64={NODE_ARCHIVE_SHA256['linux-arm64']}" in base_text
 
     def test_images_export_archgate_bin_at_runtime(self) -> None:
-        colima = COLIMA_DOCKERFILE.read_text()
-        assert "ARCHGATE_BIN=/usr/local/bin/archgate" in colima
-        assert 'test -x "$ARCHGATE_BIN"' in colima
-        ci_base = CI_BASE_DOCKERFILE.read_text()
-        assert "ARCHGATE_BIN=/usr/local/bin/archgate" in ci_base
-        assert 'test -x "$ARCHGATE_BIN"' in ci_base
-        # Derived profiles inherit the base ENV; none may unset it.
-        for profile in ("node-deno", "python", "rust-go"):
-            derived = (PROFILES_ROOT / profile / "Dockerfile").read_text()
-            assert "ARCHGATE_BIN=" not in derived
+        for root_dockerfile in (
+            COLIMA_DOCKERFILE,
+            CI_BASE_DOCKERFILE,
+            CI_BASE_JOB_DOCKERFILE,
+        ):
+            text = root_dockerfile.read_text()
+            assert "ARCHGATE_BIN=/usr/local/bin/archgate" in text, root_dockerfile
+            assert 'test -x "$ARCHGATE_BIN"' in text, root_dockerfile
+
+        runner_dockerfiles = sorted(PROFILES_ROOT.glob("*/Dockerfile"))
+        job_dockerfiles = sorted(JOB_PROFILES_ROOT.glob("*/Dockerfile"))
+        assert CI_BASE_DOCKERFILE in runner_dockerfiles
+        assert CI_BASE_JOB_DOCKERFILE in job_dockerfiles
+
+        # Derived profiles in either family inherit the base ENV; none may unset it.
+        for dockerfile_path in (*runner_dockerfiles, *job_dockerfiles):
+            if dockerfile_path in (CI_BASE_DOCKERFILE, CI_BASE_JOB_DOCKERFILE):
+                continue
+            assert "ARCHGATE_BIN=" not in dockerfile_path.read_text(), dockerfile_path
 
 
 class TestEnsureArchgate:

@@ -35,7 +35,7 @@ jobs:
       contents: read
       packages: read
     container:
-      image: ghcr.io/${{ github.repository_owner }}/ci-base-job:v0.1.0
+      image: ghcr.io/${{ github.repository_owner }}/ci-base-job:v0.1.1
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
