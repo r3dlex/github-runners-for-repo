@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import shutil
@@ -81,6 +82,9 @@ printf '%s\\n' "$url" >> "$STUB_CURL_LOG"
 case "$url" in
   *denoland/deno/releases/download/*)
     cat "$STUB_DENO_ZIP" > "$out"
+    ;;
+  *archgate*)
+    cat "$STUB_ARCHGATE_TAR" > "$out"
     ;;
   */archive/*.tar.gz)
     cat "$STUB_SUPERMAN_TAR" > "$out"
@@ -214,6 +218,20 @@ def _make_superman_tar(tmp_path: Path, commit: str = PINNED_SUPERMAN_COMMIT) -> 
     return tar_path, _sha256_bytes(tar_path.read_bytes())
 
 
+def _make_archgate_tar(tmp_path: Path, version: str = "0.63.0") -> tuple[Path, str, str]:
+    """A fake reviewed Archgate release archive with one `archgate` member."""
+    archgate_script = (
+        f'#!/bin/sh\nprintf "archgate {version} (superman-reviewed)\\n"\nexit 0\n'
+    ).encode()
+    tar_path = tmp_path / "archgate-fixture.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        info = tarfile.TarInfo("archgate")
+        info.size = len(archgate_script)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(archgate_script))
+    return tar_path, _sha256_bytes(tar_path.read_bytes()), _sha256_bytes(archgate_script)
+
+
 def _sandbox_env(
     tmp_path: Path,
     *,
@@ -271,6 +289,7 @@ def _sandbox_env(
 
     deno_zip, deno_zip_sha, deno_bin_sha = _make_deno_zip(tmp_path)
     sup_tar, sup_tar_sha = _make_superman_tar(tmp_path)
+    ag_tar, ag_tar_sha, ag_bin_sha = _make_archgate_tar(tmp_path)
 
     env = os.environ.copy()
     env.update(
@@ -279,6 +298,7 @@ def _sandbox_env(
             "HOME": str(home),
             "PROVISION_SUDO": "env",
             "DENO_INSTALL_PATH": str(root_bin / "deno"),
+            "ARCHGATE_INSTALL_PATH": str(root_bin / "archgate"),
             "SUPERMAN_INSTALL_PATH": str(root_bin / "superman"),
             "SUPERMAN_INSTALL_ROOT": str(root_lib),
             "RUNNER_HOMES": str(runner_home),
@@ -290,6 +310,9 @@ def _sandbox_env(
             "STUB_DENO_BIN_SHA256": deno_bin_sha,
             "STUB_SUPERMAN_TAR": str(sup_tar),
             "STUB_SUPERMAN_TAR_SHA256": sup_tar_sha,
+            "STUB_ARCHGATE_TAR": str(ag_tar),
+            "STUB_ARCHGATE_TAR_SHA256": ag_tar_sha,
+            "STUB_ARCHGATE_BIN_SHA256": ag_bin_sha,
             "STUB_ROOT_BIN_DIR": str(root_bin),
             "STUB_ROOT_BIN_DIR_REAL": str(root_bin.resolve()),
             "STUB_ROOT_LIB_PARENT_DIR": str(root_lib_parent),
@@ -303,6 +326,7 @@ def _sandbox_env(
     )
     env.pop("SUPERMAN_APP_KEY_PATH", None)
     env.pop("SUPERMAN_DENO_BIN", None)
+    env.pop("ARCHGATE_BIN", None)
     return env
 
 
@@ -321,6 +345,8 @@ def _override_pins() -> str:
         'deno_expected_sha256() { printf "%s" "$STUB_DENO_ZIP_SHA256"; }; '
         'deno_binary_sha256() { printf "%s" "$STUB_DENO_BIN_SHA256"; }; '
         'superman_recorded_source_sha256() { printf "%s" "$STUB_SUPERMAN_TAR_SHA256"; }; '
+        'archgate_expected_sha256() { printf "%s" "$STUB_ARCHGATE_TAR_SHA256"; }; '
+        'archgate_binary_sha256() { printf "%s" "$STUB_ARCHGATE_BIN_SHA256"; }; '
     )
 
 
@@ -357,6 +383,8 @@ class TestPinnedToolAssetsParity:
         assert f"ARG SUPERMAN_COMMIT={PINNED_SUPERMAN_COMMIT}" in dockerfile
         assert f"ARG SUPERMAN_SOURCE_SHA256={PINNED_SUPERMAN_SOURCE_SHA256}" in dockerfile
         assert "SUPERMAN_DENO_BIN=/usr/local/bin/deno" in dockerfile
+        assert "ARCHGATE_BIN=/usr/local/bin/archgate" in dockerfile
+        assert 'test -x "$ARCHGATE_BIN"' in dockerfile
         assert "ARG TSRS_SHA256=" in dockerfile
         assert "ARG TSRS_LINUX_X64_SHA256=" in dockerfile
         assert "npm install" not in dockerfile
@@ -456,23 +484,30 @@ class TestEnsureDenoAndSuperman:
         assert first.returncode == 0, f"stdout={first.stdout}\nstderr={first.stderr}"
 
         deno_bin = Path(env["DENO_INSTALL_PATH"])
+        archgate_bin = Path(env["ARCHGATE_INSTALL_PATH"])
         superman_bin = Path(env["SUPERMAN_INSTALL_PATH"])
         runner_env = Path(env["RUNNER_HOMES"]) / ".env"
 
         assert deno_bin.is_file() and os.access(deno_bin, os.X_OK)
+        assert archgate_bin.is_file() and os.access(archgate_bin, os.X_OK)
         assert superman_bin.is_file() and os.access(superman_bin, os.X_OK)
-        assert runner_env.read_text() == f"SUPERMAN_DENO_BIN={deno_bin}\n"
+        assert runner_env.read_text() == (
+            f"SUPERMAN_DENO_BIN={deno_bin}\nARCHGATE_BIN={archgate_bin}\n"
+        )
 
         downloads = Path(env["STUB_CURL_LOG"]).read_text().splitlines()
         assert any(url.endswith(f"v{DENO_VERSION}/deno-{expected_target}.zip") for url in downloads)
         assert any(url.endswith(f"/archive/{PINNED_SUPERMAN_COMMIT}.tar.gz") for url in downloads)
+        assert any("archgate" in url and url.endswith(".tar.gz") for url in downloads)
 
-        # Second run must not re-download either archive and must not duplicate .env lines.
+        # Second run must not re-download any archive and must not duplicate .env lines.
         Path(env["STUB_CURL_LOG"]).write_text("")
         second = _run_bash(cmd, env)
         assert second.returncode == 0, f"stdout={second.stdout}\nstderr={second.stderr}"
         assert Path(env["STUB_CURL_LOG"]).read_text() == ""
-        assert runner_env.read_text() == f"SUPERMAN_DENO_BIN={deno_bin}\n"
+        assert runner_env.read_text() == (
+            f"SUPERMAN_DENO_BIN={deno_bin}\nARCHGATE_BIN={archgate_bin}\n"
+        )
 
     def test_node_fallback_extracts_deno_zip_when_unzip_and_python_are_absent(
         self, tmp_path: Path
@@ -667,6 +702,7 @@ class TestEnsureDenoAndSuperman:
             "LANG=C.UTF-8\n"
             f"  export \t SUPERMAN_APP_KEY_PATH  = {secret_key_path}\n"
             "  export   SUPERMAN_DENO_BIN = /old/deno\n"
+            "  export   ARCHGATE_BIN = /old/archgate\n"
             "CUSTOM_FLAG=1\n"
         )
         env_file.chmod(0o600)
@@ -685,6 +721,7 @@ class TestEnsureDenoAndSuperman:
         assert written == [
             "LANG=C.UTF-8",
             f"SUPERMAN_DENO_BIN={env['DENO_INSTALL_PATH']}",
+            f"ARCHGATE_BIN={env['ARCHGATE_INSTALL_PATH']}",
             "CUSTOM_FLAG=1",
         ]
 
@@ -725,7 +762,10 @@ class TestEnsureDenoAndSuperman:
             "  ok: true,\n"
             "  status: 200,\n"
             "  arrayBuffer: async () => {\n"
-            '    const src = String(url).endsWith(".zip") ? process.env.STUB_DENO_ZIP : process.env.STUB_SUPERMAN_TAR;\n'
+            "    const s = String(url);\n"
+            '    const src = s.includes("archgate") ? process.env.STUB_ARCHGATE_TAR\n'
+            '      : s.endsWith(".zip") ? process.env.STUB_DENO_ZIP\n'
+            "      : process.env.STUB_SUPERMAN_TAR;\n"
             "    const b = fs.readFileSync(src);\n"
             "    return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);\n"
             "  },\n"
@@ -736,12 +776,13 @@ class TestEnsureDenoAndSuperman:
         res = _run_bash(
             f'source "{PROVISION}"; {_override_pins()}'
             f'uname_s="Linux"; uname_m="aarch64"; DEFAULT_JOB_PATH="{job_path}"; '
-            "ensure_deno; ensure_superman",
+            "ensure_deno; ensure_superman; ensure_archgate",
             env,
         )
         assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
         assert Path(env["DENO_INSTALL_PATH"]).is_file()
         assert Path(env["SUPERMAN_INSTALL_PATH"]).is_file()
+        assert Path(env["ARCHGATE_INSTALL_PATH"]).is_file()
 
     def test_symlinked_install_dir_and_unprotected_superman_parent_fail_closed(
         self, tmp_path: Path
@@ -806,7 +847,10 @@ class TestEnsureDenoAndSuperman:
         assert "executable by every user on this host" in res.stdout
         for rdir in (runner_a, runner_b):
             env_file = rdir / ".env"
-            assert env_file.read_text() == f"SUPERMAN_DENO_BIN={env['DENO_INSTALL_PATH']}\n"
+            assert env_file.read_text() == (
+                f"SUPERMAN_DENO_BIN={env['DENO_INSTALL_PATH']}\n"
+                f"ARCHGATE_BIN={env['ARCHGATE_INSTALL_PATH']}\n"
+            )
             assert (env_file.stat().st_mode & 0o777) == 0o600
 
     def test_colima_entrypoint_scrubs_reused_volume_env_and_unsets_app_key(
@@ -833,6 +877,7 @@ class TestEnsureDenoAndSuperman:
             "FOO=bar\n"
             f"  export\tSUPERMAN_APP_KEY_PATH = {secret_val}\n"
             "SUPERMAN_DENO_BIN = /stale/deno\n"
+            "ARCHGATE_BIN = /stale/archgate\n"
         )
         env_file.chmod(0o600)
 
@@ -841,6 +886,7 @@ class TestEnsureDenoAndSuperman:
             {
                 "RUNNER_ROOT": str(runner_root),
                 "SUPERMAN_DENO_BIN": "/usr/local/bin/deno",
+                "ARCHGATE_BIN": "/usr/local/bin/archgate",
                 "SUPERMAN_APP_KEY_PATH": secret_val,
             }
         )
@@ -858,6 +904,7 @@ class TestEnsureDenoAndSuperman:
         assert env_file.read_text().splitlines() == [
             "FOO=bar",
             "SUPERMAN_DENO_BIN=/usr/local/bin/deno",
+            "ARCHGATE_BIN=/usr/local/bin/archgate",
         ]
         assert (runner_root / "observed").read_text() == "APP_KEY=UNSET\nARGS=\n"
 

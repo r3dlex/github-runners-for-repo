@@ -191,10 +191,12 @@ User runs `gh-runners provision`  (optionally `--non-interactive`)
     │
     └─► provision-host.sh
         ├─ resolve_tool_dirs  → the tool user, npm prefix and PATH
-        ├─ Linux:  NodeSource (Node/npm) → pipx → GitHub CLI
+        ├─ Linux:  pinned nodejs.org Node 26.15.1 archive (Node/npm) → pipx → GitHub CLI
         │          macOS:  Homebrew  (Node/npm) → pipx → Homebrew gh
-        ├─ uv, bun, archgate  → install user-local tools & atomically update
-        │                       shell rc + each runner's `.path` file
+        ├─ uv, bun, archgate  → install tools & atomically update shell rc
+        │                       + each runner's `.path` file (archgate: the
+        │                       reviewed 0.63.0 release archive, SHA-256-verified, to
+        │                       /usr/local/bin/archgate with ARCHGATE_BIN in the runner `.env`)
         └─ verify_gh_runnable → run `gh` as the runner user under the
                                 default job PATH
 ```

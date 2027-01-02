@@ -2,10 +2,13 @@
 """Flag missing runner tooling and required env-var presence.
 
 The heartbeat already checks git/node/python3. Superman and the x64 image
-contract also need pnpm 12.29.0, biome, tsrs, trivy, Deno, `superman`, and
-(on Linux x64) the Python `jsonschema` package. `SUPERMAN_DENO_BIN` is checked
-for presence in the job environment and, when the job does not export it,
-in the runner `.env` file. The check reports presence only and never prints
+contract also need pnpm 12.29.0, biome, tsrs, trivy, Deno, `superman`,
+`archgate`, and (on Linux x64) the Python `jsonschema` package. `node`
+has to report the pinned major 26 (issue #116: a linux-x64 runner passed
+this check with Node 22 and failed `superman doctor` — expected major 26 —
+right after). `SUPERMAN_DENO_BIN` and `ARCHGATE_BIN` are checked
+for presence in the job environment and, when the job does not export
+them, in the runner `.env` file. The check reports presence only and never prints
 values. Runners and CI jobs must carry no GitHub App private key
 (`SUPERMAN_APP_KEY_PATH`); if a legacy runner still defines it prior to the
 Superman ticket 185 rollout, a value-free warning is emitted instead of
@@ -36,8 +39,9 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 PNPM_VERSION = "12.29.0"
-X64_TOOLS = ("pnpm", "biome", "tsrs", "trivy", "deno", "superman")
-PRESENCE_ENV_VARS = ("SUPERMAN_DENO_BIN",)
+NODE_MAJOR = "26"
+X64_TOOLS = ("pnpm", "biome", "tsrs", "trivy", "deno", "superman", "archgate")
+PRESENCE_ENV_VARS = ("SUPERMAN_DENO_BIN", "ARCHGATE_BIN")
 LEGACY_SECRET_ENV_VARS = ("SUPERMAN_APP_KEY_PATH",)
 LINUX_X64_TIER = "linux-x64"
 
@@ -100,6 +104,35 @@ def check_jsonschema_import(
         return f"python jsonschema import failed: {error}"
     if completed.returncode != 0:
         return "python jsonschema is not importable"
+    return None
+
+
+def check_node_major(
+    *,
+    expected: str = NODE_MAJOR,
+    run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    which: Callable[[str], str | None] | None = None,
+) -> str | None:
+    path = _which("node", which)
+    if path is None:
+        return "node is not on PATH"
+    runner = run if run is not None else subprocess.run
+    try:
+        completed = runner(
+            ["node", "--version"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return f"node --version failed: {error}"
+    version = (completed.stdout or "").strip()
+    if completed.returncode != 0:
+        return "node --version failed"
+    major = version.lstrip("v").split(".", 1)[0]
+    if major != expected:
+        return f"node major {major} does not match {expected} (node {version!r})"
     return None
 
 
@@ -172,6 +205,9 @@ def evaluate_tier(
     pnpm_error = check_pnpm_version(which=which, run=run)
     if pnpm_error:
         errors.append(pnpm_error)
+    node_error = check_node_major(which=which, run=run)
+    if node_error:
+        errors.append(node_error)
     for tool in X64_TOOLS:
         if tool == "pnpm":
             continue
@@ -221,8 +257,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not errors:
         print(
             "linux-x64 tooling OK "
-            f"(pnpm {PNPM_VERSION}, biome, tsrs, trivy, deno, superman, jsonschema, "
-            "SUPERMAN_DENO_BIN present)"
+            f"(pnpm {PNPM_VERSION}, node major {NODE_MAJOR}, biome, tsrs, trivy, deno, "
+            "superman, archgate, jsonschema, SUPERMAN_DENO_BIN, ARCHGATE_BIN present)"
         )
         return 0
     for error in errors:

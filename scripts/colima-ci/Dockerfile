@@ -182,10 +182,12 @@ USER runner
 ENV HOME=/home/runner \
     NPM_CONFIG_PREFIX=/home/runner/.npm \
     SUPERMAN_DENO_BIN=/usr/local/bin/deno \
+    ARCHGATE_BIN=/usr/local/bin/archgate \
     PATH=/home/runner/.local/bin:/home/runner/.npm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN test "$(id -u)" -eq 1001 \
     && test -x "$SUPERMAN_DENO_BIN" \
+    && test -x "$ARCHGATE_BIN" \
     && test -z "${SUPERMAN_APP_KEY_PATH:-}" \
     && test ! -w /usr/local/bin \
     && test ! -w /usr/local/lib \

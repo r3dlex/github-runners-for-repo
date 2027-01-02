@@ -19,11 +19,11 @@ jobs:
       # archgate-runtime: bundled
       #
       # Linux/ARM64 has no upstream archgate release binary. The
-      # self-hosted runner host provisioning script builds the native
-      # binary from source and installs it to $HOME/.archgate/bin/archgate,
-      # which is on the runner's PATH (see the runner's .path file).
-      # For other platforms the official setup-action downloads the
-      # platform binary into the same location.
+      # self-hosted runner host provisioning script installs the
+      # org-published, SHA-256-verified linux/arm64 release to
+      # /usr/local/bin/archgate on the default job PATH (and sets
+      # ARCHGATE_BIN in the runner .env). For other platforms the
+      # official setup-action downloads the upstream release binary.
       - name: Setup archgate
         if: runner.os != 'Linux' || runner.arch == 'X64'
         uses: archgate/setup-action@v1

@@ -222,10 +222,12 @@ RUN chmod 0755 /usr/local/bin/entrypoint.sh
 USER runner
 ENV HOME=/home/runner \
     NPM_CONFIG_PREFIX=/home/runner/.npm \
+    ARCHGATE_BIN=/usr/local/bin/archgate \
     PATH=/home/runner/.local/bin:/home/runner/.npm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # Fail the image build if the runtime identity or any required tool is absent.
 RUN test "$(id -u)" -eq 1001 \
+    && test -x "$ARCHGATE_BIN" \
     && command -v git \
     && command -v gh \
     && command -v node \
