@@ -30,7 +30,7 @@ The four runner `linux/arm64` profile builds have passed locally.
 
 ## Versions and tags
 
-Each profile's `VERSION` file is the source of truth; all five start at `0.1.0`.
+Each profile's `VERSION` file is the source of truth; all five started at `0.1.0` (`ci-base-job` is at `0.1.1`).
 The build does not query Git tags or guess a version from the registry.
 `build.sh` takes `all`, `job-all`, `combined-all`, `base`, `base-job`,
 `node-deno`, `python`, or `rust-go`. Local `all` remains the default and
@@ -126,7 +126,7 @@ local validation does not require a digest-pinned base.
 The workflow is intentionally outside the hybrid self-hosted/overflow lanes and
 must never run on a self-hosted runner. Push publishing reads
 `scripts/ci-images/PUBLISH_PROFILE`; its initial `base-job` value selects only that
-profile, publishing `ci-base-job:v0.1.0` and then `latest` without selecting or
+profile, publishing `ci-base-job:v0.1.1` (keeping the initial `ci-base-job:v0.1.0` tag immutable) and then `latest` without selecting or
 republishing the four ARCH-007 runner profiles. Changing that selection is a reviewed
 source change with deliberate `VERSION` bumps. Publishing and each validation platform
 leg have a 30-minute cap, so larger selections must be timed or split.

@@ -607,12 +607,12 @@ def test_base_job_publishes_as_an_independent_root_profile() -> None:
         )
         inspects = inspects_of(lines)
         assert len(inspects) == 1
-        assert "ci-base-job:v0.1.0" in inspects[0]
+        assert "ci-base-job:v0.1.1" in inspects[0]
         assert not any("ci-base:v0.1.0" in line for line in inspects)
         creates = creates_of(lines)
         assert len(creates) == 1
         assert "ci-base-job:latest" in creates[0]
-        assert "ci-base-job:v0.1.0" in creates[0]
+        assert "ci-base-job:v0.1.1" in creates[0]
 
 
 def test_combined_all_builds_runner_and_job_families() -> None:
@@ -699,7 +699,7 @@ def test_combined_publish_validates_source_before_any_registry_work() -> None:
 def test_base_job_existing_tag_uses_the_independent_version_script() -> None:
     with tempfile.TemporaryDirectory() as temporary:
         executable, log = fake_docker(Path(temporary))
-        existing = f"{REGISTRY}/{NAMESPACE}/ci-base-job:v0.1.0"
+        existing = f"{REGISTRY}/{NAMESPACE}/ci-base-job:v0.1.1"
         result = run_fake_build(executable, log, "1", profile="base-job", existing=existing)
         assert result.returncode != 0
         assert "bash scripts/ci-images/version.sh base-job patch --write" in result.stderr

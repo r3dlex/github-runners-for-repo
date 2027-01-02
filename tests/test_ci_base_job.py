@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import tempfile
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE_ROOT = ROOT / "scripts" / "ci-images"
@@ -31,29 +33,63 @@ def dockerfile_logical_lines(text: str) -> list[str]:
     logical: list[str] = []
     current = ""
     for raw in text.splitlines():
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
+        if raw.lstrip(" \t").startswith("#"):
             continue
-        if stripped[-1:] == chr(92):
-            current += stripped[:-1] + " "
-        else:
-            logical.append((current + stripped).strip())
+        if not raw.strip(" \t"):
+            if current:
+                logical.append(current.strip(" \t"))
+                current = ""
+            continue
+        rstripped = raw.rstrip(" \t")
+        trailing_backslashes = len(rstripped) - len(rstripped.rstrip("\\"))
+        continues = (trailing_backslashes % 2) == 1
+        segment = rstripped[:-1] if continues else rstripped
+        if not current:
+            segment = segment.lstrip(" \t")
+        current += segment
+        if not continues:
+            logical.append(current.strip(" \t"))
             current = ""
     if current:
-        logical.append(current.strip())
+        logical.append(current.strip(" \t"))
     return logical
 
 
 def dockerfile_env_assignments(text: str) -> list[tuple[str, str]]:
     assignments: list[tuple[str, str]] = []
     for line in dockerfile_logical_lines(text):
-        if not line.startswith("ENV "):
+        match = re.match(r"^ENV[ \t]+(.+)$", line, re.IGNORECASE)
+        if not match:
             continue
-        for token in shlex.split(line[4:]):
-            key, sep, value = token.partition("=")
-            assert sep == "=", f"expected ENV KEY=VALUE form, got {line!r}"
+        rest = match.group(1).strip(" \t")
+        first_word = rest.split(None, 1)[0]
+        if "=" in first_word:
+            for token in shlex.split(rest):
+                key, sep, value = token.partition("=")
+                assert sep == "=" and key, f"expected ENV KEY=VALUE form, got {line!r}"
+                assignments.append((key, value))
+        else:
+            parts = re.split(r"[ \t]+", rest, maxsplit=1)
+            assert len(parts) == 2 and parts[0], (
+                f"expected ENV KEY=VALUE or ENV KEY VALUE form, got {line!r}"
+            )
+            key, raw_value = parts
+            tokens = shlex.split(raw_value)
+            value = tokens[0] if len(tokens) == 1 else raw_value
             assignments.append((key, value))
     return assignments
+
+
+def final_run_clauses(text: str) -> list[str]:
+    final_run = next(
+        line
+        for line in reversed(dockerfile_logical_lines(text))
+        if re.match(r"^RUN[ \t]+", line, re.IGNORECASE)
+    )
+    assert ";" not in final_run
+    assert "||" not in final_run
+    body = re.sub(r"^RUN[ \t]+", "", final_run, count=1, flags=re.IGNORECASE)
+    return [clause.strip() for clause in body.split("&&")]
 
 
 def toolchain_block(text: str, end_marker: str) -> list[str]:
@@ -114,21 +150,69 @@ def test_job_image_exports_archgate_bin_runtime_env_contract() -> None:
     assert install_line < user_line < env_line < final_run_line
 
     final_run = next(
-        line for line in reversed(dockerfile_logical_lines(job)) if line.startswith("RUN ")
+        line
+        for line in reversed(dockerfile_logical_lines(job))
+        if re.match(r"^RUN[ \t]+", line, re.IGNORECASE)
     )
     assert ";" not in final_run
-    clauses = [clause.strip() for clause in final_run.removeprefix("RUN ").split("&&")]
+    assert "||" not in final_run
+    clauses = final_run_clauses(job)
     assert 'test "$(id -u)" -eq 0' in clauses
     assert 'test -x "$ARCHGATE_BIN"' in clauses
     assert "command -v tail" in clauses
     assert "command -v archgate" in clauses
 
 
+def test_dockerfile_helpers_handle_env_edge_cases_and_reject_or_in_final_run() -> None:
+    sample = "\n".join(
+        [
+            "FROM ubuntu:24.04",
+            '  env\tALPHA=one\tBETA="two words" \\   ',
+            "    # comment inside continuation",
+            "\tGAMMA=/usr/local/\\",
+            "bin/archgate",
+            r"ENV ESCAPED_EVEN=trailing\\ ",
+            "RUN echo not-part-of-env",
+            "ENV ESCAPED_ODD=keep\\\\\\\t",
+            "  NEXT_KEY=after-escaped-backslash",
+            'Env\tLEGACY_QUOTED\t"/opt/archgate bin"',
+            "ENV LEGACY_UNQUOTED plain value",
+            "ENV BLANK_TERMINATED=ok \\",
+            "",
+            "RUN test -x /usr/local/bin/archgate && command -v tail",
+        ]
+    )
+    assert dockerfile_env_assignments(sample) == [
+        ("ALPHA", "one"),
+        ("BETA", "two words"),
+        ("GAMMA", "/usr/local/bin/archgate"),
+        ("ESCAPED_EVEN", "trailing\\"),
+        ("ESCAPED_ODD", "keep\\"),
+        ("NEXT_KEY", "after-escaped-backslash"),
+        ("LEGACY_QUOTED", "/opt/archgate bin"),
+        ("LEGACY_UNQUOTED", "plain value"),
+        ("BLANK_TERMINATED", "ok"),
+    ]
+    assert final_run_clauses(sample) == [
+        "test -x /usr/local/bin/archgate",
+        "command -v tail",
+    ]
+
+    with pytest.raises(AssertionError):
+        dockerfile_env_assignments("ENV MISSING_VALUE\n")
+    with pytest.raises(AssertionError):
+        dockerfile_env_assignments("ENV GOOD=1 BADTOKEN\n")
+    with pytest.raises(AssertionError):
+        final_run_clauses('RUN test "$(id -u)" -eq 0 || true && test -x "$ARCHGATE_BIN"\n')
+    with pytest.raises(AssertionError):
+        final_run_clauses('RUN test "$(id -u)" -eq 0; test -x "$ARCHGATE_BIN"\n')
+
+
 def test_job_version_script_uses_the_independent_job_tree() -> None:
-    assert JOB_VERSION.read_text() == "0.1.0\n"
+    assert JOB_VERSION.read_text() == "0.1.1\n"
     result = run_command("bash", str(VERSION_SCRIPT), "base-job")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "v0.1.0"
+    assert result.stdout.strip() == "v0.1.1"
 
     with tempfile.TemporaryDirectory() as temporary:
         copied = Path(temporary) / "ci-images"
@@ -136,8 +220,8 @@ def test_job_version_script_uses_the_independent_job_tree() -> None:
         script = copied / "version.sh"
         result = run_command("bash", str(script), "base-job", "patch", "--write")
         assert result.returncode == 0, result.stderr
-        assert result.stdout.strip() == "v0.1.1"
-        assert (copied / "job-profiles" / "base" / "VERSION").read_text() == "0.1.1\n"
+        assert result.stdout.strip() == "v0.1.2"
+        assert (copied / "job-profiles" / "base" / "VERSION").read_text() == "0.1.2\n"
         assert (copied / "profiles" / "base" / "VERSION").read_text() == "0.1.0\n"
 
 
@@ -184,6 +268,7 @@ def test_manual_hosted_pilot_contract() -> None:
         "GITHUB_PATH",
         "GITHUB_WORKSPACE",
         "command -v tail",
+        'test "${ARCHGATE_BIN:-}" = /usr/local/bin/archgate && test -x "$ARCHGATE_BIN"',
         "timeout-minutes: 15",
         "needs: preflight",
         "Verify the registry contract",
@@ -199,6 +284,12 @@ def test_manual_hosted_pilot_contract() -> None:
 
     assert f"image: ghcr.io/{owner_expression}/{tag}" in text
     assert f"--image ghcr.io/{owner_expression}/{tag}" in text
+    assert text.index("Verify the image contract") < text.index(
+        'test "${ARCHGATE_BIN:-}" = /usr/local/bin/archgate && test -x "$ARCHGATE_BIN"'
+    )
+    assert text.index(
+        'test "${ARCHGATE_BIN:-}" = /usr/local/bin/archgate && test -x "$ARCHGATE_BIN"'
+    ) < text.index("actions/setup-node@v4")
     assert text.index("Verify the image contract") < text.index("actions/setup-node@v4")
     assert text.index("Verify the image contract") < text.index("actions/setup-python@v5")
     assert text.index("\n  preflight:") < text.index("\n  smoke:")
@@ -207,9 +298,11 @@ def test_manual_hosted_pilot_contract() -> None:
 
 def test_combined_standard_documents_consumers_and_limits() -> None:
     guide = GUIDE.read_text()
+    tag = f"ci-base-job:v{JOB_VERSION.read_text().strip()}"
     for required in (
         "without requiring Superman initialization",
         "ci-base-job",
+        tag,
         "ubuntu-24.04-arm",
         "matching sets, not ordered fallback lists",
         "macOS remains native",
