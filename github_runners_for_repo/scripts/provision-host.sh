@@ -145,8 +145,10 @@ NPM_PREFIX="${NPM_PREFIX:-}"
 # the install is reproducible and a tampered archive never reaches
 # /usr/local/bin. ARCHGATE_VERSION=latest is refused — a release named
 # at install time has no recorded digest.
+ARCHGATE_INSTALL_PATH_EXPLICIT="${ARCHGATE_INSTALL_PATH:+1}"
 ARCHGATE_VERSION="${ARCHGATE_VERSION-v0.63.0}"
 ARCHGATE_INSTALL_PATH="${ARCHGATE_INSTALL_PATH:-/usr/local/bin/archgate}"
+DEFAULT_ARCHGATE_INSTALL_PATH="$ARCHGATE_INSTALL_PATH"
 # Where the GitHub CLI is installed and which release is installed. The
 # release is PINNED: the sha256 of the asset is recorded in this file and
 # the download is verified against it, so the install is reproducible and
@@ -166,7 +168,9 @@ GH_VERSION="${GH_VERSION:-v2.103.3}"
 # verified before installation, and SUPERMAN_DENO_BIN is written to each
 # runner home's .env file (never SUPERMAN_APP_KEY_PATH — CI jobs must carry
 # no secrets).
+DENO_INSTALL_PATH_EXPLICIT="${DENO_INSTALL_PATH:+1}"
 DENO_INSTALL_PATH="${DENO_INSTALL_PATH:-/usr/local/bin/deno}"
+DEFAULT_DENO_INSTALL_PATH="$DENO_INSTALL_PATH"
 DENO_VERSION="${DENO_VERSION:-v2.9.9}"
 
 # Pinned Superman CLI source archive and startup-neutralized launcher on the
@@ -174,11 +178,20 @@ DENO_VERSION="${DENO_VERSION:-v2.9.9}"
 # hex commit SHA paired with a recorded (or explicitly supplied 64-hex)
 # SUPERMAN_SOURCE_SHA256; mutable refs such as latest, main or HEAD are
 # refused before any download.
+SUPERMAN_INSTALL_PATH_EXPLICIT="${SUPERMAN_INSTALL_PATH:+1}"
+SUPERMAN_INSTALL_ROOT_EXPLICIT="${SUPERMAN_INSTALL_ROOT:+1}"
 SUPERMAN_INSTALL_PATH="${SUPERMAN_INSTALL_PATH:-/usr/local/bin/superman}"
 SUPERMAN_INSTALL_ROOT="${SUPERMAN_INSTALL_ROOT:-/usr/local/lib/superman}"
+DEFAULT_SUPERMAN_INSTALL_PATH="$SUPERMAN_INSTALL_PATH"
+DEFAULT_SUPERMAN_INSTALL_ROOT="$SUPERMAN_INSTALL_ROOT"
 SUPERMAN_REPO="${SUPERMAN_REPO:-r3dlex/superman}"
 SUPERMAN_COMMIT="${SUPERMAN_COMMIT:-6505e6b9400bc2c8fa5f8edb4c7deb2f7650a846}"
 SUPERMAN_SOURCE_SHA256="${SUPERMAN_SOURCE_SHA256:-}"
+
+# Candidate Homebrew prefix inspected by --user-mode on macOS. Defaults to
+# Apple silicon Homebrew (/opt/homebrew); tests override it so sandbox runs
+# never touch the host's real /opt/homebrew.
+USER_MODE_HOMEBREW_PREFIX="${USER_MODE_HOMEBREW_PREFIX:-/opt/homebrew}"
 
 # The runner homes on this host, as ABSOLUTE paths, separated by spaces.
 # Same knob as install-disk-cleanup.sh uses, so an operator points both
@@ -210,6 +223,7 @@ PROVISION_SUDO="${PROVISION_SUDO:-sudo}"
 if [ "$(id -u)" -eq 0 ] && [ "$PROVISION_SUDO" = "sudo" ]; then
   PROVISION_SUDO=""
 fi
+DEFAULT_PROVISION_SUDO="$PROVISION_SUDO"
 
 # Whether the escalation may prompt for a password. The documented flow is
 # a watched invocation, so the default is interactive and a missing
@@ -218,6 +232,10 @@ fi
 # hanging on a prompt.
 NON_INTERACTIVE=0
 DOCTOR_PREREQS_ONLY=0
+USER_MODE=0
+USER_MODE_APPLIED=0
+USER_MODE_PREFIX=""
+USER_MODE_BIN_DIR=""
 
 # Whether the escalation command is a real sudo. The flags that belong to
 # sudo are only passed to it: a pinned escalation command — the tests pin
@@ -227,7 +245,7 @@ is_sudo() {
 }
 
 usage() {
-  log "usage: $0 [--non-interactive] [--doctor-prereqs-only]"
+  log "usage: $0 [--non-interactive] [--doctor-prereqs-only] [--user-mode]"
   log "  --non-interactive      the privileged steps must not prompt for a password;"
   log "                         a missing password fails the provisioning instead"
   log "                         of hanging on a prompt"
@@ -235,14 +253,22 @@ usage() {
   log "                         (SUPERMAN_DENO_BIN), the reviewed Archgate"
   log "                         0.63.0 (ARCHGATE_BIN), and pinned superman on"
   log "                         PATH"
+  log "  --user-mode            macOS (Darwin) only: provision without sudo into a"
+  log "                         user-owned prefix (/opt/homebrew/bin when writable,"
+  log "                         otherwise ~/.local/bin) instead of root-owned"
+  log "                         /usr/local"
 }
 
 parse_args() {
+  NON_INTERACTIVE=0
+  DOCTOR_PREREQS_ONLY=0
+  USER_MODE=0
   local arg
   for arg in "$@"; do
     case "$arg" in
       --non-interactive) NON_INTERACTIVE=1 ;;
       --doctor-prereqs-only) DOCTOR_PREREQS_ONLY=1 ;;
+      --user-mode) USER_MODE=1 ;;
       -h | --help)
         usage
         exit 0
@@ -264,6 +290,10 @@ parse_args() {
 # the shell reported "-E: command not found" every time the script ran as
 # root — which is how `gh-runners provision` is normally run.
 run_privileged() {
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    log "ERROR: --user-mode runs without sudo (refusing privileged command: ${1:-})"
+    return 1
+  fi
   if [ -n "$PROVISION_SUDO" ]; then
     if is_sudo "$PROVISION_SUDO"; then
       if [ "$NON_INTERACTIVE" = "1" ]; then
@@ -346,11 +376,15 @@ resolve_tool_dirs() {
   local user home prefix
   TOOL_USER="$(id -un)"
   TOOL_HOME="$HOME"
-  if user="$(runner_user)" && [ -n "$user" ]; then
-    if home="$(user_home "$user")" && [ -n "$home" ]; then
-      TOOL_USER="$user"
-      TOOL_HOME="$home"
+  if [ "${USER_MODE:-0}" != "1" ]; then
+    if user="$(runner_user)" && [ -n "$user" ]; then
+      if home="$(user_home "$user")" && [ -n "$home" ]; then
+        TOOL_USER="$user"
+        TOOL_HOME="$home"
+      fi
     fi
+  elif [ -z "$TOOL_HOME" ]; then
+    TOOL_HOME="$(user_home "$TOOL_USER" 2>/dev/null || true)"
   fi
   # The npm prefix belongs to the tool user as well: `npm install -g`
   # runs as that user, and the prefix is where it writes. It defaults
@@ -364,8 +398,17 @@ resolve_tool_dirs() {
     "$TOOL_HOME/.bun/bin"
     "$NPM_PREFIX/bin"
   )
+  if [ "${USER_MODE:-0}" = "1" ] && [ -n "${USER_MODE_BIN_DIR:-}" ]; then
+    case ":$(IFS=:; echo "${USER_BIN_DIRS[*]}"):" in
+      *":${USER_MODE_BIN_DIR}:"*) ;;
+      *) USER_BIN_DIRS=("$USER_MODE_BIN_DIR" "${USER_BIN_DIRS[@]}") ;;
+    esac
+  fi
   if prefix="$(homebrew_prefix)"; then
-    USER_BIN_DIRS+=("$prefix/bin")
+    case ":$(IFS=:; echo "${USER_BIN_DIRS[*]}"):" in
+      *":${prefix}/bin:"*) ;;
+      *) USER_BIN_DIRS+=("$prefix/bin") ;;
+    esac
   fi
   TOOL_PATH="$(IFS=:; echo "${USER_BIN_DIRS[*]}")"
 }
@@ -401,8 +444,7 @@ ensure_user_path_in_shell_rc() {
 path_file_has() {
   local path_file="$1" fragment="$2"
   grep -Fxq -- "$fragment" "$path_file" 2>/dev/null && return 0
-  printf '%s' ":$(tr '\n' ':' <"$path_file" 2>/dev/null):" |
-    grep -Fq -- ":${fragment}:" && return 0
+  grep -Fq -- ":${fragment}:" <<<":$(tr '\n' ':' <"$path_file" 2>/dev/null):" && return 0
   return 1
 }
 
@@ -530,14 +572,40 @@ ensure_user_path_in_runner() {
         bin_dirs+=("$prefix/bin")
       fi
     fi
+    if [ "${USER_MODE:-0}" = "1" ] && [ -n "${USER_MODE_BIN_DIR:-}" ]; then
+      local existing_bin
+      local -a reordered=("$USER_MODE_BIN_DIR")
+      for existing_bin in "${bin_dirs[@]}"; do
+        [ "$existing_bin" = "$USER_MODE_BIN_DIR" ] || reordered+=("$existing_bin")
+      done
+      bin_dirs=("${reordered[@]}")
+    fi
     current="$(cat "$path_file" 2>/dev/null || true)"
     missing=()
     for d in "${bin_dirs[@]}"; do
       path_file_has "$path_file" "$d" || missing+=("$d")
     done
-    if [ "${#missing[@]}" -gt 0 ]; then
+    local promote_user_bin=""
+    if [ "${USER_MODE:-0}" = "1" ] && [ -n "${USER_MODE_BIN_DIR:-}" ]; then
+      local folded_curr
+      folded_curr="$(printf '%s' "$current" | tr '\n' ':')"
+      folded_curr="${folded_curr#:}"
+      folded_curr="${folded_curr%:}"
+      if [ "${folded_curr%%:*}" != "$USER_MODE_BIN_DIR" ]; then
+        promote_user_bin="$USER_MODE_BIN_DIR"
+      fi
+    fi
+    if [ "${#missing[@]}" -gt 0 ] || [ -n "$promote_user_bin" ]; then
       local prepend
-      prepend="$(IFS=:; echo "${missing[*]}")"
+      if [ -n "$promote_user_bin" ]; then
+        local -a prepend_dirs=("$promote_user_bin")
+        for d in "${missing[@]}"; do
+          [ "$d" = "$promote_user_bin" ] || prepend_dirs+=("$d")
+        done
+        prepend="$(IFS=:; echo "${prepend_dirs[*]}")"
+      else
+        prepend="$(IFS=:; echo "${missing[*]}")"
+      fi
 
       # Written to a temporary file in the SAME directory and renamed into
       # place, as the owner of the runner home. A truncate-in-place hands
@@ -551,12 +619,28 @@ ensure_user_path_in_runner() {
           folded=$(printf "%s" "$2" | tr "\n" ":")
           folded=${folded%:}
           folded=${folded#:}
+          if [ -n "$4" ] && [ -n "$folded" ]; then
+            cleaned=""
+            old_ifs="$IFS"
+            IFS=":"
+            for seg in $folded; do
+              [ -n "$seg" ] || continue
+              [ "$seg" = "$4" ] && continue
+              if [ -n "$cleaned" ]; then
+                cleaned="${cleaned}:${seg}"
+              else
+                cleaned="$seg"
+              fi
+            done
+            IFS="$old_ifs"
+            folded="$cleaned"
+          fi
           if [ -n "$folded" ]; then
             printf "%s:%s\n" "$1" "$folded" > "$3"
           else
             printf "%s\n" "$1" > "$3"
           fi
-        ' sh "$prepend" "$current" "$tmp_file"; then
+        ' sh "$prepend" "$current" "$tmp_file" "$promote_user_bin"; then
         log "ERROR: could not write $tmp_file as $owner; leaving $path_file untouched"
         rm -f "$tmp_file" 2>/dev/null || true
         continue
@@ -566,7 +650,11 @@ ensure_user_path_in_runner() {
         rm -f "$tmp_file" 2>/dev/null || true
         continue
       fi
-      log "updated $path_file (added $(IFS=,; echo "${missing[*]}"))"
+      if [ "${#missing[@]}" -gt 0 ]; then
+        log "updated $path_file (added $(IFS=,; echo "${missing[*]}"))"
+      else
+        log "updated $path_file (promoted $promote_user_bin)"
+      fi
     fi
   done < <(runner_home_dirs)
 }
@@ -1566,33 +1654,38 @@ install_archgate_release() {
   fi
 
   install_dir="$(dirname "$ARCHGATE_INSTALL_PATH")"
-  if ! run_privileged mkdir -p -m 0755 "$install_dir"; then
+  if ! ensure_install_dir "$install_dir"; then
     log "ERROR: could not create $install_dir"
     return 1
   fi
-  if ! assert_dir_root_protected "$install_dir" "$ARCHGATE_INSTALL_PATH"; then
-    log "ERROR: Archgate was not installed into a root-protected directory"
+  if ! assert_install_dir_protected "$install_dir" "$ARCHGATE_INSTALL_PATH"; then
+    if [ "${USER_MODE:-0}" = "1" ]; then
+      log "ERROR: Archgate was not installed into a user-protected directory"
+    else
+      log "ERROR: Archgate was not installed into a root-protected directory"
+    fi
     return 1
   fi
   staged="${ARCHGATE_INSTALL_PATH}.new.$$"
-  if ! run_privileged install -m 0755 "$binary" "$staged"; then
+  if ! run_install_write install -m 0755 "$binary" "$staged"; then
     log "ERROR: could not stage archgate to $staged"
-    run_privileged rm -f "$staged" || true
+    run_install_write rm -f "$staged" || true
     return 1
   fi
-  if ! run_privileged mv -f "$staged" "$ARCHGATE_INSTALL_PATH"; then
+  if ! run_install_write mv -f "$staged" "$ARCHGATE_INSTALL_PATH"; then
     log "ERROR: could not install archgate to $ARCHGATE_INSTALL_PATH"
-    run_privileged rm -f "$staged" || true
+    run_install_write rm -f "$staged" || true
     return 1
   fi
 }
 
 # Install the reviewed, SHA-256-verified Archgate release binary at
-# /usr/local/bin/archgate (root-owned, 0755, on the default job PATH) so
+# /usr/local/bin/archgate (root-owned, 0755, on the default job PATH) — or
+# in the selected user-owned prefix on macOS --user-mode — so
 # `superman doctor` and the ARCHGATE_BIN-asserting gate suites find it.
 # A legacy user-local ~/.archgate/bin/archgate from the pre-pin
 # provisioning is left in place (never deleted), but ARCHGATE_BIN always
-# names the reviewed host-wide binary.
+# names the reviewed binary.
 ensure_archgate() {
   local version platform url tmpdir previous_exit_trap
   if ! version="$(archgate_version)"; then
@@ -1611,7 +1704,7 @@ ensure_archgate() {
   fi
 
   if [ -e "$ARCHGATE_INSTALL_PATH" ] || [ -L "$ARCHGATE_INSTALL_PATH" ]; then
-    if ! assert_dir_root_protected "$(dirname "$ARCHGATE_INSTALL_PATH")" "$ARCHGATE_INSTALL_PATH"; then
+    if ! assert_install_dir_protected "$(dirname "$ARCHGATE_INSTALL_PATH")" "$ARCHGATE_INSTALL_PATH"; then
       exit 1
     fi
     if [ ! -L "$ARCHGATE_INSTALL_PATH" ] && archgate_file_matches_pin "$version" "$platform"; then
@@ -1683,6 +1776,10 @@ as_user() {
   if [ "$invoking" = "$user" ]; then
     "$@"
     return
+  fi
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    log "ERROR: --user-mode runs without sudo and cannot switch from $invoking to $user"
+    return 2
   fi
 
   if [ "$(id -u)" -eq 0 ]; then
@@ -1921,6 +2018,11 @@ runner_home_dirs() {
   while IFS= read -r parent; do
     [ -n "$parent" ] || continue
     for dir in "$parent"/*/actions-runner*; do
+      if [ "${USER_MODE:-0}" = "1" ] && [ -d "$dir" ]; then
+        local scanned_owner
+        scanned_owner="$(dir_owner "$dir")"
+        [ "$scanned_owner" = "$(id -un)" ] || continue
+      fi
       emit_runner_dir "$dir"
     done
   done < <(home_parents)
@@ -2490,20 +2592,364 @@ assert_dir_root_protected() {
   log "verified: $dir is owned by root and is not writable by anyone but root"
 }
 
+# True when a directory exists (not a symlink), is not world-writable, is
+# writable by the current user, and is owned by the current user or a non-root
+# runner user. Used by --user-mode to decide whether Homebrew's /opt/homebrew
+# prefix is usable without sudo before falling back to ~/.local.
+user_mode_dir_usable() {
+  local raw_dir="$1" dir mode other_bit owner invoking r_owner
+  [ ! -L "$raw_dir" ] && [ -d "$raw_dir" ] && [ -w "$raw_dir" ] || return 1
+  dir="$( (cd "$raw_dir" 2>/dev/null && pwd -P) || printf '%s' "$raw_dir" )"
+  mode="$(path_mode "$dir")"
+  [ -n "$mode" ] || return 1
+  mode="${mode: -3}"
+  other_bit="${mode:2:1}"
+  case "$other_bit" in
+    2 | 3 | 6 | 7) return 1 ;;
+  esac
+  owner="$(path_owner "$dir")"
+  invoking="$(id -un)"
+  if [ -n "$owner" ] && [ "$owner" = "$invoking" ]; then
+    return 0
+  fi
+  while IFS= read -r r_owner; do
+    [ -n "$r_owner" ] || continue
+    [ "$(id -u "$r_owner" 2>/dev/null || true)" = "0" ] && continue
+    if [ "$owner" = "$r_owner" ]; then
+      return 0
+    fi
+  done < <(runner_home_owners)
+  return 1
+}
+
+# Select the user-owned install prefix for --user-mode on macOS:
+#   1. Homebrew's /opt/homebrew (overridable via USER_MODE_HOMEBREW_PREFIX in
+#      tests) when <prefix>/bin exists and is writable/user-owned (and
+#      <prefix>/lib, or <prefix> when lib does not yet exist, is likewise
+#      writable/user-owned for the superman source tree);
+#   2. otherwise <user-home>/.local (~/.local/bin and ~/.local/lib/superman).
+select_user_mode_prefix() {
+  local hb_prefix="${USER_MODE_HOMEBREW_PREFIX:-/opt/homebrew}"
+  local base_home=""
+  if user_mode_dir_usable "$hb_prefix/bin"; then
+    if [ -e "$hb_prefix/lib" ] || [ -L "$hb_prefix/lib" ]; then
+      if user_mode_dir_usable "$hb_prefix/lib"; then
+        printf '%s' "${hb_prefix%/}"
+        return 0
+      fi
+    elif user_mode_dir_usable "$hb_prefix"; then
+      printf '%s' "${hb_prefix%/}"
+      return 0
+    fi
+  fi
+  base_home="${HOME:-}"
+  if [ -z "$base_home" ]; then
+    base_home="$(user_home "$(id -un)" 2>/dev/null || true)"
+  fi
+  case "$base_home" in
+    /*)
+      printf '%s/.local' "${base_home%/}"
+      return 0
+      ;;
+  esac
+  log_stderr "ERROR: cannot determine an absolute user home directory for --user-mode prefix"
+  return 1
+}
+
+# Validate and apply --user-mode settings. Default mode is untouched unless a
+# previous configure_user_mode call in the same shell session had enabled user
+# mode, in which case default paths are restored.
+configure_user_mode() {
+  if [ "${USER_MODE:-0}" != "1" ]; then
+    if [ "${USER_MODE_APPLIED:-0}" = "1" ]; then
+      USER_MODE_APPLIED=0
+      USER_MODE_PREFIX=""
+      USER_MODE_BIN_DIR=""
+      PROVISION_SUDO="$DEFAULT_PROVISION_SUDO"
+      if [ -z "${ARCHGATE_INSTALL_PATH_EXPLICIT:-}" ]; then
+        ARCHGATE_INSTALL_PATH="$DEFAULT_ARCHGATE_INSTALL_PATH"
+      fi
+      if [ -z "${DENO_INSTALL_PATH_EXPLICIT:-}" ]; then
+        DENO_INSTALL_PATH="$DEFAULT_DENO_INSTALL_PATH"
+      fi
+      if [ -z "${SUPERMAN_INSTALL_PATH_EXPLICIT:-}" ]; then
+        SUPERMAN_INSTALL_PATH="$DEFAULT_SUPERMAN_INSTALL_PATH"
+      fi
+      if [ -z "${SUPERMAN_INSTALL_ROOT_EXPLICIT:-}" ]; then
+        SUPERMAN_INSTALL_ROOT="$DEFAULT_SUPERMAN_INSTALL_ROOT"
+      fi
+    fi
+    return 0
+  fi
+
+  if [ "$uname_s" != "Darwin" ]; then
+    log "ERROR: --user-mode is only supported on macOS (Darwin), not '$uname_s'"
+    exit 1
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    log "ERROR: --user-mode must run as a non-root user without sudo (current uid is 0)"
+    exit 1
+  fi
+
+  PROVISION_SUDO=""
+  if ! USER_MODE_PREFIX="$(select_user_mode_prefix)"; then
+    exit 1
+  fi
+  USER_MODE_BIN_DIR="${USER_MODE_PREFIX}/bin"
+  if [ -z "${ARCHGATE_INSTALL_PATH_EXPLICIT:-}" ] &&
+    [ "$ARCHGATE_INSTALL_PATH" = "$DEFAULT_ARCHGATE_INSTALL_PATH" ]; then
+    ARCHGATE_INSTALL_PATH="${USER_MODE_BIN_DIR}/archgate"
+  fi
+  if [ -z "${DENO_INSTALL_PATH_EXPLICIT:-}" ] &&
+    [ "$DENO_INSTALL_PATH" = "$DEFAULT_DENO_INSTALL_PATH" ]; then
+    DENO_INSTALL_PATH="${USER_MODE_BIN_DIR}/deno"
+  fi
+  if [ -z "${SUPERMAN_INSTALL_PATH_EXPLICIT:-}" ] &&
+    [ "$SUPERMAN_INSTALL_PATH" = "$DEFAULT_SUPERMAN_INSTALL_PATH" ]; then
+    SUPERMAN_INSTALL_PATH="${USER_MODE_BIN_DIR}/superman"
+  fi
+  if [ -z "${SUPERMAN_INSTALL_ROOT_EXPLICIT:-}" ] &&
+    [ "$SUPERMAN_INSTALL_ROOT" = "$DEFAULT_SUPERMAN_INSTALL_ROOT" ]; then
+    SUPERMAN_INSTALL_ROOT="${USER_MODE_PREFIX}/lib/superman"
+  fi
+  USER_MODE_APPLIED=1
+  log "user mode enabled (no sudo): prefix=${USER_MODE_PREFIX}, bin=${USER_MODE_BIN_DIR}"
+}
+
+# Assert that a directory holding a --user-mode tool is not a symlink, is not
+# world-writable, and is owned by the runner user or the current user.
+# Group-writable (0775) is permitted because Apple silicon Homebrew uses
+# 0775 (<owner>:admin) on /opt/homebrew/bin and /opt/homebrew/lib.
+assert_dir_user_protected() {
+  local raw_dir="$1" label="$2" dir mode owner invoking other_bit matched=0 r_owner
+  if [ -L "$raw_dir" ]; then
+    log "ERROR: $raw_dir is a symlink; refusing to install $label through a symlinked directory"
+    return 1
+  fi
+  if [ -d "$raw_dir" ]; then
+    dir="$( (cd "$raw_dir" 2>/dev/null && pwd -P) || printf '%s' "$raw_dir" )"
+  else
+    dir="$raw_dir"
+  fi
+  mode="$(path_mode "$dir")"
+  if [ -z "$mode" ]; then
+    log "ERROR: could not read the mode of $dir"
+    log "ERROR: the directory that holds $label could not be checked"
+    return 1
+  fi
+  mode="${mode: -3}"
+  other_bit="${mode:2:1}"
+  case "$other_bit" in
+    2 | 3 | 6 | 7)
+      log "ERROR: $dir is writable by every user on this host"
+      log "ERROR: any local account could replace $label"
+      return 1
+      ;;
+  esac
+  owner="$(path_owner "$dir")"
+  invoking="$(id -un)"
+  if [ -n "$owner" ] && [ "$owner" = "$invoking" ]; then
+    matched=1
+  fi
+  if [ "$matched" -eq 0 ]; then
+    while IFS= read -r r_owner; do
+      [ -n "$r_owner" ] || continue
+      [ "$(id -u "$r_owner" 2>/dev/null || true)" = "0" ] && continue
+      if [ "$owner" = "$r_owner" ]; then
+        matched=1
+        break
+      fi
+    done < <(runner_home_owners)
+  fi
+  if [ "$matched" -eq 0 ]; then
+    log "ERROR: $dir is owned by '${owner:-unknown}', expected runner user or current user ($invoking) in --user-mode"
+    return 1
+  fi
+  log "verified: $dir is owned by $owner and is not world-writable (--user-mode)"
+}
+
+assert_install_dir_protected() {
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    assert_dir_user_protected "$@"
+  else
+    assert_dir_root_protected "$@"
+  fi
+}
+
+ensure_install_dir() {
+  local dir="$1"
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    (umask 022 && mkdir -p "$dir")
+  else
+    run_privileged mkdir -p -m 0755 "$dir"
+  fi
+}
+
+run_install_write() {
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    "$@"
+  else
+    run_privileged "$@"
+  fi
+}
+
+verify_user_mode_binary() {
+  local bin_path="$1" tool_name="$2"
+  local bin_dir owner invoking mode other_bit matched=0 r_owner
+  if [ -L "$bin_path" ]; then
+    log "ERROR: $bin_path is a symlink; refusing symlinked $tool_name binary"
+    return 1
+  fi
+  if [ ! -f "$bin_path" ]; then
+    log "ERROR: $bin_path does not exist or is not a regular file"
+    return 1
+  fi
+  if [ ! -x "$bin_path" ]; then
+    log "ERROR: $bin_path is not executable"
+    return 1
+  fi
+  mode="$(path_mode "$bin_path")"
+  if [ -z "$mode" ]; then
+    log "ERROR: could not read the mode of $bin_path"
+    return 1
+  fi
+  mode="${mode: -3}"
+  other_bit="${mode:2:1}"
+  case "$other_bit" in
+    2 | 3 | 6 | 7)
+      log "ERROR: $bin_path is world-writable (mode $mode)"
+      return 1
+      ;;
+  esac
+  bin_dir="$(dirname "$bin_path")"
+  if ! assert_dir_user_protected "$bin_dir" "$bin_path"; then
+    return 1
+  fi
+  owner="$(path_owner "$bin_path")"
+  invoking="$(id -un)"
+  if [ -n "$owner" ] && [ "$owner" = "$invoking" ]; then
+    matched=1
+  fi
+  if [ "$matched" -eq 0 ]; then
+    while IFS= read -r r_owner; do
+      [ -n "$r_owner" ] || continue
+      [ "$(id -u "$r_owner" 2>/dev/null || true)" = "0" ] && continue
+      if [ "$owner" = "$r_owner" ]; then
+        matched=1
+        break
+      fi
+    done < <(runner_home_owners)
+  fi
+  if [ "$matched" -eq 0 ]; then
+    log "ERROR: $bin_path is owned by '${owner:-unknown}', expected runner user or current user ($invoking) in --user-mode"
+    return 1
+  fi
+  log "verified: $bin_path is owned by $owner and executable (--user-mode)"
+}
+
+verify_user_mode_superman_tree() {
+  local tree_dir="$1" entry="$1/src/main.ts" owner invoking matched=0 r_owner
+  if ! assert_dir_user_protected "$(dirname "$SUPERMAN_INSTALL_ROOT")" "$SUPERMAN_INSTALL_ROOT" ||
+    ! assert_dir_user_protected "$SUPERMAN_INSTALL_ROOT" "$tree_dir" ||
+    ! assert_dir_user_protected "$tree_dir" "$entry"; then
+    return 1
+  fi
+  if [ -L "$entry" ] || [ ! -f "$entry" ] || [ ! -r "$entry" ]; then
+    log "ERROR: $entry is missing, symlinked, or unreadable"
+    return 1
+  fi
+  owner="$(path_owner "$entry")"
+  invoking="$(id -un)"
+  if [ -n "$owner" ] && [ "$owner" = "$invoking" ]; then
+    matched=1
+  fi
+  if [ "$matched" -eq 0 ]; then
+    while IFS= read -r r_owner; do
+      [ -n "$r_owner" ] || continue
+      [ "$(id -u "$r_owner" 2>/dev/null || true)" = "0" ] && continue
+      if [ "$owner" = "$r_owner" ]; then
+        matched=1
+        break
+      fi
+    done < <(runner_home_owners)
+  fi
+  if [ "$matched" -eq 0 ]; then
+    log "ERROR: $entry is owned by '${owner:-unknown}', expected runner user or current user ($invoking) in --user-mode"
+    return 1
+  fi
+}
+
+verify_user_mode_runner_path() {
+  local install_dir="$1" tool_name="$2" expected_path="$3"
+  local runner_dir path_file folded entry candidate resolved old_ifs
+  while IFS= read -r runner_dir; do
+    [ -n "$runner_dir" ] || continue
+    path_file="$runner_dir/.path"
+    [ -f "$path_file" ] || continue
+    if ! path_file_has "$path_file" "$install_dir"; then
+      log "ERROR: $install_dir is not in $path_file"
+      log "ERROR: the runner service builds the job PATH from that file"
+      return 1
+    fi
+    folded="$(tr '\n' ':' <"$path_file" 2>/dev/null || true)"
+    resolved=""
+    old_ifs="$IFS"
+    IFS=:
+    for entry in $folded; do
+      [ -n "$entry" ] || continue
+      candidate="${entry%/}/$tool_name"
+      if [ -x "$candidate" ]; then
+        resolved="$candidate"
+        break
+      fi
+    done
+    IFS="$old_ifs"
+    if [ -n "$resolved" ] && [ "$resolved" != "$expected_path" ]; then
+      log "ERROR: $path_file resolves $tool_name to $resolved, not to $expected_path"
+      return 1
+    fi
+  done < <(runner_home_dirs)
+  return 0
+}
+
+effective_job_path() {
+  if [ "${USER_MODE:-0}" = "1" ] && [ -n "${USER_MODE_BIN_DIR:-}" ]; then
+    printf '%s:%s' "$USER_MODE_BIN_DIR" "$DEFAULT_JOB_PATH"
+  else
+    printf '%s' "$DEFAULT_JOB_PATH"
+  fi
+}
+
 assert_host_install_path_on_job_path() {
-  local install_path="$1" tool_name="$2" install_dir
+  local install_path="$1" tool_name="$2" install_dir active_path
   install_dir="$(dirname "$install_path")"
-  case ":${DEFAULT_JOB_PATH}:" in
+  active_path="$(effective_job_path)"
+  case ":${active_path}:" in
     *":${install_dir}:"*) return 0 ;;
   esac
-  log "ERROR: $install_dir is not on the default job PATH"
-  log "ERROR: jobs that call '$tool_name' would fail with '$tool_name: not found'"
-  log "ERROR: the default job PATH is $DEFAULT_JOB_PATH"
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    log "ERROR: $install_dir is not on the user-mode job PATH ($active_path)"
+    log "ERROR: jobs that call '$tool_name' would fail with '$tool_name: not found'"
+  else
+    log "ERROR: $install_dir is not on the default job PATH"
+    log "ERROR: jobs that call '$tool_name' would fail with '$tool_name: not found'"
+    log "ERROR: the default job PATH is $DEFAULT_JOB_PATH"
+  fi
   return 1
 }
 
 repair_host_binary() {
   local binary_path="$1" owner_spec
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    if ! chmod 0755 "$binary_path"; then
+      log "ERROR: could not make $binary_path executable"
+      return 1
+    fi
+    if ! verify_user_mode_binary "$binary_path" "${binary_path##*/}"; then
+      return 1
+    fi
+    return 0
+  fi
   owner_spec="$(root_owner_spec)"
   if ! run_privileged chmod 0755 "$binary_path"; then
     log "ERROR: could not make $binary_path world executable"
@@ -2527,9 +2973,10 @@ world_readable() {
 }
 
 job_path_binary() {
-  local name="$1" dir
+  local name="$1" dir active_path
+  active_path="$(effective_job_path)"
   local IFS=:
-  for dir in $DEFAULT_JOB_PATH; do
+  for dir in $active_path; do
     if [ -x "$dir/$name" ]; then
       printf '%s' "$dir/$name"
       return 0
@@ -2864,23 +3311,27 @@ install_deno_release() {
   log "verified: $asset matches archive sha256 $actual_zip and binary sha256 $actual_bin"
 
   install_dir="$(dirname "$DENO_INSTALL_PATH")"
-  if ! run_privileged mkdir -p -m 0755 "$install_dir"; then
+  if ! ensure_install_dir "$install_dir"; then
     log "ERROR: could not create $install_dir"
     return 1
   fi
-  if ! assert_dir_root_protected "$install_dir" "$DENO_INSTALL_PATH"; then
-    log "ERROR: Deno was not installed into a root-protected directory"
+  if ! assert_install_dir_protected "$install_dir" "$DENO_INSTALL_PATH"; then
+    if [ "${USER_MODE:-0}" = "1" ]; then
+      log "ERROR: Deno was not installed into a user-protected directory"
+    else
+      log "ERROR: Deno was not installed into a root-protected directory"
+    fi
     return 1
   fi
   staged="${DENO_INSTALL_PATH}.new.$$"
-  if ! run_privileged install -m 0755 "$binary" "$staged"; then
+  if ! run_install_write install -m 0755 "$binary" "$staged"; then
     log "ERROR: could not stage deno to $staged"
-    run_privileged rm -f "$staged" || true
+    run_install_write rm -f "$staged" || true
     return 1
   fi
-  if ! run_privileged mv -f "$staged" "$DENO_INSTALL_PATH"; then
+  if ! run_install_write mv -f "$staged" "$DENO_INSTALL_PATH"; then
     log "ERROR: could not install deno to $DENO_INSTALL_PATH"
-    run_privileged rm -f "$staged" || true
+    run_install_write rm -f "$staged" || true
     return 1
   fi
 }
@@ -2908,7 +3359,7 @@ ensure_deno() {
   fi
 
   if [ -e "$DENO_INSTALL_PATH" ] || [ -L "$DENO_INSTALL_PATH" ]; then
-    if ! assert_dir_root_protected "$(dirname "$DENO_INSTALL_PATH")" "$DENO_INSTALL_PATH"; then
+    if ! assert_install_dir_protected "$(dirname "$DENO_INSTALL_PATH")" "$DENO_INSTALL_PATH"; then
       exit 1
     fi
     if [ ! -L "$DENO_INSTALL_PATH" ] && [ -f "$DENO_INSTALL_PATH" ] &&
@@ -3113,66 +3564,82 @@ install_superman_release() {
     printf '%s\n' "$expected_sha" >"$unpacked/.superman-source-sha256"
     chmod -R a+rX,go-w "$unpacked"
 
-    if ! run_privileged mkdir -p -m 0755 "$SUPERMAN_INSTALL_ROOT"; then
+    if ! ensure_install_dir "$SUPERMAN_INSTALL_ROOT"; then
       log "ERROR: could not create $SUPERMAN_INSTALL_ROOT"
       return 1
     fi
-    if ! assert_dir_root_protected "$(dirname "$SUPERMAN_INSTALL_ROOT")" "$SUPERMAN_INSTALL_ROOT" ||
-      ! assert_dir_root_protected "$SUPERMAN_INSTALL_ROOT" "$tree_dir"; then
-      log "ERROR: Superman root $SUPERMAN_INSTALL_ROOT (or its parent) is not root-protected"
+    if ! assert_install_dir_protected "$(dirname "$SUPERMAN_INSTALL_ROOT")" "$SUPERMAN_INSTALL_ROOT" ||
+      ! assert_install_dir_protected "$SUPERMAN_INSTALL_ROOT" "$tree_dir"; then
+      if [ "${USER_MODE:-0}" = "1" ]; then
+        log "ERROR: Superman root $SUPERMAN_INSTALL_ROOT (or its parent) failed user-mode directory checks"
+      else
+        log "ERROR: Superman root $SUPERMAN_INSTALL_ROOT (or its parent) is not root-protected"
+      fi
       return 1
     fi
-    owner_spec="$(root_owner_spec)"
     staged_tree="${tree_dir}.new.$$"
-    run_privileged rm -rf "$staged_tree" || true
-    if ! run_privileged mv -f "$unpacked" "$staged_tree"; then
+    run_install_write rm -rf "$staged_tree" || true
+    if ! run_install_write mv -f "$unpacked" "$staged_tree"; then
       log "ERROR: could not stage Superman source tree to $staged_tree"
-      run_privileged rm -rf "$staged_tree" || true
+      run_install_write rm -rf "$staged_tree" || true
       return 1
     fi
-    if ! run_privileged chmod -R a+rX,go-w "$staged_tree" ||
-      ! run_privileged chown -R "$owner_spec" "$staged_tree"; then
-      log "ERROR: could not set permissions/ownership on $staged_tree"
-      run_privileged rm -rf "$staged_tree" || true
-      return 1
+    if [ "${USER_MODE:-0}" = "1" ]; then
+      if ! chmod -R u+rwX,go+rX,go-w "$staged_tree"; then
+        log "ERROR: could not set permissions on $staged_tree"
+        rm -rf "$staged_tree" || true
+        return 1
+      fi
+    else
+      owner_spec="$(root_owner_spec)"
+      if ! run_privileged chmod -R a+rX,go-w "$staged_tree" ||
+        ! run_privileged chown -R "$owner_spec" "$staged_tree"; then
+        log "ERROR: could not set permissions/ownership on $staged_tree"
+        run_privileged rm -rf "$staged_tree" || true
+        return 1
+      fi
     fi
     old_tree="${tree_dir}.old.$$"
     if [ -e "$tree_dir" ] || [ -L "$tree_dir" ]; then
-      run_privileged mv -f "$tree_dir" "$old_tree" || {
-        run_privileged rm -rf "$staged_tree" || true
+      run_install_write mv -f "$tree_dir" "$old_tree" || {
+        run_install_write rm -rf "$staged_tree" || true
         return 1
       }
     fi
-    if ! run_privileged mv -f "$staged_tree" "$tree_dir"; then
+    if ! run_install_write mv -f "$staged_tree" "$tree_dir"; then
       log "ERROR: could not move $staged_tree into $tree_dir"
       if [ -e "$old_tree" ]; then
-        run_privileged mv -f "$old_tree" "$tree_dir" || true
+        run_install_write mv -f "$old_tree" "$tree_dir" || true
       fi
-      run_privileged rm -rf "$staged_tree" || true
+      run_install_write rm -rf "$staged_tree" || true
       return 1
     fi
-    run_privileged rm -rf "$old_tree" || true
+    run_install_write rm -rf "$old_tree" || true
     log "verified: Superman ${commit} matches sha256 $expected_sha"
   fi
 
   install_dir="$(dirname "$SUPERMAN_INSTALL_PATH")"
-  if ! run_privileged mkdir -p -m 0755 "$install_dir"; then
+  if ! ensure_install_dir "$install_dir"; then
     log "ERROR: could not create $install_dir"
     return 1
   fi
-  if ! assert_dir_root_protected "$install_dir" "$SUPERMAN_INSTALL_PATH"; then
-    log "ERROR: Superman launcher was not installed into a root-protected directory"
+  if ! assert_install_dir_protected "$install_dir" "$SUPERMAN_INSTALL_PATH"; then
+    if [ "${USER_MODE:-0}" = "1" ]; then
+      log "ERROR: Superman launcher was not installed into a user-protected directory"
+    else
+      log "ERROR: Superman launcher was not installed into a root-protected directory"
+    fi
     return 1
   fi
   staged_bin="${SUPERMAN_INSTALL_PATH}.new.$$"
-  if ! run_privileged install -m 0755 "$launcher_file" "$staged_bin"; then
+  if ! run_install_write install -m 0755 "$launcher_file" "$staged_bin"; then
     log "ERROR: could not stage superman launcher to $staged_bin"
-    run_privileged rm -f "$staged_bin" || true
+    run_install_write rm -f "$staged_bin" || true
     return 1
   fi
-  if ! run_privileged mv -f "$staged_bin" "$SUPERMAN_INSTALL_PATH"; then
+  if ! run_install_write mv -f "$staged_bin" "$SUPERMAN_INSTALL_PATH"; then
     log "ERROR: could not install superman launcher to $SUPERMAN_INSTALL_PATH"
-    run_privileged rm -f "$staged_bin" || true
+    run_install_write rm -f "$staged_bin" || true
     return 1
   fi
 }
@@ -3207,9 +3674,9 @@ ensure_superman() {
 
   if { [ -e "$SUPERMAN_INSTALL_PATH" ] || [ -L "$SUPERMAN_INSTALL_PATH" ]; } &&
     [ -d "$SUPERMAN_INSTALL_ROOT" ]; then
-    if ! assert_dir_root_protected "$(dirname "$SUPERMAN_INSTALL_PATH")" "$SUPERMAN_INSTALL_PATH" ||
-      ! assert_dir_root_protected "$(dirname "$SUPERMAN_INSTALL_ROOT")" "$SUPERMAN_INSTALL_ROOT" ||
-      ! assert_dir_root_protected "$SUPERMAN_INSTALL_ROOT" "$tree_dir"; then
+    if ! assert_install_dir_protected "$(dirname "$SUPERMAN_INSTALL_PATH")" "$SUPERMAN_INSTALL_PATH" ||
+      ! assert_install_dir_protected "$(dirname "$SUPERMAN_INSTALL_ROOT")" "$SUPERMAN_INSTALL_ROOT" ||
+      ! assert_install_dir_protected "$SUPERMAN_INSTALL_ROOT" "$tree_dir"; then
       rm -rf "$tmpdir" || true
       restore_exit_trap "$previous_exit_trap"
       exit 1
@@ -3266,7 +3733,9 @@ is_configured_runner_home() {
 # is called from subshells whose exit would only end the subshell.
 check_runner_homes_fail_closed() {
   [ -n "${RUNNER_HOMES:-}" ] || return 0
-  local entry
+  local entry entry_owner invoking_user
+  local -a knob_entries=()
+  invoking_user="$(id -un)"
   read -r -a knob_entries <<<"$RUNNER_HOMES" || true
   for entry in "${knob_entries[@]:-}"; do
     [ -n "$entry" ] || continue
@@ -3280,6 +3749,13 @@ check_runner_homes_fail_closed() {
       log "ERROR: RUNNER_HOMES names $entry, which is not a configured runner home"
       log "ERROR: a runner home carries .env, .path, .runner, run.sh or config.sh"
       exit 1
+    fi
+    if [ "${USER_MODE:-0}" = "1" ]; then
+      entry_owner="$(dir_owner "$entry")"
+      if [ -z "$entry_owner" ] || [ "$entry_owner" != "$invoking_user" ]; then
+        log "ERROR: RUNNER_HOMES names $entry (owned by ${entry_owner:-unknown}), but --user-mode runs without sudo as $invoking_user"
+        exit 1
+      fi
     fi
   done
   return 0
@@ -3323,6 +3799,10 @@ ensure_superman_env_in_runner() {
       fi
       env_owner="$(path_owner "$env_file" || true)"
       if [ -n "$env_owner" ] && [ "$env_owner" != "$owner" ]; then
+        if [ "${USER_MODE:-0}" = "1" ]; then
+          log "ERROR: $env_file is owned by $env_owner (expected $owner); --user-mode runs without sudo and cannot chown it"
+          exit 1
+        fi
         owner_group="$(id -gn "$owner" 2>/dev/null || printf '%s' "$owner")"
         if ! run_privileged chown "${owner}:${owner_group}" "$env_file"; then
           log "ERROR: could not repair ownership of $env_file to ${owner}:${owner_group}"
@@ -3588,17 +4068,30 @@ verify_runner_superman_env() {
 }
 
 verify_deno_runnable() {
-  local expected_version resolved owners user status checked=0 out
+  local expected_version resolved owners user status checked=0 out active_path path_desc
   expected_version="$(deno_version)" || exit 1
   if ! assert_host_install_path_on_job_path "$DENO_INSTALL_PATH" "deno"; then
     exit 1
   fi
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    if ! verify_user_mode_binary "$DENO_INSTALL_PATH" "deno"; then
+      exit 1
+    fi
+    if ! verify_user_mode_runner_path "$(dirname "$DENO_INSTALL_PATH")" "deno" "$DENO_INSTALL_PATH"; then
+      exit 1
+    fi
+    active_path="$(effective_job_path)"
+    path_desc="the user-mode job PATH"
+  else
+    active_path="$DEFAULT_JOB_PATH"
+    path_desc="the default job PATH"
+  fi
   if ! resolved="$(job_path_binary "deno")"; then
-    log "ERROR: no deno on the default job PATH"
+    log "ERROR: no deno on $path_desc"
     exit 1
   fi
   if [ "$resolved" != "$DENO_INSTALL_PATH" ]; then
-    log "ERROR: the default job PATH resolves deno to $resolved, not to $DENO_INSTALL_PATH"
+    log "ERROR: $path_desc resolves deno to $resolved, not to $DENO_INSTALL_PATH"
     exit 1
   fi
 
@@ -3611,20 +4104,20 @@ verify_deno_runnable() {
     fi
     checked=1
     status=0
-    out="$(as_user "$user" env PATH="$DEFAULT_JOB_PATH" deno --version 2>&1)" || status=$?
+    out="$(as_user "$user" env PATH="$active_path" deno --version 2>&1)" || status=$?
     if [ "$status" = "2" ]; then
       log "ERROR: could not verify that $user can run deno (user switch failed)"
       exit 1
     elif [ "$status" != "0" ]; then
-      log "ERROR: $user cannot run deno on the default job PATH"
+      log "ERROR: $user cannot run deno on $path_desc"
       exit 1
     fi
     case "$out" in
       "deno ${expected_version}"*)
-        log "verified: $user can run deno ${expected_version} on the default job PATH"
+        log "verified: $user can run deno ${expected_version} on $path_desc"
         ;;
       *)
-        log "ERROR: deno on the default job PATH reported unexpected version (want ${expected_version})"
+        log "ERROR: deno on $path_desc reported unexpected version (want ${expected_version})"
         exit 1
         ;;
     esac
@@ -3635,23 +4128,57 @@ verify_deno_runnable() {
       log "ERROR: $DENO_INSTALL_PATH is not executable"
       exit 1
     fi
-    verify_binary_for_every_user "$DENO_INSTALL_PATH" "deno"
+    if [ "${USER_MODE:-0}" = "1" ]; then
+      status=0
+      out="$(env PATH="$active_path" deno --version 2>&1)" || status=$?
+      if [ "$status" != "0" ]; then
+        log "ERROR: $(id -un) cannot run deno on $path_desc"
+        exit 1
+      fi
+      case "$out" in
+        "deno ${expected_version}"*)
+          log "verified: $(id -un) can run deno ${expected_version} on $path_desc"
+          ;;
+        *)
+          log "ERROR: deno on $path_desc reported unexpected version (want ${expected_version})"
+          exit 1
+          ;;
+      esac
+    else
+      verify_binary_for_every_user "$DENO_INSTALL_PATH" "deno"
+    fi
   fi
 }
 
 verify_superman_runnable() {
-  local commit tree_dir resolved owners user status checked=0
+  local commit tree_dir resolved owners user status checked=0 active_path path_desc
   commit="$(superman_commit)" || exit 1
   tree_dir="${SUPERMAN_INSTALL_ROOT}/superman-${commit}"
   if ! assert_host_install_path_on_job_path "$SUPERMAN_INSTALL_PATH" "superman"; then
     exit 1
   fi
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    if ! verify_user_mode_binary "$SUPERMAN_INSTALL_PATH" "superman"; then
+      exit 1
+    fi
+    if ! verify_user_mode_superman_tree "$tree_dir"; then
+      exit 1
+    fi
+    if ! verify_user_mode_runner_path "$(dirname "$SUPERMAN_INSTALL_PATH")" "superman" "$SUPERMAN_INSTALL_PATH"; then
+      exit 1
+    fi
+    active_path="$(effective_job_path)"
+    path_desc="the user-mode job PATH"
+  else
+    active_path="$DEFAULT_JOB_PATH"
+    path_desc="the default job PATH"
+  fi
   if ! resolved="$(job_path_binary "superman")"; then
-    log "ERROR: no superman on the default job PATH"
+    log "ERROR: no superman on $path_desc"
     exit 1
   fi
   if [ "$resolved" != "$SUPERMAN_INSTALL_PATH" ]; then
-    log "ERROR: the default job PATH resolves superman to $resolved, not to $SUPERMAN_INSTALL_PATH"
+    log "ERROR: $path_desc resolves superman to $resolved, not to $SUPERMAN_INSTALL_PATH"
     exit 1
   fi
 
@@ -3664,16 +4191,16 @@ verify_superman_runnable() {
     fi
     checked=1
     status=0
-    as_user "$user" env PATH="$DEFAULT_JOB_PATH" SUPERMAN_DENO_BIN="$DENO_INSTALL_PATH" \
+    as_user "$user" env PATH="$active_path" SUPERMAN_DENO_BIN="$DENO_INSTALL_PATH" \
       superman --version >/dev/null 2>&1 || status=$?
     if [ "$status" = "2" ]; then
       log "ERROR: could not verify that $user can run superman (user switch failed)"
       exit 1
     elif [ "$status" != "0" ]; then
-      log "ERROR: $user cannot run superman on the default job PATH"
+      log "ERROR: $user cannot run superman on $path_desc"
       exit 1
     fi
-    log "verified: $user can run superman on the default job PATH"
+    log "verified: $user can run superman on $path_desc"
   done <<<"$owners"
 
   if [ "$checked" = "0" ]; then
@@ -3681,30 +4208,54 @@ verify_superman_runnable() {
       log "ERROR: $SUPERMAN_INSTALL_PATH is not executable"
       exit 1
     fi
-    verify_binary_for_every_user "$SUPERMAN_INSTALL_PATH" "superman"
-    if ! world_executable "$SUPERMAN_INSTALL_ROOT" ||
-      ! world_executable "$tree_dir" ||
-      ! world_executable "$tree_dir/src" ||
-      ! world_readable "$tree_dir/src/main.ts"; then
-      log "ERROR: $tree_dir/src/main.ts is not readable by every user on this host"
-      exit 1
+    if [ "${USER_MODE:-0}" = "1" ]; then
+      status=0
+      env PATH="$active_path" SUPERMAN_DENO_BIN="$DENO_INSTALL_PATH" \
+        superman --version >/dev/null 2>&1 || status=$?
+      if [ "$status" != "0" ]; then
+        log "ERROR: $(id -un) cannot run superman on $path_desc"
+        exit 1
+      fi
+      log "verified: $(id -un) can run superman on $path_desc"
+    else
+      verify_binary_for_every_user "$SUPERMAN_INSTALL_PATH" "superman"
+      if ! world_executable "$SUPERMAN_INSTALL_ROOT" ||
+        ! world_executable "$tree_dir" ||
+        ! world_executable "$tree_dir/src" ||
+        ! world_readable "$tree_dir/src/main.ts"; then
+        log "ERROR: $tree_dir/src/main.ts is not readable by every user on this host"
+        exit 1
+      fi
     fi
   fi
   verify_runner_superman_env
 }
 
 verify_archgate_runnable() {
-  local resolved owners user status checked=0 out expected_version
+  local resolved owners user status checked=0 out expected_version active_path path_desc
   expected_version="$(archgate_version)" || exit 1
   if ! assert_host_install_path_on_job_path "$ARCHGATE_INSTALL_PATH" "archgate"; then
     exit 1
   fi
+  if [ "${USER_MODE:-0}" = "1" ]; then
+    if ! verify_user_mode_binary "$ARCHGATE_INSTALL_PATH" "archgate"; then
+      exit 1
+    fi
+    if ! verify_user_mode_runner_path "$(dirname "$ARCHGATE_INSTALL_PATH")" "archgate" "$ARCHGATE_INSTALL_PATH"; then
+      exit 1
+    fi
+    active_path="$(effective_job_path)"
+    path_desc="the user-mode job PATH"
+  else
+    active_path="$DEFAULT_JOB_PATH"
+    path_desc="the default job PATH"
+  fi
   if ! resolved="$(job_path_binary "archgate")"; then
-    log "ERROR: no archgate on the default job PATH"
+    log "ERROR: no archgate on $path_desc"
     exit 1
   fi
   if [ "$resolved" != "$ARCHGATE_INSTALL_PATH" ]; then
-    log "ERROR: the default job PATH resolves archgate to $resolved, not to $ARCHGATE_INSTALL_PATH"
+    log "ERROR: $path_desc resolves archgate to $resolved, not to $ARCHGATE_INSTALL_PATH"
     exit 1
   fi
 
@@ -3717,20 +4268,20 @@ verify_archgate_runnable() {
     fi
     checked=1
     status=0
-    out="$(as_user "$user" env PATH="$DEFAULT_JOB_PATH" archgate --version 2>&1)" || status=$?
+    out="$(as_user "$user" env PATH="$active_path" archgate --version 2>&1)" || status=$?
     if [ "$status" = "2" ]; then
       log "ERROR: could not verify that $user can run archgate (user switch failed)"
       exit 1
     elif [ "$status" != "0" ]; then
-      log "ERROR: $user cannot run archgate on the default job PATH"
+      log "ERROR: $user cannot run archgate on $path_desc"
       exit 1
     fi
     case "$out" in
       *"$expected_version"*)
-        log "verified: $user can run archgate on the default job PATH"
+        log "verified: $user can run archgate on $path_desc"
         ;;
       *)
-        log "ERROR: archgate on the default job PATH reported unexpected output (want ${expected_version})"
+        log "ERROR: archgate on $path_desc reported unexpected output (want ${expected_version})"
         exit 1
         ;;
     esac
@@ -3741,7 +4292,25 @@ verify_archgate_runnable() {
       log "ERROR: $ARCHGATE_INSTALL_PATH is not executable"
       exit 1
     fi
-    verify_binary_for_every_user "$ARCHGATE_INSTALL_PATH" "archgate"
+    if [ "${USER_MODE:-0}" = "1" ]; then
+      status=0
+      out="$(env PATH="$active_path" archgate --version 2>&1)" || status=$?
+      if [ "$status" != "0" ]; then
+        log "ERROR: $(id -un) cannot run archgate on $path_desc"
+        exit 1
+      fi
+      case "$out" in
+        *"$expected_version"*)
+          log "verified: $(id -un) can run archgate on $path_desc"
+          ;;
+        *)
+          log "ERROR: archgate on $path_desc reported unexpected output (want ${expected_version})"
+          exit 1
+          ;;
+      esac
+    else
+      verify_binary_for_every_user "$ARCHGATE_INSTALL_PATH" "archgate"
+    fi
   fi
 }
 
@@ -3770,6 +4339,7 @@ check_doctor_node_major_linux() {
 
 main() {
   parse_args "$@"
+  configure_user_mode
 
   # An explicit RUNNER_HOMES entry that does not exist or is not a
   # configured runner home fails BEFORE anything is written: the .env
@@ -3845,9 +4415,10 @@ main() {
   log "host provisioning complete (node 26, pnpm, deno, superman, archgate, ARCHGATE_BIN, uv, bun, gh on PATH)"
 }
 
-# Run the provisioning when the script is executed. When it is sourced — the
-# tests do that to exercise the individual installers in isolation —
-# nothing runs on its own.
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+# Run the provisioning when the script is executed (directly or piped via
+# stdin, where BASH_SOURCE is unset under `set -u`). When it is sourced —
+# the tests do that to exercise the individual installers in isolation —
+# BASH_SOURCE[0] is non-empty and differs from $0, so nothing runs on its own.
+if [ -z "${BASH_SOURCE[0]:-}" ] || [ "${BASH_SOURCE[0]}" = "$0" ]; then
   main "$@"
 fi
